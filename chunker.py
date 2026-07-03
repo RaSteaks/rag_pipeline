@@ -74,6 +74,7 @@ def chunk_document(parsed_doc: dict, chunk_size: int = None,
             text=text,
             meta={
                 "hash": parsed_doc["hash"],
+                "source": parsed_doc["source"],
                 "format": parsed_doc.get("format", ""),
                 "position": i,
                 "total_chunks": len(overlapped),
@@ -110,24 +111,30 @@ def _merge_sections(sections: list[tuple[str, str]], chunk_size: int,
     current = ""
 
     for text, level in sections:
-        if estimate_tokens(current + "\n" + text) <= chunk_size:
-            current = current + "\n" + text if current else text
-        else:
-            if current and estimate_tokens(current) >= min_chunk:
-                result.append(current.strip())
-            elif current:
-                # Too small, try to merge with next
-                pass
+        combined = current + "\n" + text if current else text
+        if estimate_tokens(combined) <= chunk_size:
+            current = combined
+            continue
 
-            if estimate_tokens(text) > chunk_size:
-                # Section too large, split by paragraphs
-                sub_chunks = _split_by_paragraphs(text, chunk_size, min_chunk)
-                result.extend(sub_chunks)
+        # combined exceeds chunk_size: flush current or merge small current into text
+        if current:
+            if estimate_tokens(current) < min_chunk:
+                # too small to flush alone; prepend to text and split together
+                text = combined
                 current = ""
             else:
-                current = text
+                result.append(current.strip())
+                current = ""
 
-    if current and estimate_tokens(current) >= min_chunk:
+        if estimate_tokens(text) > chunk_size:
+            # Section too large, split by paragraphs
+            sub_chunks = _split_by_paragraphs(text, chunk_size, min_chunk)
+            result.extend(sub_chunks)
+            current = ""
+        else:
+            current = text
+
+    if current:
         result.append(current.strip())
 
     return result
@@ -140,14 +147,23 @@ def _split_by_paragraphs(text: str, chunk_size: int, min_chunk: int) -> list[str
     current = ""
 
     for para in paragraphs:
-        if estimate_tokens(current + "\n\n" + para) <= chunk_size:
-            current = current + "\n\n" + para if current else para
-        else:
-            if current and estimate_tokens(current) >= min_chunk:
-                result.append(current.strip())
-            current = para
+        combined = current + "\n\n" + para if current else para
+        if estimate_tokens(combined) <= chunk_size:
+            current = combined
+            continue
 
-    if current and estimate_tokens(current) >= min_chunk:
+        if current:
+            if estimate_tokens(current) < min_chunk:
+                # too small to flush alone; merge into para and retry
+                para = combined
+                current = ""
+            else:
+                result.append(current.strip())
+                current = ""
+
+        current = para
+
+    if current:
         result.append(current.strip())
 
     return result
@@ -161,11 +177,32 @@ def _add_overlap(chunks: list[str], overlap_tokens: int) -> list[str]:
     result = []
     for i, chunk in enumerate(chunks):
         if i > 0:
-            # Take last ~overlap_tokens from previous chunk
-            prev_tail = chunks[i - 1][-overlap_tokens * 4:]
-            chunk = prev_tail + "\n" + chunk
+            prev_tail = _tail_by_tokens(chunks[i - 1], overlap_tokens)
+            if prev_tail:
+                chunk = prev_tail + "\n" + chunk
         result.append(chunk)
     return result
+
+
+def _tail_by_tokens(text: str, target_tokens: int) -> str:
+    """Take the tail of text approximating target_tokens.
+
+    Walks backwards so Chinese (~1.5 char/token) and English (~4 char/token)
+    are both measured correctly, unlike a flat char-count slice.
+    """
+    if not text or target_tokens <= 0:
+        return ""
+    chars = []
+    tokens = 0.0
+    for ch in reversed(text):
+        chars.append(ch)
+        if '\u4e00' <= ch <= '\u9fff':
+            tokens += 1 / 1.5
+        else:
+            tokens += 1 / 4
+        if tokens >= target_tokens:
+            break
+    return "".join(reversed(chars))
 
 
 def _content_hash(text: str) -> str:

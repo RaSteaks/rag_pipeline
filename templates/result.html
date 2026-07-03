@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+
+{% block page_key %}result{% endblock %}
+{% block page_title %}操作结果 · RAG Pipeline{% endblock %}
+{% block topbar_title %}最后操作结果{% endblock %}
+{% block topbar_sub %}同步 / 重建 / 重载 / 关闭 等操作的返回详情{% endblock %}
+
+{% block content %}
+<section id="result" class="section">
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title">最后操作结果</div>
+    </div>
+    <div class="panel-body">
+      <pre id="resultBox" class="code-block">{}</pre>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', path='page_result.js') }}"></script>
+{% endblock %}

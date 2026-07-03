@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["config", "parsers", "chunker", "vector_store", "reranker", "retriever", "ingest", "rag_service", "cli"]
+py-modules = ["config", "parsers", "chunker", "vector_store", "reranker", "retriever", "ingest", "rag_service", "cli", "history_store"]
 
 [project.optional-dependencies]
 dev = [

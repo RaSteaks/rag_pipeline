@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -18,7 +19,7 @@ import requests
 import uvicorn
 import yaml
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -28,6 +29,7 @@ BASE_DIR = Path(__file__).parent
 sys.path.insert(0, str(BASE_DIR))
 
 from config import AppConfig, get_config, reload_config, write_config_with_backup
+from history_store import HistoryStore
 from ingest import IncrementalIndexer
 from logger import setup_logger
 from retriever import HybridRetriever
@@ -38,6 +40,7 @@ log = setup_logger("rag")
 store: Optional[RAGVectorStore] = None
 retriever: Optional[HybridRetriever] = None
 indexer: Optional[IncrementalIndexer] = None
+history: Optional[HistoryStore] = None
 
 started_at = time.time()
 last_sync_at: Optional[float] = None
@@ -130,6 +133,38 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Authentication (session cookie + Bearer API token)
+# ─────────────────────────────────────────────────────────────────────────────
+# Two independent auth mechanisms, both optional, may be combined:
+#
+#   1. Session cookie — browser dashboard login (auth.enabled + password_hash)
+#   2. Bearer token   — machine-to-machine API calls (auth.api_token)
+#
+# === Agent / OpenClaw auto-provisioning workflow =============================
+# When calling /search (or any API route) returns HTTP 401, an agent should:
+#
+#   1. Provision a token (one-time, no human needed):
+#        python cli.py gen-token
+#      The command generates a random token, writes it to config.yaml under
+#      auth.api_token, and prints a ready-to-use example (curl/python/header).
+#
+#   2. Make the running service pick up the token:
+#        python cli.py reload-config      # hot-reload if service is running
+#      OR  python rag_service.py          # start the service if not running
+#      ⚠ Caveat: if auth.enabled=true (password login) was already on AND no
+#        api_token was configured before, `reload-config` will 401 because the
+#        running service still requires the old session cookie. In that case,
+#        restart the service instead, or trigger reload via the browser dashboard.
+#
+#   3. Call the API with the token:
+#        Authorization: Bearer <token from step 1>
+#
+# Read an existing token without regenerating:  python cli.py gen-token --show
+# Force-regenerate (invalidates old token):     python cli.py gen-token --force
+# ─────────────────────────────────────────────────────────────────────────────
+
+
 def _auth_active() -> bool:
     cfg = get_config()
     return bool(cfg.auth.enabled and cfg.auth.username and cfg.auth.password_hash)
@@ -148,6 +183,30 @@ def _sign_session(username: str, expires_at: int) -> str:
         hashlib.sha256,
     ).hexdigest()
     return f"{payload}:{signature}"
+
+
+def _bearer_username(request: Request) -> Optional[str]:
+    """Resolve the caller identity from an Authorization: Bearer <token> header.
+
+    Returns the configured auth.username when the token matches auth.api_token,
+    otherwise None. Constant-time comparison avoids leaking token length/prefix.
+    """
+    cfg = get_config()
+    expected = cfg.auth.api_token
+    if not expected:
+        return None
+    header = request.headers.get("authorization")
+    if not header:
+        return None
+    parts = header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    presented = parts[1].strip()
+    if not presented:
+        return None
+    if hmac.compare_digest(presented, expected):
+        return cfg.auth.username or "api-client"
+    return None
 
 
 def _session_username(request: Request) -> Optional[str]:
@@ -171,7 +230,14 @@ def _session_username(request: Request) -> Optional[str]:
 
 
 def _is_authenticated(request: Request) -> bool:
-    return not _auth_active() or _session_username(request) is not None
+    if not _auth_active() and not get_config().auth.api_token:
+        return True
+    return _session_username(request) is not None or _bearer_username(request) is not None
+
+
+def _auth_identity(request: Request) -> Optional[str]:
+    """Return the authenticated username from either session cookie or bearer token."""
+    return _session_username(request) or _bearer_username(request)
 
 
 def _probe_model_service(endpoint: str, timeout: int = 4) -> dict:
@@ -209,6 +275,8 @@ def _runtime_status() -> dict:
         except Exception as e:
             log.warning(f"Failed to count chunks: {e}")
 
+    history_count = history.count() if history is not None else 0
+
     source_items = [
         {
             "name": s.name,
@@ -230,6 +298,7 @@ def _runtime_status() -> dict:
             "indexed_files": len(indexer.hash_cache) if indexer else 0,
             "bm25_ready": bool(retriever and retriever.bm25 is not None),
             "bm25_docs": len(retriever.bm25_docs) if retriever else 0,
+            "history_count": history_count,
         },
         "watcher": {
             "enabled": cfg.watchdog.enabled,
@@ -319,7 +388,35 @@ def _signal_process_restart(delay_seconds: float = 0.5):
     def _job():
         time.sleep(delay_seconds)
         log.info("Restarting RAG Pipeline process")
-        os.execv(sys.executable, [sys.executable, *sys.argv])
+        # Detach the child process so it survives the parent's exit and
+        # does not share the controlling terminal / inherit handles.
+        popen_kwargs = {}
+        if os.name == "nt":
+            DETACHED_PROCESS = 0x00000008
+            CREATE_NEW_PROCESS_GROUP = 0x00000200
+            popen_kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            popen_kwargs["close_fds"] = True
+        else:
+            popen_kwargs["start_new_session"] = True
+        subprocess.Popen([sys.executable, *sys.argv], **popen_kwargs)
+        # Release runtime resources before hard-exiting so watchers/DB
+        # handles and log buffers are cleaned up.
+        if indexer:
+            try:
+                indexer.stop_watcher()
+            except Exception:
+                pass
+        if history is not None:
+            try:
+                history.close()
+            except Exception:
+                pass
+        for h in logging.getLogger().handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
+        os._exit(0)
 
     threading.Thread(target=_job, name="restart-signal", daemon=True).start()
 
@@ -375,8 +472,14 @@ def _run_sync(source_name: Optional[str] = None, rebuild: bool = False) -> dict:
         SYNC_LOCK.release()
 
 
+def _open_history() -> HistoryStore:
+    cfg = get_config()
+    db_path = cfg.indexes.history_path or "rag_history.db"
+    return HistoryStore(db_path)
+
+
 async def startup():
-    global store, retriever, indexer
+    global store, retriever, indexer, history
 
     cfg = get_config()
     log.info(f"RAG Pipeline starting on {cfg.server.host}:{cfg.server.port}")
@@ -391,6 +494,7 @@ async def startup():
     store = RAGVectorStore()
     indexer = IncrementalIndexer(store)
     retriever = HybridRetriever(store)
+    history = _open_history()
     indexer.on_index_changed = _rebuild_bm25_after_index_change
     indexer.start_watcher()
 
@@ -409,6 +513,8 @@ async def startup():
 async def shutdown():
     if indexer:
         indexer.stop_watcher()
+    if history is not None:
+        history.close()
     log.info("RAG Pipeline shut down")
 
 
@@ -428,12 +534,18 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="stat
 
 @app.middleware("http")
 async def require_dashboard_auth(request: Request, call_next):
-    public_paths = {"/", "/health", "/auth/login", "/auth/logout", "/auth/me"}
+    # Page routes (HTML shells) are public so the login screen can render;
+    # the JS gates dashboard content via /auth/me. API routes require auth.
     path = request.url.path
-    if path in public_paths or path.startswith("/static/"):
+    public_paths = {"/", "/health", "/auth/login", "/auth/logout", "/auth/me"}
+    if path in public_paths or path.startswith("/static/") or path.startswith("/view/"):
         return await call_next(request)
     if not _is_authenticated(request):
-        return JSONResponse({"status": "unauthorized", "message": "Login required"}, status_code=401)
+        return JSONResponse(
+            {"status": "unauthorized", "message": "Login required"},
+            status_code=401,
+            headers={"WWW-Authenticate": 'Bearer realm="rag-api"'},
+        )
     return await call_next(request)
 
 
@@ -517,25 +629,52 @@ def _read_config_text() -> tuple[str, Path, bool]:
 
 def _apply_runtime_reload() -> dict:
     """Reload config and reinitialize runtime components."""
-    global store, retriever, indexer
+    global store, retriever, indexer, history
     if indexer:
         indexer.stop_watcher()
+    if history is not None:
+        history.close()
     cfg = reload_config(str(CONFIG_PATH))
     store = RAGVectorStore(config_override=cfg)
     indexer = IncrementalIndexer(store, config_override=cfg)
     retriever = HybridRetriever(store, config_override=cfg)
+    history = _open_history()
     indexer.on_index_changed = _rebuild_bm25_after_index_change
     indexer.start_watcher()
     return {"status": "reloaded", "sources": len(cfg.knowledge_sources)}
 
 
-@app.get("/")
-async def dashboard(request: Request):
+DASHBOARD_PAGES = {
+    "status": "status.html",
+    "sources": "sources.html",
+    "search": "search.html",
+    "history": "history.html",
+    "config": "config.html",
+    "result": "result.html",
+    "logs": "logs.html",
+}
+
+
+def _render_page(name: str, request: Request):
+    """Render a dashboard page template."""
     return templates.TemplateResponse(
         request=request,
-        name="dashboard.html",
+        name=name,
         context={"request": request},
     )
+
+
+@app.get("/")
+async def index(request: Request):
+    return RedirectResponse("/view/status", status_code=302)
+
+
+@app.get("/view/{page}")
+async def dashboard_page(page: str, request: Request):
+    tpl = DASHBOARD_PAGES.get(page)
+    if tpl is None:
+        return JSONResponse({"error": "Page not found"}, status_code=404)
+    return _render_page(tpl, request)
 
 
 @app.get("/health")
@@ -546,12 +685,22 @@ async def health():
 @app.get("/auth/me")
 async def auth_me(request: Request):
     cfg = get_config()
-    username = _session_username(request) if _auth_active() else None
+    session_username = _session_username(request)
+    bearer_username = _bearer_username(request)
+    auth_required = _auth_active() or bool(cfg.auth.api_token)
+    authenticated = (
+        True
+        if not auth_required
+        else session_username is not None or bearer_username is not None
+    )
+    username = session_username or bearer_username
     return {
-        "enabled": _auth_active(),
+        "enabled": auth_required,
         "configured": bool(cfg.auth.password_hash),
-        "authenticated": not _auth_active() or username is not None,
-        "username": username or (cfg.auth.username if not _auth_active() else None),
+        "authenticated": authenticated,
+        "username": username or (cfg.auth.username if not auth_required else None),
+        "login_enabled": _auth_active(),
+        "token_enabled": bool(cfg.auth.api_token),
     }
 
 
@@ -559,6 +708,11 @@ async def auth_me(request: Request):
 async def auth_login(req: AuthLoginRequest, request: Request):
     cfg = get_config()
     if not _auth_active():
+        if cfg.auth.api_token:
+            return JSONResponse(
+                {"status": "error", "message": "Bearer token required"},
+                status_code=401,
+            )
         return {"status": "ok", "enabled": False, "message": "Authentication is disabled"}
     if req.username != cfg.auth.username or not verify_password(req.password, cfg.auth.password_hash):
         return JSONResponse({"status": "error", "message": "Invalid username or password"}, status_code=401)
@@ -722,15 +876,53 @@ async def save_config_quick(req: ConfigQuickUpdateRequest):
 
 
 @app.post("/search")
-async def search(req: SearchRequest):
+def search(req: SearchRequest, request: Request):
     if retriever is None:
         return {"error": "Service not initialized"}
-    results = retriever.search(req.query, top_k=req.top_k, debug=req.debug)
-    return {"query": req.query, "count": len(results), "results": results}
+
+    username = _auth_identity(request)
+    client_ip = request.client.host if request.client else None
+    t0 = time.perf_counter()
+    try:
+        results = retriever.search(req.query, top_k=req.top_k, debug=req.debug)
+    except Exception as e:
+        latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+        log.exception(f"Search failed: {e}")
+        if history is not None:
+            history.record(
+                query=req.query,
+                top_k=req.top_k,
+                debug=req.debug,
+                latency_ms=latency_ms,
+                status="error",
+                result_count=0,
+                username=username,
+                client_ip=client_ip,
+                error_message=str(e),
+            )
+        return JSONResponse(
+            {"error": str(e), "query": req.query}, status_code=500
+        )
+
+    latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+    response = {"query": req.query, "count": len(results), "results": results}
+    if history is not None:
+        history.record(
+            query=req.query,
+            top_k=req.top_k,
+            debug=req.debug,
+            latency_ms=latency_ms,
+            status="ok",
+            result_count=len(results),
+            username=username,
+            client_ip=client_ip,
+            payload=response,
+        )
+    return response
 
 
 @app.post("/sync")
-async def sync(req: Optional[SyncRequest] = None):
+def sync(req: Optional[SyncRequest] = None):
     payload = req or SyncRequest()
     return _run_sync(payload.source_name, payload.rebuild)
 
@@ -838,6 +1030,49 @@ async def stats():
         "indexed_files": len(indexer.hash_cache) if indexer else 0,
         "reranker_enabled": cfg.reranker.enabled,
     }
+
+
+@app.get("/history")
+async def history_list(
+    limit: int = Query(default=20, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    keyword: Optional[str] = Query(default=None),
+):
+    if history is None:
+        return {"total": 0, "items": [], "enabled": False}
+    data = history.list_records(limit=limit, offset=offset, keyword=keyword)
+    data["enabled"] = history.enabled
+    data["limit"] = limit
+    data["offset"] = offset
+    return data
+
+
+@app.get("/history/{record_id}")
+async def history_detail(record_id: int):
+    if history is None:
+        return JSONResponse({"error": "History store not initialized"}, status_code=503)
+    record = history.get(record_id)
+    if record is None:
+        return JSONResponse({"error": "Record not found"}, status_code=404)
+    return record
+
+
+@app.delete("/history/{record_id}")
+async def history_delete(record_id: int):
+    if history is None:
+        return JSONResponse({"error": "History store not initialized"}, status_code=503)
+    deleted = history.delete(record_id)
+    if not deleted:
+        return JSONResponse({"error": "Record not found"}, status_code=404)
+    return {"status": "ok", "deleted": record_id}
+
+
+@app.delete("/history")
+async def history_clear():
+    if history is None:
+        return JSONResponse({"error": "History store not initialized"}, status_code=503)
+    removed = history.clear_all()
+    return {"status": "ok", "deleted": removed}
 
 
 if __name__ == "__main__":

@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+
+{% block page_key %}sources{% endblock %}
+{% block page_title %}知识源 · RAG Pipeline{% endblock %}
+{% block topbar_title %}知识源管理{% endblock %}
+{% block topbar_sub %}目录 · 权重 · 文件类型 · 按源重建{% endblock %}
+
+{% block content %}
+<section id="sources" class="section">
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title">知识源管理</div>
+    </div>
+    <div class="panel-body">
+      <div class="inline-form">
+        <span class="form-label">按知识源重建</span>
+        <select id="sourceName" class="select"></select>
+        <button class="btn btn-primary btn-sm" id="rebuildSourceBtn">执行重建</button>
+        <span class="hint-text">仅对所选知识源重建向量索引</span>
+      </div>
+      <div class="table-wrap">
+        <table id="sourcesTable">
+          <thead>
+            <tr>
+              <th>名称</th><th>路径</th><th>启用</th><th>递归</th><th>权重</th><th>文件类型</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', path='page_sources.js') }}"></script>
+{% endblock %}

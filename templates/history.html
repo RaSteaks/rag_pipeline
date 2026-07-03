@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+
+{% block page_key %}history{% endblock %}
+{% block page_title %}检索历史 · RAG Pipeline{% endblock %}
+{% block topbar_title %}检索历史{% endblock %}
+{% block topbar_sub %}每次 /search 调用的查询、耗时与命中片段{% endblock %}
+
+{% block content %}
+<section id="history" class="section">
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title">
+        <svg class="panel-title-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        检索历史
+      </div>
+      <div class="panel-controls">
+        <input id="historyKeyword" class="input input-sm" type="text" placeholder="按查询关键字过滤…" autocomplete="off" />
+        <select id="historyPageSize" class="select select-sm">
+          <option value="10">10 / 页</option>
+          <option value="20" selected>20 / 页</option>
+          <option value="50">50 / 页</option>
+        </select>
+        <button class="btn btn-ghost btn-sm" id="refreshHistoryBtn">刷新</button>
+        <button class="btn btn-danger btn-sm" id="clearHistoryBtn">清空全部</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="history-meta" id="historyMeta"></div>
+      <div class="table-wrap">
+        <table id="historyTable">
+          <thead>
+            <tr>
+              <th>时间</th><th>查询</th><th>Top-K</th><th>结果数</th><th>耗时</th><th>状态</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="pagination">
+        <button class="btn btn-ghost btn-sm" id="historyPrevBtn">上一页</button>
+        <span id="historyPageInfo" class="pagination-info">—</span>
+        <button class="btn btn-ghost btn-sm" id="historyNextBtn">下一页</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div id="historyDetailModal" class="modal-backdrop" hidden>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="historyDetailTitle">
+    <div class="modal-header">
+      <div>
+        <div id="historyDetailTitle" class="modal-title">检索历史详情</div>
+        <div class="modal-sub" id="historyDetailSub"></div>
+      </div>
+      <button class="icon-btn" aria-label="关闭弹窗" id="closeHistoryDetailBtn">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div id="historyDetailMeta" class="history-detail-meta"></div>
+      <div class="history-detail-tabs" role="tablist">
+        <button class="history-tab active" data-history-tab="results" role="tab">命中片段</button>
+        <button class="history-tab" data-history-tab="raw" role="tab">原始 JSON</button>
+      </div>
+      <div id="historyDetailResults" class="search-results history-detail-results"></div>
+      <pre id="historyDetailRaw" class="code-block" hidden></pre>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="historyDetailDeleteBtn">删除该记录</button>
+      <button class="btn btn-primary" id="historyDetailCloseBtn">关闭</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', path='page_history.js') }}"></script>
+{% endblock %}

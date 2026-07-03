@@ -85,8 +85,7 @@ class RAGVectorStore:
         if not chunks:
             return
 
-        # Process in smaller batches to handle Embedding API errors
-        batch_size = 10
+        batch_size = self._batch_size
         for i in range(0, len(chunks), batch_size):
             batch = chunks[i:i + batch_size]
             texts = [c["text"] for c in batch]
@@ -100,9 +99,9 @@ class RAGVectorStore:
                         metadatas=[c["meta"] for c in batch],
                     )
             except Exception as e:
-                print(f"Failed to embed batch {i//batch_size}: {e}")
+                log.warning(f"Failed to embed batch {i//batch_size}: {e}")
                 # Try individual chunks
-                for j, chunk in enumerate(batch):
+                for chunk in batch:
                     try:
                         single_emb = self.embed_texts([chunk["text"]])
                         with self._collection_lock:
@@ -113,7 +112,7 @@ class RAGVectorStore:
                                 metadatas=[chunk["meta"]],
                             )
                     except Exception as e2:
-                        print(f"Skipping chunk {chunk['chunk_id']}: {e2}")
+                        log.warning(f"Skipping chunk {chunk['chunk_id']}: {e2}")
 
     def delete_by_source(self, source: str):
         """Delete all chunks from a specific source file."""

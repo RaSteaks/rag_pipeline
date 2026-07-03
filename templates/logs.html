@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+
+{% block page_key %}logs{% endblock %}
+{% block page_title %}服务日志 · RAG Pipeline{% endblock %}
+{% block topbar_title %}服务日志{% endblock %}
+{% block topbar_sub %}按级别过滤 · 自动滚动{% endblock %}
+
+{% block content %}
+<section id="logs" class="section">
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title">服务日志</div>
+      <div class="panel-controls">
+        <select id="logLevel" class="select select-sm">
+          <option value="DEBUG">DEBUG</option>
+          <option value="INFO" selected>INFO</option>
+          <option value="WARNING">WARNING</option>
+          <option value="ERROR">ERROR</option>
+          <option value="CRITICAL">CRITICAL</option>
+        </select>
+        <button class="btn btn-ghost btn-sm" id="refreshLogsBtn">刷新日志</button>
+        <label class="toggle-label">
+          <input id="autoScrollLogs" type="checkbox" checked />
+          <span>自动滚动</span>
+        </label>
+      </div>
+    </div>
+    <div class="panel-body">
+      <pre id="logBox" class="code-block log-box"></pre>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', path='page_logs.js') }}"></script>
+{% endblock %}

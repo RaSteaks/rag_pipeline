@@ -223,13 +223,19 @@ class HybridRetriever:
 
         for rank, r in enumerate(vector_results):
             key = r["text"][:200]
-            rrf_scores[key] = rrf_scores.get(key, 0) + r.get("meta", {}).get("weight", 1.0) / (k + rank + 1)
+            rrf_scores[key] = rrf_scores.get(key, 0) + 1.0 / (k + rank + 1)
             all_items[key] = r
 
         for rank, r in enumerate(bm25_results):
             key = r["text"][:200]
-            rrf_scores[key] = rrf_scores.get(key, 0) + r.get("meta", {}).get("weight", 1.0) / (k + rank + 1)
+            rrf_scores[key] = rrf_scores.get(key, 0) + 1.0 / (k + rank + 1)
             all_items.setdefault(key, r)
+
+        # Apply source weight once per item (avoid double-counting for items
+        # present in both vector and BM25 results)
+        for key in rrf_scores:
+            weight = all_items[key].get("meta", {}).get("weight", 1.0)
+            rrf_scores[key] *= weight
 
         ranked = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
         return [all_items[k] for k, _ in ranked]

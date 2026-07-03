@@ -15,6 +15,9 @@ chromadb/
 bm25_index/
 pdf_images/
 test_images/
+rag_history.db
+rag_history.db-wal
+rag_history.db-shm
 
 # Logs
 *.log
@@ -35,3 +38,4 @@ Thumbs.db
 start-rag-api.ps1
 
 .vscode/
+config.yaml.bak

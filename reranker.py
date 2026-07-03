@@ -106,17 +106,18 @@ class RerankerClient:
             data = resp.json()
             results = data.get("results", [])
             if not results:
-                log.warning("Reranker returned empty results")
-                self._record_failure("empty results")
+                log.info("Reranker returned empty results, using RRF order")
                 return None
 
             # Map relevance scores back to original order
             # results[i]["index"] = original position, results[i]["relevance_score"] = score
             scores = [0.0] * len(texts)
             for r in results:
-                idx = r.get("index", 0)
+                idx = r.get("index")
+                if idx is None:
+                    continue
                 score = r.get("relevance_score", 0.0)
-                if idx < len(texts):
+                if 0 <= idx < len(texts):
                     scores[idx] = score
 
             ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)

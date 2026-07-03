@@ -92,7 +92,7 @@ def parse_file(filepath: str) -> Optional[ParsedDoc]:
             return None
 
         return ParsedDoc(
-            source=str(p.absolute()),
+            source=str(p.resolve()),
             title=p.stem,
             text=text.strip(),
             hash=file_hash,
@@ -102,7 +102,7 @@ def parse_file(filepath: str) -> Optional[ParsedDoc]:
             relative_path=relative_path,
         )
     except Exception as e:
-        print(f"Failed to parse {filepath}: {e}")
+        log.warning(f"Failed to parse {filepath}: {e}")
         return None
 
 
@@ -146,7 +146,7 @@ def _extract_pdf(p: Path) -> Optional[str]:
             doc.close()
         return "\n\n".join(pages) if pages else None
     except ImportError:
-        print(f"PyMuPDF not installed, cannot parse PDF: {p}")
+        log.warning(f"PyMuPDF not installed, cannot parse PDF: {p}")
         return None
 
 
@@ -157,7 +157,7 @@ def _extract_docx(p: Path) -> Optional[str]:
         paragraphs = [para.text for para in doc.paragraphs if para.text.strip()]
         return "\n".join(paragraphs) if paragraphs else None
     except ImportError:
-        print(f"python-docx not installed, cannot parse DOCX: {p}")
+        log.warning(f"python-docx not installed, cannot parse DOCX: {p}")
         return None
 
 
@@ -181,5 +181,5 @@ def _extract_ipynb(p: Path) -> Optional[str]:
                 cells.append(f"[{cell_type}]\n{source}")
         return "\n\n".join(cells) if cells else None
     except Exception as e:
-        print(f"Failed to parse notebook {p}: {e}")
+        log.warning(f"Failed to parse notebook {p}: {e}")
         return None

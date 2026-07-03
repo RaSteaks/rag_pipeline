@@ -11,6 +11,11 @@ auth:
   password_hash: ""
   session_secret: ""
   session_max_age_seconds: 86400
+  # 静态 Bearer Token，供 OpenClaw 等服务端程序调用 API 使用。
+  # 非空时，客户端可在请求头携带 Authorization: Bearer <api_token>
+  # 通过认证，无需走浏览器登录流程。仅作用于 API 路由。
+  # 建议用长随机串，例如：python -c "import secrets;print(secrets.token_urlsafe(32))"
+  api_token: ""
 
 embedding:
   endpoint: "http://127.0.0.1:8080"
@@ -33,6 +38,8 @@ indexes:
   chroma_path: "C:\\Openclaw\\chromadb"
   bm25_path: "C:\\Openclaw\\rag_pipeline\\bm25_index"
   manifest_path: "C:\\Openclaw\\rag_pipeline\\index_manifest.json"
+  # SQLite 检索历史记录文件路径（便携单文件，建议加入 .gitignore）
+  history_path: "C:\\Openclaw\\rag_pipeline\\rag_history.db"
 
 retrieval:
   vector_top_k: 30

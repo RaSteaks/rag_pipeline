@@ -17,6 +17,11 @@ class AuthConfig(BaseModel):
     password_hash: str = ""
     session_secret: str = ""
     session_max_age_seconds: int = 86400
+    # Static bearer token for machine-to-machine API access (e.g. OpenClaw).
+    # When non-empty, clients may send `Authorization: Bearer <api_token>`
+    # instead of going through the browser login flow. Only affects API
+    # routes; dashboard pages still use the session cookie.
+    api_token: str = ""
 
 
 class EmbeddingConfig(BaseModel):
@@ -42,6 +47,7 @@ class IndexesConfig(BaseModel):
     chroma_path: str = "chromadb"
     bm25_path: str = "bm25_index"
     manifest_path: str = "index_manifest.json"
+    history_path: str = "rag_history.db"
 
 
 class RetrievalConfig(BaseModel):
@@ -192,7 +198,7 @@ def load_config(path: str = "") -> AppConfig:
     with open(config_path, "r", encoding="utf-8") as f:
         data = yaml.safe_load(f)
 
-    config = AppConfig(**data)
+    config = AppConfig(**(data or {}))
 
     # Validate source paths
     for source in config.knowledge_sources:

@@ -23,7 +23,7 @@ class IncrementalIndexer:
     def __init__(self, store: Optional[RAGVectorStore] = None, config_override: Optional[AppConfig] = None):
         self._config = config_override or get_config()
         self.store = store or RAGVectorStore(config_override=self._config)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._observer: Optional[Observer] = None
         self.accepting_watch_events = True
         self.on_index_changed: Optional[Callable[[str], None]] = None
@@ -59,8 +59,10 @@ class IncrementalIndexer:
 
     def _save_manifest(self):
         try:
+            with self._lock:
+                snapshot = dict(self.hash_cache)
             self.manifest_path.write_text(
-                json.dumps(self.hash_cache, ensure_ascii=False, indent=2),
+                json.dumps(snapshot, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
         except Exception as e:
@@ -114,7 +116,8 @@ class IncrementalIndexer:
 
     def _remove_deleted_files(self, valid_files: set[str], source_roots: list[Path]) -> int:
         removed = 0
-        cache_paths = list(self.hash_cache.keys())
+        with self._lock:
+            cache_paths = list(self.hash_cache.keys())
         roots = [r.resolve() for r in source_roots]
 
         for cached in cache_paths:
@@ -142,7 +145,8 @@ class IncrementalIndexer:
             return False, 0
 
         path_key = str(Path(parsed.source).resolve())
-        old_hash = self.hash_cache.get(path_key)
+        with self._lock:
+            old_hash = self.hash_cache.get(path_key)
         if not rebuild and old_hash == parsed.hash:
             return False, 0
 
@@ -181,10 +185,11 @@ class IncrementalIndexer:
         if rebuild:
             for source in sources:
                 self.store.delete_by_source_name(source.name)
-            for cached in list(self.hash_cache.keys()):
-                cached_path = Path(cached)
-                if any(self._is_under(cached_path, root) for root in source_roots):
-                    self.hash_cache.pop(cached, None)
+            with self._lock:
+                for cached in list(self.hash_cache.keys()):
+                    cached_path = Path(cached)
+                    if any(self._is_under(cached_path, root) for root in source_roots):
+                        self.hash_cache.pop(cached, None)
 
         for source in sources:
             files = self._collect_source_files(source)

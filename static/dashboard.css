@@ -285,6 +285,35 @@ body.auth-login .main {
   flex-direction: column;
   gap: 20px;
   min-width: 0;
+  animation: content-fade-in 0.18s ease-out;
+}
+
+@keyframes content-fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .content { animation: none; }
+}
+
+/* ── Cross-document View Transitions ───────── */
+/* Browsers that support the View Transitions API
+ * (Chrome/Edge 126+) crossfade the whole page on
+ * navigation. The meta tag in base.html opts in.
+ * Here we keep the default root crossfade but speed
+ * it up slightly. Unsupported browsers are unaffected. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.16s;
+  animation-timing-function: ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none;
+  }
 }
 
 .section {
@@ -362,6 +391,87 @@ body.auth-login .main {
 .card-value.ok   { color: var(--green); }
 .card-value.off  { color: var(--red);   }
 .card-value.muted { color: var(--amber); }
+
+/* ── Status page groups ───────────────────── */
+.status-group {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px 18px;
+}
+
+.status-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.status-group-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: 0.2px;
+}
+
+.status-group-sub {
+  font-size: 11px;
+  color: var(--text-dim);
+  letter-spacing: 0.3px;
+}
+
+.cards-grid-sm {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.cards-grid-sm .card {
+  padding: 14px 14px 13px;
+}
+
+.cards-grid-sm .card-value {
+  font-size: 16px;
+  margin-top: 8px;
+}
+
+.card-sub {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: "JetBrains Mono", monospace;
+  letter-spacing: 0.2px;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+/* ── Sync banner ──────────────────────────── */
+.sync-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent);
+  background: var(--accent-glow);
+  color: #a5b4fc;
+  font-size: 13px;
+  font-weight: 500;
+  margin-bottom: 4px;
+}
+
+.sync-banner[hidden] { display: none; }
+
+.sync-banner-spin {
+  animation: spin 1s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
 
 /* ── Panel ────────────────────────────────── */
 .panel {
@@ -818,15 +928,19 @@ tbody tr:hover td {
   inset: 0;
   z-index: 900;
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
   padding: 24px;
+  overflow: auto;
   background: rgba(0,0,0,0.62);
 }
 .modal-backdrop[hidden] { display: none; }
 
 .modal {
   width: min(460px, 100%);
+  max-height: calc(100dvh - 48px);
+  display: flex;
+  flex-direction: column;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -871,7 +985,7 @@ tbody tr:hover td {
 }
 .icon-btn:hover { background: var(--surface-2); color: var(--text); }
 
-.modal-body { padding: 18px 20px; }
+.modal-body { padding: 18px 20px; flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 
 .shutdown-action-tabs {
   display: grid;
@@ -944,6 +1058,91 @@ tbody tr:hover td {
   border-top: 1px solid var(--border-subtle);
 }
 
+/* ── Search History ────────────────────────── */
+.input-sm { padding: 5px 8px; font-size: 12px; }
+
+.history-meta {
+  min-height: 16px;
+  margin-bottom: 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.history-meta:empty { display: none; }
+
+.history-query-cell {
+  max-width: 360px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.td-actions { white-space: nowrap; display: flex; gap: 6px; }
+.td-actions .btn-sm { padding: 4px 10px; }
+
+.td-muted {
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.pagination-info {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-family: "JetBrains Mono", monospace;
+  min-width: 160px;
+  text-align: center;
+}
+
+.modal-wide { width: min(760px, 100%); }
+
+.history-detail-meta {
+  white-space: pre-wrap;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: #080c14;
+  color: var(--text-muted);
+  font: 12px/1.7 "JetBrains Mono", monospace;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.history-detail-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.history-tab {
+  padding: 8px 14px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.history-tab:hover { color: var(--text); }
+.history-tab.active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.history-detail-results { overflow-y: auto; }
+.history-detail-results[hidden] { display: none; }
+#historyDetailRaw[hidden] { display: none; }
+
 /* ── Responsive ───────────────────────────── */
 @media (max-width: 800px) {
   .sidebar { display: none; }
@@ -958,6 +1157,7 @@ tbody tr:hover td {
   .config-file-badge { max-width: 100%; }
   .modal-actions { flex-direction: column-reverse; }
   .modal-actions .btn { justify-content: center; }
+  .modal, .modal-wide { width: 100%; max-height: calc(100dvh - 32px); }
 }
 
 @media (max-width: 520px) {

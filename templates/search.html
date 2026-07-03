@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+
+{% block page_key %}search{% endblock %}
+{% block page_title %}搜索测试 · RAG Pipeline{% endblock %}
+{% block topbar_title %}检索测试{% endblock %}
+{% block topbar_sub %}向量 + BM25 → RRF → Reranker{% endblock %}
+
+{% block content %}
+<section id="search" class="section">
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title">
+        <svg class="panel-title-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        检索测试
+      </div>
+      <div class="search-meta" id="searchMeta"></div>
+    </div>
+    <div class="panel-body">
+      <div class="search-bar">
+        <input id="searchQuery" class="search-input" type="text"
+          placeholder="输入查询语句，按 Enter 或点击搜索…"
+          autocomplete="off" />
+        <button class="btn btn-primary" id="searchBtn">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          搜索
+        </button>
+      </div>
+      <div class="search-controls">
+        <label class="field-label field-label-inline">返回数量</label>
+        <select id="searchTopK" class="select select-sm">
+          <option value="3">Top 3</option>
+          <option value="5" selected>Top 5</option>
+          <option value="10">Top 10</option>
+          <option value="20">Top 20</option>
+        </select>
+        <label class="toggle-label toggle-label-offset">
+          <input id="searchDebug" type="checkbox" />
+          <span>Debug 模式</span>
+        </label>
+      </div>
+      <div id="searchResults" class="search-results"></div>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', path='page_search.js') }}"></script>
+{% endblock %}
