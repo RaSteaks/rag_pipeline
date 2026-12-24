@@ -101,7 +101,7 @@ def parse_file(path, settings, job, force=False):
     if fmt == ".pdf":
         engine = cfg.pdf_engine
         if engine == "auto":
-            engine = "mineru" if mineru.program(data).is_file() else "pymupdf"
+            engine = "mineru" if mineru.available(data) else "pymupdf"
     key = cache_key(content, engine, vision)
     root = data / "parsed" / key
     assets = root / "assets"

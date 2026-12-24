@@ -10,7 +10,7 @@ import pytest
 from rag.catalog import encode
 from rag.config import Problem
 from rag.jobs import Cancelled, Progress
-from rag.llama import Client, cleanup, gguf
+from rag.llama import Client, cleanup, find_server, gguf
 from rag.models import external
 from rag.retrieval import search
 
@@ -31,14 +31,78 @@ def test_query_prefix_and_embedding_validation(settings, monkeypatch):
     assert payloads[1]["input"][0].endswith("Query: raw")
 
 
+def test_server_paths(settings, tmp_path, monkeypatch):
+    install = tmp_path / "工具 llama.cpp"
+    server = install / "build" / "bin" / "Release" / "llama-server.exe"
+    server.parent.mkdir(parents=True)
+    server.touch(mode=0o700)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(settings.data)
+    for value in (str(server), str(server.parent), install.name, f'"~/{install.name}"'):
+        settings.save(models={"llama_server_path": value})
+        assert find_server(settings) == str(server)
+
+
+def test_server_auto_discovery_and_invalid_setting(admin, tmp_path, monkeypatch):
+    server = tmp_path / ("llama-server.exe" if os.name == "nt" else "llama-server")
+    server.touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    endpoint = "/api/v1/manager/models"
+    auto = admin.get(endpoint).json()["llama_server"]
+    assert auto["path"] == str(server) and auto["configured_path"] == ""
+    invalid = tmp_path / "llama-server.cmd"
+    invalid.touch(mode=0o700)
+    saved = admin.put(endpoint + "/settings", json={"llama_server_path": str(invalid)})
+    assert saved.status_code == 200
+    info = admin.get(endpoint).json()["llama_server"]
+    assert not info["found"] and info["path"] is None
+    assert info["configured_path"] == str(invalid)
+
+
+def test_bad_model_paths_do_not_block_settings_recovery(admin, tmp_path):
+    endpoint = "/api/v1/manager/models"
+    too_long = "x" * 1024
+    model = tmp_path / "embedding.gguf"
+    model.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+    paths = [too_long, "~unknown-rag-user-for-test/models", str(tmp_path)]
+    saved = admin.put(
+        endpoint + "/settings", json={"llama_server_path": too_long, "directories": paths}
+    )
+    assert saved.status_code == 200
+    result = admin.get(endpoint).json()
+    assert not result["llama_server"]["found"]
+    assert result["llama_server"]["configured_path"] == too_long
+    assert result["directories"] == paths and result["items"][0]["name"] == "embedding"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires POSIX permissions and a shell script.")
+def test_server_permission_and_failed_version_probe(service, tmp_path):
+    server = tmp_path / "llama-server"
+    server.write_text("#!/bin/sh\necho 'missing shared library' >&2\nexit 1\n")
+    service.settings.save(models={"llama_server_path": str(server)})
+    assert not service.models.describe()["llama_server"]["found"]
+    server.chmod(0o700)
+    info = service.models.describe()["llama_server"]
+    assert info["found"] and info["version"] is None
+
+
 @pytest.mark.skipif(os.name == "nt", reason="The fake binary uses a POSIX executable shebang.")
 def test_process_probe_restart_and_pid_guard(service, job, tmp_path):
-    server = tmp_path / "llama-server"
+    install = tmp_path / "本地 llama.cpp"
+    server = install / "build" / "bin" / "llama-server"
+    server.parent.mkdir(parents=True)
+    (server.parent / "version.txt").write_text("test build")
     server.write_text(
         f"#!{sys.executable}\n"
         + """
 import json,sys
 from http.server import BaseHTTPRequestHandler,HTTPServer
+from pathlib import Path
+version = Path("version.txt").read_text()
+if sys.argv[1:] == ["--version"]:
+    print(version)
+    sys.exit()
 args=sys.argv
 def get(flag):
     return args[args.index(flag)+1]
@@ -67,7 +131,8 @@ HTTPServer((get("--host"),int(get("--port"))),Handler).serve_forever()
     path = tmp_path / "embedding name.gguf"
     path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
     settings = service.settings
-    settings.save(models={"llama_server_path": str(server), "directories": [str(tmp_path)]})
+    settings.save(models={"llama_server_path": str(install), "directories": [str(tmp_path)]})
+    assert service.models.describe()["llama_server"]["version"] == "test build"
     spec = service.models.select("embedding", gguf(path)["model_id"], {"parallel": 2, "n_ctx": 256})
     result = service.models.load(job, spec)
     assert result["state"] == "ready"

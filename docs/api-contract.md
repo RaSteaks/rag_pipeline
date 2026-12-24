@@ -135,7 +135,7 @@ ModelState = {state:"not_selected"|"loading"|"ready"|"failed"|"stopped"|"disable
 Profile = {name,runtime,architecture|null,n_ctx_train|null,n_ctx|null,max_input_tokens,n_embd|null,
            n_params|null,size_bytes|null,quantization|null,pooling|null,latency_ms,
            checks:[{name,ok,detail}],detected_at}
-GET  /models -> {llama_server:{found,path|null,version|null}, directories:[],
+GET  /models -> {llama_server:{configured_path,found,path|null,version|null}, directories:[],
                  items:[{model_id,name,path,size_bytes,role:"embedding"|"reranker"|"other",
                          architecture|null,quantization|null,n_ctx_train|null,n_embd|null}],
                  embedding:ModelState, reranker:ModelState,
@@ -148,6 +148,7 @@ POST /models/reranker/disable
 DELETE /models/candidate
 POST /models/{role}/restart                                                    -> job
 ```
+- `llama_server_path` 可填安装目录或程序文件，相对路径以配置文件所在目录为准。留空时从 PATH 查找。`configured_path` 保留配置原值，`path` 返回实际找到的可执行文件绝对路径。
 - 选择模型后：用空闲端口启动候选进程，等待就绪，运行检测。Reranker 通过即切换；Embedding 通过后成为 `candidate`，构建完索引才真正切换。失败时现有模型和索引不受影响。
 - 模型进程退出、外部模型连不上或启动时加载失败，都会自动重试，间隔从 1 秒逐步加到 5 分钟。
 - 配置文件里的 `embedding`、`reranker` 在选择模型之后又被改动时，重启后以配置文件为准；`enabled: false` 时不向该模型发送任何内容。
@@ -221,11 +222,19 @@ Job = {job_id,kind:"model_load"|"index_build"|"index_activate"|"scan"|"ingest"|"
 GET /jobs?state=&limit=&offset=   GET /jobs/{id}   POST /jobs/{id}/cancel   POST /jobs/{id}/retry
 ```
 
-### PDF 引擎
+### 服务依赖与 PDF 引擎
 ```
+POST /dependencies/check -> {checked_at, pdf_engine:"auto"|"mineru"|"pymupdf",
+                             items:[{id:"pdf"|"mineru"|"mineru_models"|"vision"|"docx"|"html",
+                                     state:"ready"|"missing"|"disabled"|"configured"|"warning"|"failed",
+                                     version|null, detail}]}
 GET  /pdf -> {engine:"auto"|"mineru"|"pymupdf", items:[{id,name,installed,version|null,note}]}
 PUT  /pdf {engine}        POST /pdf/engines/mineru/install -> job
 ```
+- 依赖检测仅允许管理员发起。单项失败仍返回 200，各项独立报告。用隔离样本验证内置 PDF、DOCX 和 HTML 转 Markdown，不读取用户文档、不写入索引。
+- 未安装 MinerU 时，明确指定该引擎返回 `failed`，其余模式返回 `missing`。解析命令检查通过后才校验基础模型包。Flash 按需使用部分资源，完整包未通过校验仅提示 `warning`。不下载模型或执行识别。
+- `/pdf` 和自动选择只检查 MinerU 程序是否存在且可执行。为避免打开设置时启动子进程，`/pdf` 的 MinerU 版本返回 `null`，实际版本由 `/dependencies/check` 提供。
+- 图像描述关闭时返回 `disabled`。本地包与模型文件、在线 API 配置检查通过时返回 `configured`。服务模式只请求已配置地址下的 `/v1/models`，不跟随重定向，不发送文档。响应不包含密钥、外部响应原文或子进程输出。
 
 ### 代码更新与服务
 ```

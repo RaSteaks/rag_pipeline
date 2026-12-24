@@ -11,7 +11,7 @@ uploads:
   max_mb: 512              # 单个文件的上传上限（MiB，1–16384）
 
 models:
-  llama_server_path: ""    # 留空时从 PATH 查找 llama-server
+  llama_server_path: ""    # llama.cpp 安装目录或程序路径，相对路径以配置文件为准。留空时从 PATH 查找
   directories: []          # 也可在管理页设置 GGUF 目录
 
 # 可选。已有外部 llama.cpp 服务可填写服务根地址与模型名。

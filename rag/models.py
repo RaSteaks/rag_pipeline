@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import subprocess
 import threading
@@ -8,7 +9,7 @@ from pathlib import Path
 from .catalog import encode
 from .config import Problem
 from .jobs import Cancelled, Progress
-from .llama import Client, cleanup, digest, find_server, gguf
+from .llama import Client, cleanup, digest, find_server, gguf, server_process_options
 
 ROLES = ("embedding", "reranker")
 
@@ -80,7 +81,13 @@ class Models:
     def available(self):
         items = []
         for directory in self.settings.cfg.models.directories:
-            for path in Path(directory).expanduser().glob("**/*.gguf"):
+            try:
+                root = Path(directory).expanduser()
+            except RuntimeError:  # Unknown home directory, keep other model folders available.
+                continue
+            if not os.path.isdir(root):
+                continue
+            for path in root.glob("**/*.gguf"):
                 try:
                     path = path.resolve()
                     stat = path.stat()
@@ -139,8 +146,16 @@ class Models:
         version = None
         if path:
             try:
-                proc = subprocess.run([path, "--version"], capture_output=True, timeout=4, check=False)
-                version = (proc.stdout or proc.stderr).decode(errors="replace").strip()[:512] or None
+                proc = subprocess.run(
+                    [path, "--version"],
+                    capture_output=True,
+                    timeout=4,
+                    check=False,
+                    **server_process_options(path),
+                )
+                if proc.returncode == 0:
+                    output = (proc.stdout or proc.stderr).decode(errors="replace").strip()
+                    version = output[:512] or None
             except (OSError, subprocess.TimeoutExpired):
                 version = None
         candidate = None
@@ -150,7 +165,12 @@ class Models:
             )
             candidate = {"model": self.state("candidate"), "job_id": job["job_id"] if job else None}
         return {
-            "llama_server": {"found": bool(path), "path": path, "version": version},
+            "llama_server": {
+                "configured_path": self.settings.cfg.models.llama_server_path,
+                "found": bool(path),
+                "path": path,
+                "version": version,
+            },
             "directories": self.settings.cfg.models.directories,
             "items": self.available(),
             "embedding": self.state("embedding"),

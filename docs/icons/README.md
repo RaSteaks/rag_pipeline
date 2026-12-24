@@ -8,7 +8,7 @@
 | 管理页 | <img src="manager.png" width="140" alt="落日色的一叠文档"> | [manager.blend](manager.blend) | `static/favicon-manager.ico` |
 | 登录页 | <img src="login.png" width="140" alt="蓝色的文档切片"> | [login.blend](login.blend) | `static/favicon-login.ico` |
 
-大图是 1024×1024 的透明底 PNG。
+大图是 1024×1024 的透明底 PNG。`static/art/` 里是由它们缩小的 WebP，用在顶栏和登录页。脚本不会更新这几张，重新渲染后需要手动导出。
 
 ## 重新生成
 

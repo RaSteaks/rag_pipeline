@@ -14,6 +14,8 @@ function nextUrl() {
   return "/manager";
 }
 
+const art = () => h("div", { class: "login-art" }, h("img", { src: "/static/art/login.webp", alt: "", width: "706", height: "792" }));
+
 function render(session) {
   const setup = session.setup_required;
   const error = h("p", { class: "form-error", role: "alert", hidden: true });
@@ -48,7 +50,7 @@ function render(session) {
       button.disabled = false;
     }
   });
-  put(main, form);
+  put(main, art(), form);
   $("input", form).focus();
 }
 
@@ -57,6 +59,6 @@ try {
   if (session.role === "admin") location.replace(nextUrl());
   else render(session);
 } catch (e) {
-  put(main, h("div", { class: "login-form" }, h("h1", {}, "无法登录"), h("p", {}, e.message),
+  put(main, art(), h("div", { class: "login-form" }, h("h1", {}, "无法登录"), h("p", {}, e.message),
     h("button", { class: "btn", onclick: () => location.reload() }, "重试")));
 }

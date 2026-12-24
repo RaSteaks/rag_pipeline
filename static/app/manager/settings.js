@@ -46,15 +46,18 @@ export default async function settings(ctx) {
       h("label", { class: "option" }, h("input", { type: "radio", name: "engine", value: "auto", checked: pdf.engine === "auto" }),
         h("span", {}, h("strong", {}, "自动选择"), h("span", { class: "hint" }, "装了 MinerU 就用它，否则用内置解析。"))),
       pdf.items.map((e) => h("label", { class: "option" }, h("input", { type: "radio", name: "engine", value: e.id, checked: pdf.engine === e.id, disabled: !e.installed }),
-        h("span", {}, h("strong", {}, e.name, e.version && ` ${e.version}`, !e.installed && "（未安装）"), h("span", { class: "hint" }, e.note))))),
+        h("span", {}, h("strong", {}, e.name, e.version && ` ${e.version}`, !e.installed && "（不可用）"), h("span", { class: "hint" }, e.note))))),
     h("p", { class: "meta" }, "更换后只影响之后处理的文件。已有文件可以在“文件”里重新解析。"),
-  ], (d) => api("/manager/pdf", { method: "PUT", body: { engine: d.get("engine") } }));
+  ], (d) => {
+    if (!d.has("engine")) throw new Error("当前解析引擎不可用，请改用“自动选择”或 PyMuPDF。");
+    return api("/manager/pdf", { method: "PUT", body: { engine: d.get("engine") } });
+  });
   const installBox = h("div", { class: "job-box" });
   const mineru = pdf.items.find((e) => e.id === "mineru");
 
   put(ctx.main, heading("设置"), restart, h("div", { class: "stack" },
     panel("访问", access),
-    panel("PDF 解析", engine, installBox, mineru && !mineru.installed && h("div", { class: "actions" }, action("安装 MinerU", async () => {
+    panel("PDF 解析", h("a", { href: "/manager/dependencies" }, "检测 PDF 转 Markdown 和 OCR 依赖"), engine, installBox, mineru && !mineru.installed && h("div", { class: "actions" }, action("安装 MinerU", async () => {
       const job = await confirm("安装 MinerU？", "它对复杂排版、表格、公式和扫描件的识别更好，但需要下载几个 GB 的程序和模型，处理也更慢。会装在独立环境里，不影响现有服务。", "安装", () => post("/pdf/engines/mineru/install"), false);
       if (job) follow(ctx, job.job_id, installBox, (j) => { if (j.state === "succeeded") reload(); });
     }))),
@@ -91,4 +94,5 @@ export default async function settings(ctx) {
         submit: (f) => api("/manager/config", { method: "PUT", body: { yaml_text: f.get("yaml"), version: cfg.version } }) });
       if (saved) { toast("配置已保存"); await reload(); }
     })))));
+  if (ctx.params.get("section") === "pdf") engine.closest("section").scrollIntoView();
 }

@@ -1,5 +1,6 @@
 import { api, query } from "./api.js";
 import { h, $, put, icon, num, pages, purgeText, empty, toast } from "./dom.js";
+import { css as tintOf } from "./glass.js";
 import { renderMarkdown } from "./markdown.js";
 import { store } from "./prefs.js";
 import { readUrl } from "./browse.js";
@@ -145,18 +146,22 @@ export function renderToc(state, box) {
   put(box, h("ul", {}, top.map(row)));
 }
 
-/* 书口：按页码比例画出全书章节，标出当前位置和搜索命中 */
+/* 书口：按页码比例画出全书章节，标出当前位置和搜索命中。颜色从珊瑚到紫，和首页的切片一样 */
 function foreEdge(tree, hits, doc) {
   const total = doc.pages || tree.nodes.size;
   const at = (node) => (doc.pages ? (node.page_start || 1) - 1 : node.index);
   const el = h("nav", { class: "fore-edge", "aria-label": "全书位置" });
   if (tree.nodes.size < 3) { el.hidden = true; return { el, move() {} }; }
   const pct = (v) => `${Math.min(100, Math.max(0, (v / total) * 100))}%`;
-  for (const [i, node] of tree.roots.entries()) {
-    const next = tree.roots[i + 1];
+  const leaves = new Map();
+  const tops = chapters(tree);
+  for (const [i, node] of tops.entries()) {
+    const next = tops[i + 1];
     const a = h("a", { class: "leaf", href: readUrl(doc.doc_id, node.section_id), title: [node.title, pages(node.page_start)].filter(Boolean).join("，"), "aria-label": node.title });
     a.style.top = pct(at(node));
     a.style.height = `max(4px, calc(${pct((next ? at(next) : total) - at(node))} - 2px))`;
+    a.style.setProperty("--tint", tintOf(0, i / Math.max(1, tops.length - 1)));
+    leaves.set(node.section_id, a);
     el.append(a);
   }
   for (const [section, chunk] of hits?.sections || []) {
@@ -168,7 +173,12 @@ function foreEdge(tree, hits, doc) {
   }
   const here = h("span", { class: "here", "aria-hidden": "true" });
   el.append(here);
-  return { el, move(node) { here.style.top = pct(at(node)); } };
+  return { el, move(node) {
+    here.style.top = pct(at(node));
+    let top = node;
+    while (top && !leaves.has(top.section_id)) top = tree.nodes.get(top.parent_id);
+    for (const [id, a] of leaves) a.classList.toggle("on", id === top?.section_id);
+  } };
 }
 
 // 阅读页和首页弹出的正文共用。url 决定章节之间的链接指向哪里

@@ -48,7 +48,7 @@ export default async function models(ctx) {
     if (data.candidate?.job_id && !jobRunning) track({ job_id: data.candidate.job_id });
     put(body,
       !data.llama_server.found && h("p", { class: "notice error" },
-        "没有找到 llama-server。请先安装 llama.cpp，或在“模型设置”里填写它的位置。"),
+        "没有找到可执行的 llama-server。请在“模型设置”里检查安装目录、程序路径和执行权限。"),
       h("div", { class: "columns two" }, ["embedding", "reranker"].map((role) => roleCard(role, data))));
     await refreshPlan(data);
   }
@@ -119,12 +119,15 @@ export default async function models(ctx) {
 
   async function openSettings() {
     const data = await ctx.get("/manager/models");
+    const server = data.llama_server;
     const saved = await dialog({
       title: "模型设置", submitText: "保存",
       body: [
         field("模型文件夹", h("textarea", { name: "directories", rows: "4", spellcheck: "false" }, data.directories.join("\n")), "存放 .gguf 文件的位置，每行一个，会包含子文件夹。"),
-        field("llama-server 位置", h("input", { name: "path", value: data.llama_server.path || "", spellcheck: "false" }),
-          data.llama_server.version ? `当前版本 ${data.llama_server.version}` : "留空时自动查找。"),
+        field("llama-server 位置", h("input", { name: "path", value: server.configured_path || "", spellcheck: "false" }),
+          "填写服务所在电脑上的 llama.cpp 安装目录或 llama-server 完整路径。留空时从 PATH 查找。"),
+        server.path && h("p", { class: "hint" }, `已找到 ${server.path}`,
+          server.version ? `（${server.version}）` : "，未能获取版本，请检查配套动态库。"),
       ],
       submit: (form) => api("/manager/models/settings", { method: "PUT", body: {
         directories: form.get("directories").split("\n").map((s) => s.trim()).filter(Boolean), llama_server_path: form.get("path").trim(),

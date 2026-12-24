@@ -19,6 +19,10 @@ import requests
 from .catalog import encode, uid
 from .config import Problem, atomic
 
+SERVER_NAMES = (
+    ("llama-server.exe", "llama-server") if os.name == "nt" else ("llama-server", "llama-server.exe")
+)
+
 
 def digest(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()[:32]
@@ -119,14 +123,47 @@ def gguf(path):
 
 
 def find_server(settings):
-    value = settings.cfg.models.llama_server_path or shutil.which("llama-server")
-    if not value:
+    value = settings.cfg.models.llama_server_path.strip()
+    if value:
+        # Windows "Copy as path" includes quotes. An explicit location overrides PATH even if offline.
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if not value:
+            return None
+        try:
+            path = settings.path.parent / Path(value).expanduser()
+        except RuntimeError:  # Unknown home directory.
+            return None
+    else:
+        found = shutil.which("llama-server")
+        if not found:
+            return None
+        path = Path(found).absolute()
+
+    # Invalid or unreadable settings must not prevent reopening the settings form.
+    if os.path.isdir(path):
+        # Check known release and CMake output locations without searching an arbitrary tree.
+        subdirs = ("", "bin", "build/bin", "build/bin/Release", "bin/Release", "Release")
+        candidates = (path / subdir / name for subdir in subdirs for name in SERVER_NAMES)
+    elif path.name.lower() in SERVER_NAMES:
+        candidates = (path,)
+    else:
+        # Windows may implicitly shell out for batch files.
         return None
-    path = Path(value)
-    # Only a native executable is supported. Windows may implicitly shell out for batch files.
-    if path.name.lower() not in ("llama-server", "llama-server.exe") or not path.is_file():
-        return None
-    return str(path.absolute())
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def server_process_options(server):
+    # Release archives ship backends and shared libraries beside the executable.
+    # Keep the search path local to the child, including during the version probe.
+    directory = Path(server).resolve().parent
+    key = {"win32": "PATH", "darwin": "DYLD_LIBRARY_PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
+    env = os.environ.copy()
+    env[key] = str(directory) + (os.pathsep + env[key] if env.get(key) else "")
+    return {"cwd": directory, "env": env}
 
 
 def cleanup(data):
@@ -140,7 +177,7 @@ def cleanup(data):
                 and args == child.cmdline()
                 and record["alias"].startswith("rag-")
                 and record["alias"] in args
-                and Path(args[0]).name.lower() in {"llama-server", "llama-server.exe"}
+                and Path(args[0]).name.lower() in SERVER_NAMES
                 and not psutil.pid_exists(record["parent"])
             ):
                 child.terminate()
@@ -198,7 +235,9 @@ class Client:
         if self.spec["runtime"] == "managed":
             server = find_server(self.settings)
             if not server:
-                raise Problem("未找到 llama-server，请安装 llama.cpp 并在模型设置指定程序路径。")
+                raise Problem(
+                    "未找到可执行的 llama-server，请在模型设置中检查程序路径、安装目录和执行权限。"
+                )
             path = Path(self.spec["path"])
             if not path.is_file() or gguf(path)["model_id"] != self.spec["model_id"]:
                 raise Problem("模型文件已移动或变更，请重新选择。")
@@ -239,9 +278,18 @@ class Client:
             if logfile.exists() and logfile.stat().st_size > 16 * 1024 * 1024:
                 logfile = logfile.with_name(self.role + "-" + str(port) + ".log")
             with logfile.open("ab") as log:
-                self.process = subprocess.Popen(
-                    args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
-                )
+                try:
+                    self.process = subprocess.Popen(
+                        args,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        **server_process_options(server),
+                    )
+                except OSError as exc:
+                    raise Problem(
+                        "无法启动 llama-server，请检查程序架构、执行权限和配套动态库。", 503
+                    ) from exc
             atomic(
                 self.pidfile,
                 encode(
@@ -258,7 +306,9 @@ class Client:
             while time.monotonic() < deadline:
                 job.check()
                 if self.process.poll() is not None:
-                    raise Problem("模型进程退出，请检查内存、GGUF 和模型日志。", 503)
+                    raise Problem(
+                        f"llama-server 已退出，请检查配套动态库、内存、GGUF 和 {logfile.name}。", 503
+                    )
                 try:
                     if self.session.get(self.endpoint + "/health", timeout=1).ok:
                         break

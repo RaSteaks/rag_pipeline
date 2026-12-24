@@ -21,7 +21,7 @@ function topbar(session, showSearch) {
     type: "search", name: "q", value: params.get("q") || "", placeholder: "搜索知识库", "aria-label": "搜索知识库", maxlength: "500",
   });
   put($("#topbar"),
-    h("a", { class: "brand", href: "/" }, "知识库"),
+    h("a", { class: "brand", href: "/", "aria-label": "知识库" }, h("img", { src: "/static/art/reader.webp", alt: "", width: "30", height: "30" }), h("span", {}, "知识库")),
     h("a", { href: "/library", class: "nav", "aria-current": location.pathname === "/library" ? "page" : null }, "全部文档"),
     showSearch && h("form", { class: "top-search", role: "search", onsubmit: (e) => {
       e.preventDefault();
@@ -51,7 +51,7 @@ async function route() {
   const match = url.pathname.match(/^\/read\/([^/]+)$/);
   const isHome = !match && url.pathname !== "/library" && !params.get("q");
   topbar(session, !isHome);
-  document.body.dataset.view = match ? "read" : "browse";
+  document.body.dataset.view = match ? "read" : isHome ? "home" : "browse";
   const ctx = {
     main, params, go, upload,
     admin: isAdmin(),

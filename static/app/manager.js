@@ -1,18 +1,19 @@
 import { api, toLogin } from "./api.js";
-import { h, $, put, empty, dialog, field, toast } from "./dom.js";
+import { h, $, put, icon, empty, dialog, field, toast } from "./dom.js";
 import overview from "./manager/overview.js";
 import models from "./manager/models.js";
 import folders from "./manager/folders.js";
 import files from "./manager/files.js";
 import jobs from "./manager/jobs.js";
 import indexes from "./manager/indexes.js";
+import dependencies from "./manager/dependencies.js";
 import update from "./manager/update.js";
 import settings from "./manager/settings.js";
 import logs from "./manager/logs.js";
 
 const SECTIONS = [
   ["", "概览", overview], ["models", "模型与切片", models], ["folders", "文件夹", folders], ["files", "文件", files],
-  ["jobs", "任务", jobs], ["indexes", "索引版本", indexes], ["update", "代码更新", update],
+  ["jobs", "任务", jobs], ["indexes", "索引版本", indexes], ["dependencies", "服务依赖", dependencies], ["update", "代码更新", update],
   ["settings", "设置", settings], ["logs", "日志", logs],
 ];
 
@@ -30,7 +31,7 @@ export function go(target) {
 
 function nav(active) {
   put($("#sections"), h("ul", {}, SECTIONS.map(([id, label]) => h("li", {},
-    h("a", { href: url(id), "aria-current": id === active ? "page" : null }, label)))));
+    h("a", { href: url(id), "aria-current": id === active ? "page" : null }, icon(id || "overview"), label)))));
   $("[aria-current]", $("#sections"))?.scrollIntoView({ block: "nearest", inline: "center" });
 }
 
@@ -136,8 +137,9 @@ try {
   const session = await api("/auth/session", { redirect: false });
   if (session.role !== "admin") toLogin();
   else {
-    put($("#topbar"), h("a", { class: "brand", href: "/" }, "知识库"), h("span", {}, "管理"), h("span", { class: "spacer" }),
-      h("button", { class: "btn quiet", onclick: () => account(session) }, session.username || "账户"),
+    put($("#topbar"), h("a", { class: "brand", href: "/manager", "aria-label": "管理" }, h("img", { src: "/static/art/manager.webp", alt: "", width: "30", height: "30" }), h("span", {}, "管理")),
+      h("a", { class: "nav", href: "/" }, "返回知识库"), h("span", { class: "spacer" }),
+      h("button", { class: "btn quiet account", title: session.username, onclick: () => account(session) }, session.username || "账户"),
       h("button", { class: "btn quiet", onclick: logout }, "退出登录"));
     await route();
   }

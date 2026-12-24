@@ -27,16 +27,25 @@ def program(data, name="mineru-kit"):
     )
 
 
-def run(data, args, job):
-    env = os.environ | {
+def available(data):
+    """Fast check for engine selection. Only the manager diagnostic launches the CLI to verify it."""
+    path = program(data)
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def environment(data):
+    return os.environ | {
         "MINERU_HOME": str(data / "mineru-home"),
         "HF_HOME": str(data / "hf"),
         "PYTHONUTF8": "1",
         "PYTHONNOUSERSITE": "1",
     }
+
+
+def run(data, args, job):
     with (data / "mineru.log").open("ab") as log:
         child = subprocess.Popen(
-            args, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL
+            args, env=environment(data), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL
         )
         try:
             while child.poll() is None:
@@ -54,9 +63,14 @@ def run(data, args, job):
                     child.wait()
 
 
-def install(data, job):
+def install_requirement():
     if not (3, 11) <= sys.version_info[:2] < (3, 15):
-        raise Problem("MinerU 需要 Python 3.11–3.14，请使用 Python 3.12 启动服务后重试。")
+        return "MinerU 需要 Python 3.11–3.14，请使用 Python 3.12 启动服务后重试。"
+
+
+def install(data, job):
+    if requirement := install_requirement():
+        raise Problem(requirement)
     job("创建独立环境")
     run(data, [sys.executable, "-m", "venv", str(data / "mineru")], job)
     job("安装 MinerU")

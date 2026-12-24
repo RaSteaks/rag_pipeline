@@ -171,10 +171,22 @@ const ICONS = {
   type: "M4 20 10 5l6 15M6.2 15h7.6M16 11h5M18.5 11v9",
   upload: "M12 16V4M7 9l5-5 5 5M4 20h16",
   close: "M5 5l14 14M19 5 5 19",
+  back: "M14 6l-6 6 6 6",
   plus: "M12 5v14M5 12h14",
   minus: "M5 12h14",
   net: "M12 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM5 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM10.5 8.6 6.5 15.4M13.5 8.6l4 6.8M8 18h8",
   menu: "M4 7h16M4 12h16M4 17h16",
+  // 管理页栏目
+  overview: "M4 4h7v9H4zM13 4h7v5h-7zM13 12h7v8h-7zM4 16h7v4H4z",
+  models: "M12 3 3 7.5l9 4.5 9-4.5zM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5",
+  folders: "M3 6h6l2 2.5h10V19H3z",
+  files: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h4",
+  jobs: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5V12l3 2",
+  indexes: "M5 5c0-1.5 3-2.5 7-2.5S19 3.5 19 5v14c0 1.5-3 2.5-7 2.500S5 20.5 5 19zM5 5c0 1.5 3 2.5 7 2.500S19 6.5 19 5M5 12c0 1.5 3 2.5 7 2.500s7-1 7-2.5",
+  dependencies: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
+  update: "M20 11a8 8 0 1 0-2.3 6.300M20 5v6h-6",
+  settings: "M4 7h9M17 7h3M4 17h3M11 17h9M15 4.500v5M9 14.500v5",
+  logs: "M4 5h16v14H4zM7.5 9.500l2.5 2.5-2.5 2.500M13 15h4",
 };
 export function icon(name) {
   const ns = "http://www.w3.org/2000/svg";
@@ -183,7 +195,7 @@ export function icon(name) {
   svg.setAttribute("class", "icon");
   svg.setAttribute("aria-hidden", "true");
   const path = document.createElementNS(ns, "path");
-  path.setAttribute("d", ICONS[name]);
+  path.setAttribute("d", ICONS[name] || ICONS.list);
   svg.append(path);
   return svg;
 }

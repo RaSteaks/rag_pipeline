@@ -8,7 +8,7 @@ import pymupdf
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .. import __version__, mineru
+from .. import __version__, dependencies, mineru
 from ..config import Folder, Problem, validate_endpoint
 from ..jobs import present
 from ..models import external
@@ -377,9 +377,13 @@ def router(s):
     def retry(id: str):
         return s.jobs.retry(id)
 
+    @api.post("/dependencies/check")
+    def check_dependencies():
+        return dependencies.check(s)
+
     @api.get("/pdf")
     def engines():
-        installed = mineru.program(settings.data).is_file()
+        installed = mineru.available(settings.data)
         return {
             "engine": settings.cfg.pdf_engine,
             "items": [
@@ -394,7 +398,8 @@ def router(s):
                     "id": "mineru",
                     "name": "MinerU",
                     "installed": installed,
-                    "version": mineru.VERSION if installed else None,
+                    # The installation pin is not evidence of the actual executable's version.
+                    "version": None,
                     "note": "独立环境，首次解析需要下载模型，适合扫描件、表格与公式。",
                 },
             ],
