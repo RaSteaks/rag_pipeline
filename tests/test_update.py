@@ -53,6 +53,201 @@ def repo(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def feature(repo):
+    supervisor, _, run = repo
+    root = supervisor.root
+    source = root.parent / "source"
+    run(root, "merge", "--ff-only", "origin/main")
+    run(source, "switch", "-c", "feat/reader")
+    run(root, "fetch", "origin")
+    run(root, "switch", "--track", "origin/feat/reader")
+    # Both cached refs still equal HEAD. Only the remote feature branch advances.
+    (source / "item").write_text("three")
+    run(source, "commit", "-am", "third")
+    return supervisor, source, run
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_check_and_apply_follow_the_current_branch(admin, settings, feature, monkeypatch, rollback):
+    supervisor, source, run = feature
+    root = supervisor.root
+    # A developer's normal merge preference must not turn a fast-forward into
+    # an uncommitted squash or let the supervisor report a false success.
+    run(root, "config", "branch.feat/reader.mergeOptions", "--squash")
+    local = update.git(root, "rev-parse", "HEAD")
+    remote = update.git(source, "rev-parse", "HEAD")
+    assert update.git(root, "rev-parse", "origin/feat/reader") == local != remote
+    monkeypatch.setattr("rag.service.ROOT", root)
+    admin.app.state.service.nonce = "test"
+    base = "/api/v1/manager"
+    status = admin.post(base + "/update/check").json()
+    assert status["branch"] == "feat/reader" and status["target"] == "origin/feat/reader"
+    assert status["can_update"] and status["ahead"] == 0 and status["behind"] == 1
+    assert status["target_commit"] == remote and status["commits"][0]["subject"] == "third"
+    assert update.git(root, "rev-parse", "origin/feat/reader") == remote
+    assert (
+        update.git(root, "rev-parse", "HEAD") == update.git(root, "rev-parse", "origin/main") == local
+    )
+    assert (root / "item").read_text() == "two"
+    overview = admin.get(base + "/overview").json()["update"]
+    assert overview["behind"] == 1 and overview["target_commit"] == remote
+    result = admin.post(
+        base + "/update/apply",
+        json={
+            "expected_commit": remote,
+            "checked_at": status["checked_at"],
+            "password": "long-password",
+        },
+    )
+    assert result.status_code == 202
+    request = update.read(settings.data / "control.json")
+    assert request["branch"] == "feat/reader" and request["target"] == status["target"]
+
+    def check(payload):
+        if rollback and update.git(root, "rev-parse", "HEAD") == remote:
+            raise update.UpdateError("启动失败")
+
+    monkeypatch.setattr(supervisor, "check", check)
+    monkeypatch.setattr(update, "install", lambda root, proxy_mode: None)
+    supervisor.apply(request)
+    state = update.read(supervisor.data / "update.json")
+    assert state["phase"] == ("rolled_back" if rollback else "done")
+    assert update.revision(root) == ("feat/reader", local if rollback else remote)
+    assert (root / "item").read_text() == ("two" if rollback else "three")
+
+
+def test_check_missing_upstream_does_not_reuse_cached_result(admin, feature, monkeypatch):
+    supervisor, source, run = feature
+    monkeypatch.setattr("rag.service.ROOT", supervisor.root)
+    api = "/api/v1/manager"
+    run(supervisor.root, "pull", "--ff-only")
+    latest = admin.post(api + "/update/check").json()
+    assert latest["behind"] == latest["ahead"] == 0
+    assert latest["target_commit"] == latest["commit"]
+    run(source, "branch", "-m", "removed")
+    failed = admin.post(api + "/update/check").json()
+    assert failed["checked_at"] and failed["progress"]["phase"] == "failed"
+    assert not failed["can_update"] and failed["block_reason"]
+    for report in (failed, admin.get(api + "/overview").json()["update"]):
+        assert report["target_commit"] is report["behind"] is report["ahead"] is None
+
+
+def test_unchecked_status_cannot_offer_a_cached_update(repo):
+    supervisor, request, _ = repo
+    result = update.inspect(supervisor.root, True)
+    assert result["target"] == "origin/main" and result["commit"] == request["from"]
+    assert result["checked_at"] is result["target_commit"] is None
+    assert result["ahead"] is result["behind"] is None
+    assert not result["can_update"] and not result["commits"]
+
+
+@pytest.mark.parametrize("change", ["local_commit", "new_check", "no_check"])
+def test_apply_rejects_an_outdated_confirmation(admin, settings, feature, monkeypatch, change):
+    supervisor, source, run = feature
+    root = supervisor.root
+    run(source, "commit", "--allow-empty", "-m", "fourth")
+    monkeypatch.setattr("rag.service.ROOT", root)
+    service = admin.app.state.service
+    service.nonce = "test"
+    service.update = update.inspect(root, True)
+    api = "/api/v1/manager/update"
+    body = {"password": "long-password", "expected_commit": update.git(source, "rev-parse", "HEAD")}
+    if change != "no_check":
+        shown = admin.post(api + "/check").json()
+        assert shown["can_update"] and shown["target_commit"] == body["expected_commit"]
+        body["checked_at"] = shown["checked_at"]
+        if change == "local_commit":
+            # HEAD advanced independently but the same remote tip is still a fast-forward.
+            run(root, "merge", "--ff-only", "origin/feat/reader^")
+        else:
+            # Another tab checked a different branch tracking the same remote commit.
+            run(root, "branch", "-m", "release")
+            latest = admin.post(api + "/check").json()
+            assert latest["branch"] == "release" and latest["target_commit"] == shown["target_commit"]
+    response = admin.post(api + "/apply", json=body)
+    assert response.status_code == 409 and "重新检查" in response.text
+    assert not service.stopping and not (settings.data / "control.json").exists()
+
+
+def test_auto_scan_started_during_preflight_blocks_restart(admin, settings, repo, monkeypatch):
+    supervisor, request, _ = repo
+    monkeypatch.setattr("rag.service.ROOT", supervisor.root)
+    service = admin.app.state.service
+    service.nonce = "test"
+    assert service.check_update()["can_update"]
+    preflight = update.preflight
+
+    def check_while_busy(*args, **kwargs):
+        previous = preflight(*args, **kwargs)
+        service.jobs.schedule_scan({service.watch.folders()[0]["id"]: False})
+        return previous
+
+    monkeypatch.setattr(update, "preflight", check_while_busy)
+    with service.watch.lock:
+        response = admin.post(
+            "/api/v1/manager/update/apply",
+            json={"expected_commit": request["to"], "password": "long-password"},
+        )
+        assert response.status_code == 409 and "任务" in response.text
+        assert not service.stopping and not (settings.data / "control.json").exists()
+
+
+def test_untracked_branch_checks_same_name_and_distinguishes_ahead_and_diverged(feature):
+    supervisor, source, run = feature
+    root = supervisor.root
+    run(root, "branch", "--unset-upstream")
+    status = update.inspect(root, True, fetch=True)
+    assert status["target"] == "origin/feat/reader" and status["behind"] == 1
+    run(root, "merge", "--ff-only", status["target_commit"])
+    run(root, "commit", "--allow-empty", "-m", "local")
+    ahead = update.inspect(root, True, fetch=True)
+    assert ahead["ahead"] == 1 and ahead["behind"] == 0 and not ahead["can_update"]
+    run(source, "commit", "--allow-empty", "-m", "remote")
+    diverged = update.inspect(root, True, fetch=True)
+    assert diverged["ahead"] == diverged["behind"] == 1 and not diverged["can_update"]
+    assert "快进" in diverged["block_reason"]
+    run(root, "switch", "--detach")
+    detached = update.inspect(root, True, fetch=True)
+    assert not detached["can_update"] and detached["target"] is None
+    assert "HEAD" in detached["block_reason"]
+
+
+def test_renamed_local_branch_tracks_remote_and_cannot_switch_during_apply(feature, monkeypatch):
+    supervisor, _, run = feature
+    root = supervisor.root
+    run(root, "remote", "rename", "origin", "upstream")
+    run(root, "branch", "-m", "release")
+    status = update.inspect(root, True, fetch=True)
+    assert status["target"] == "upstream/feat/reader" and status["can_update"]
+    request = {
+        "branch": "release",
+        "target": status["target"],
+        "from": status["commit"],
+        "to": status["target_commit"],
+    }
+    run(root, "branch", "-m", "different")
+    monkeypatch.setattr(supervisor, "launch", lambda: None)
+    supervisor.apply(request)
+    assert "分支" in update.read(supervisor.data / "update.json")["error"]
+    assert update.revision(root) == ("different", status["commit"])
+
+
+def test_check_refreshes_git_upstream_without_overwriting_another_fetch(feature):
+    supervisor, source, run = feature
+    root = supervisor.root
+    run(root, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/mirror/*")
+    run(root, "fetch", "origin")
+    before = update.git(root, "rev-parse", "@{upstream}")
+    fetch_head = (root / ".git" / "FETCH_HEAD").read_bytes()
+    run(source, "commit", "--allow-empty", "-m", "after mirror")
+    status = update.inspect(root, True, fetch=True)
+    assert status["target"] == "origin/feat/reader" and status["can_update"]
+    assert update.git(root, "rev-parse", "@{upstream}") == status["target_commit"] != before
+    assert (root / ".git" / "FETCH_HEAD").read_bytes() == fetch_head
+    assert update.preflight(root, status["target_commit"], status["commit"]) == status["commit"]
+
+
+@pytest.fixture
 def download_server(repo, monkeypatch):
     """Serve a disposable dumb HTTP Git remote and record direct vs absolute proxy requests."""
     supervisor, _, run = repo
@@ -145,6 +340,7 @@ def test_proxy_settings_and_supervisor_handoff(admin, settings, repo, monkeypatc
     monkeypatch.setattr("rag.service.ROOT", supervisor.root)
     monkeypatch.setenv("HTTPS_PROXY", "http://login:secret@localhost:1234")
     service.nonce = "test"
+    assert service.check_update()["can_update"]
     service.request("apply", request["to"])
     control = (settings.data / "control.json").read_text()
     assert json.loads(control)["download_proxy"] == "tun" and "secret" not in control
@@ -226,8 +422,8 @@ def test_reject_unsafe_checkout(repo):
     with pytest.raises(update.UpdateError, match="快进"):
         update.preflight(s.root, request["to"])
     run(s.root, "branch", "-m", "other")
-    with pytest.raises(update.UpdateError, match="main"):
-        update.preflight(s.root, request["to"])
+    with pytest.raises(update.UpdateError, match="分支"):
+        update.preflight(s.root, request["to"], branch="main")
 
 
 def test_supervisor_restarts_real_child(tmp_path, monkeypatch):

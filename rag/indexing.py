@@ -5,6 +5,7 @@ import shutil
 import sys
 import threading
 import time
+from collections import defaultdict
 from pathlib import Path
 
 from . import chunking
@@ -14,6 +15,8 @@ from .jobs import Cancelled
 from .llama import Client, digest
 from .parsing import notes, parse_file
 from .retrieval import terms
+
+PURGE_WINDOW = 100
 
 
 def signature(path):
@@ -51,6 +54,7 @@ class Index:
         self.db = db
         self.models = models
         self.publish = threading.RLock()
+        self.parsing = {}
         self.chroma_lock = threading.Lock()
         self.chroma = None
         # Compare vectors and catalogue once per start, and again after a failed query.
@@ -278,16 +282,21 @@ class Index:
             )
         return set(old) - {c["chunk_id"] for c in chunks}
 
-    def discard(self, version, ids):
+    def discard(self, version, ids, *, strict=False):
         if version != "keyword" and ids:
-            from chromadb.errors import ChromaError
+            from chromadb.errors import ChromaError, NotFoundError
 
             try:
                 collection = self.collection(version)
                 ids = list(ids)
                 for i in range(0, len(ids), 1000):
                     collection.delete(ids=ids[i : i + 1000])
-            except (ChromaError, OSError, RuntimeError, ValueError):
+            except (ChromaError, OSError, RuntimeError, ValueError) as exc:
+                if strict:
+                    # A missing collection has no vectors left to purge.
+                    if isinstance(exc, NotFoundError):
+                        return
+                    raise
                 self.db.log("清理旧向量失败，检索已过滤旧记录。请检查磁盘后重建。", "WARNING")
 
     def fail(self, doc, exc):
@@ -308,7 +317,24 @@ class Index:
 
     def ingest(self, doc, job, force=False):
         id = doc["doc_id"]
-        if not self.db.count("folders", "id=? AND enabled", (doc["folder_id"],)):
+
+        def reserve(cache):
+            # Protect a reused cache from removal before the new row references it.
+            with self.publish:
+                self.parsing[id] = cache
+
+        def status(value):
+            return self.db.write(
+                "UPDATE documents SET status=? WHERE doc_id=? AND folder_id IS NOT NULL", (value, id)
+            )
+
+        def attached():
+            return self.db.count("documents", "doc_id=? AND folder_id IS NOT NULL", (id,))
+
+        folder = self.db.one("SELECT enabled FROM folders WHERE id=?", (doc["folder_id"],))
+        if not folder:
+            return 0
+        if not folder["enabled"]:
             raise Problem("文件夹已停用或移除。", 409)
         path = Path(doc["root"]) / doc["relative_path"]
         if path.resolve() != path or not path.is_file():
@@ -317,22 +343,26 @@ class Index:
         changed = change_time(path)
         staged = []
         try:
-            self.db.write("UPDATE documents SET status='parsing' WHERE doc_id=?", (id,))
-            content, cache, engine, pages, outline = parse_file(path, self.settings, job, force)
+            if not status("parsing"):
+                return 0
+            content, cache, engine, pages, outline = parse_file(
+                path, self.settings, job, force, reserve=reserve
+            )
             for s in outline:
                 s["size"] = sum(len(b["markdown"]) for b in s["blocks"] if b["type"] != "heading")
             ring = section_ring(outline)
             prefix = encode([doc["book_title"], doc["title"]]) if doc.get("book_id") else None
             doc = doc | {"revision": uid(), "prefix": prefix}
             while True:
-                self.db.write("UPDATE documents SET status='chunking' WHERE doc_id=?", (id,))
+                if not status("chunking"):
+                    return 0
                 active = self.db.active()
                 version = active["version"] if active else "keyword"
                 model = self.models.use("embedding") if active else None
                 if active and not model and not self.models.silent():
                     raise Problem("向量模型不可用，稍后将自动重试。", 503)
-                if model:
-                    self.db.write("UPDATE documents SET status='embedding' WHERE doc_id=?", (id,))
+                if model and not status("embedding"):
+                    return 0
                 chunks = self.stage(
                     doc, outline, model, version, active["target_tokens"] if model else 1000, job
                 )
@@ -350,6 +380,9 @@ class Index:
                         raise Problem("解析结果已被清理，稍后将自动重试。")
                     job.check()
                     with self.db.transaction() as db:
+                        # Folder removal bypasses publish and leaves a detached row.
+                        if not attached():
+                            return 0
                         db.execute("DELETE FROM sections WHERE doc_id=?", (id,))
                         for i, s in enumerate(outline):
                             db.execute(
@@ -428,45 +461,109 @@ class Index:
                     return len(chunks)
         except Exception as exc:
             if isinstance(exc, Cancelled) or job.stop.is_set():
-                self.db.write("UPDATE documents SET status='queued' WHERE doc_id=?", (id,))
+                status("queued")
                 raise Cancelled from exc
+            if not attached():
+                return 0
             raise Problem(self.fail(doc, exc), 503) from exc
         finally:
             if staged:
                 self.discard(version, staged)
+            with self.publish:
+                cache = self.parsing.pop(id, None)
+                # The worker may have finished while this parse was still in use.
+                if cache and not attached():
+                    self.forget(cache)
 
-    def purge(self, doc_id):
+    def purge(self, doc_ids):
+        """Synchronously remove documents that are no longer in scope."""
+        if isinstance(doc_ids, str):
+            doc_ids = [doc_ids]
+        for i in range(0, len(doc_ids), PURGE_WINDOW):
+            for batch in self.purge_batches(doc_ids[i : i + PURGE_WINDOW]):
+                self.purge_batch(batch)
+
+    def purge_batches(self, ids=None):
+        """Bound both SQL parameter counts and time spent in each cascade.
+
+        A long document stays in one transaction even if it exceeds the target.
+        """
+        where = "folder_id IS NULL" if ids is None else f"doc_id IN ({','.join('?' * len(ids))})"
+        rows = self.db.rows(
+            f"""SELECT d.doc_id,(SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id) size
+                FROM documents d WHERE {where} LIMIT {PURGE_WINDOW}""",
+            ids or (),
+        )
+        batches = []
+        batch = []
+        size = 0
+        for row in rows:
+            batch.append(row["doc_id"])
+            size += row["size"]
+            if size >= 500:
+                batches.append(batch)
+                batch = []
+                size = 0
+        if batch:
+            batches.append(batch)
+        return batches
+
+    def purge_batch(self, ids, *, writer=None):
+        marks = ",".join("?" * len(ids))
         with self.publish:
-            versions = self.db.rows("SELECT DISTINCT version FROM chunks WHERE doc_id=?", (doc_id,))
-            doc = self.db.one("SELECT cache,book_id FROM documents WHERE doc_id=?", (doc_id,))
-            for row in versions:
-                ids = self.db.rows(
-                    "SELECT chunk_id FROM chunks WHERE version=? AND doc_id=?", (row["version"], doc_id)
+            docs = self.db.rows(f"SELECT cache,book_id FROM documents WHERE doc_id IN ({marks})", ids)
+            caches = [doc["cache"] for doc in docs]
+            vectors = defaultdict(list)
+            for row in self.db.rows(
+                f"SELECT version,chunk_id FROM chunks WHERE doc_id IN ({marks}) AND version<>'keyword'",
+                ids,
+            ):
+                vectors[row["version"]].append(row["chunk_id"])
+            if writer is not None:
+                # Detached rows are invisible. Free disk space first and retain the rows
+                # as retry records until background vector deletion succeeds.
+                self.forget(*caches, excluding=ids)
+                for version, chunks in vectors.items():
+                    self.discard(version, chunks, strict=True)
+            with writer or self.db.transaction() as db:
+                db.execute(f"DELETE FROM documents WHERE doc_id IN ({marks})", ids)
+                db.executemany(
+                    """DELETE FROM books WHERE book_id=? AND NOT EXISTS
+                       (SELECT 1 FROM documents WHERE book_id=books.book_id)""",
+                    [(book,) for book in {d["book_id"] for d in docs if d["book_id"]}],
                 )
-                self.discard(row["version"], [r["chunk_id"] for r in ids])
-            with self.db.transaction() as db:
-                db.execute("DELETE FROM documents WHERE doc_id=?", (doc_id,))
-                if doc and doc["book_id"]:
-                    db.execute(
-                        """DELETE FROM books WHERE book_id=? AND NOT EXISTS
-                           (SELECT 1 FROM documents WHERE book_id=books.book_id)""",
-                        (doc["book_id"],),
-                    )
-            if doc:
-                self.forget(doc["cache"])
+            if writer is None:
+                # A failed synchronous delete leaves a readable document in the catalogue.
+                # Its assets and searchable vectors must survive a rollback too.
+                self.forget(*caches)
+                for version, chunks in vectors.items():
+                    self.discard(version, chunks)
 
-    def forget(self, cache):
-        """Remove a parse result that no document refers to any more."""
-        if cache and not self.db.count("documents", "cache=?", (cache,)):
+    def forget(self, *caches, excluding=()):
+        """Keep caches used by any document outside the batch or by an in-flight parse."""
+        unused = {cache for cache in caches if cache} - set(self.parsing.values())
+        if not unused:
+            return
+        marks = ",".join("?" * len(unused))
+        sql = f"SELECT DISTINCT cache FROM documents WHERE cache IN ({marks})"
+        if excluding:
+            sql += f" AND doc_id NOT IN ({','.join('?' * len(excluding))})"
+        used = self.db.rows(sql, [*unused, *excluding])
+        for cache in unused - {r["cache"] for r in used}:
+            # A locked cache must not block later batches. sweep() retries stale leftovers.
             shutil.rmtree(self.settings.data / "parsed" / cache, ignore_errors=True)
 
     def sweep(self):
-        """Failed parses leave a cache without a document. Keep recent ones for the next try."""
+        """Remove stale caches left by failed parses or incomplete cleanup."""
         root = self.settings.data / "parsed"
         used = {row["cache"] for row in self.db.rows("SELECT DISTINCT cache FROM documents")}
         for path in root.iterdir() if root.is_dir() else []:
-            if path.name not in used and path.stat().st_mtime < time.time() - 7 * 86400:
-                shutil.rmtree(path, ignore_errors=True)
+            try:
+                if path.name not in used and path.stat().st_mtime < time.time() - 7 * 86400:
+                    shutil.rmtree(path, ignore_errors=True)
+            except FileNotFoundError:
+                # Background cleanup may already have removed this directory.
+                continue
 
     def verify(self, version):
         """Make the vectors match the catalogue. Only call while nothing else is staging."""
@@ -479,12 +576,17 @@ class Index:
         }
         stored = set(self.collection(version, create=True).get(include=[])["ids"])
         lost = {doc for id, doc in known.items() if id not in stored}
+        # Cleanup can remove vectors between the catalogue snapshot and get().
+        missing = 0
         for doc in lost:
-            self.db.write(
-                "UPDATE chunks SET revision='deferred' WHERE version=? AND doc_id=?", (version, doc)
-            )
-        if lost:
-            self.db.log(f"{len(lost)} 份文档缺少向量，正在重新生成。", "WARNING")
+            if self.db.write(
+                """UPDATE chunks SET revision='deferred' WHERE version=? AND doc_id=? AND EXISTS
+                   (SELECT 1 FROM documents WHERE doc_id=? AND folder_id IS NOT NULL)""",
+                (version, doc, doc),
+            ):
+                missing += 1
+        if missing:
+            self.db.log(f"{missing} 份文档缺少向量，正在重新生成。", "WARNING")
         # Left behind by a process that was killed between staging and publishing.
         self.discard(version, stored - known.keys())
 
@@ -568,10 +670,11 @@ class Index:
                     self.check_embedding()
                     raise Problem(self.fail(doc, exc), 503) from exc
                 with self.publish:
-                    if self.db.count(
-                        "documents", "doc_id=? AND revision=?", (doc["doc_id"], doc["revision"])
-                    ):
-                        with self.db.transaction() as db:
+                    with self.db.transaction() as db:
+                        # Detaching a folder clears the revision without taking publish.
+                        if self.db.count(
+                            "documents", "doc_id=? AND revision=?", (doc["doc_id"], doc["revision"])
+                        ):
                             old = self.store(db, doc, version, chunks)
                             if (
                                 doc["status"] == "failed"
@@ -585,8 +688,8 @@ class Index:
                                         signature(Path(doc["root"]) / doc["relative_path"]),
                                     ),
                                 )
-                    else:
-                        old = [c["chunk_id"] for c in chunks]
+                        else:
+                            old = [c["chunk_id"] for c in chunks]
                     self.discard(version, old)
                 job("构建向量索引", i + 1, len(pending))
 

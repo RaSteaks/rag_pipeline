@@ -1,14 +1,17 @@
 import os
+import sqlite3
 import threading
 import time
 
 from . import mineru, update
 from .auth import Auth, setup_code
 from .catalog import Catalog
+from .cleanup import FolderCleanup
 from .config import ROOT, Problem
 from .graph import Graph
 from .indexing import Index
 from .jobs import Cancelled, Jobs
+from .legacy_indexes import LegacyIndexes
 from .models import Models
 from .uploads import Uploads
 from .watch import Watcher
@@ -23,6 +26,8 @@ class Service:
         self.index = Index(settings, self.db, self.models)
         self.graph = Graph(self.db, self.index)
         self.watch = Watcher(settings, self.db, self.index)
+        self.cleanup = FolderCleanup(self.index, self.watch.stop)
+        self.legacy = LegacyIndexes(self.watch)
         self.jobs = Jobs(self.db, self.dispatch)
         self.started = time.time()
         self.loaded = False
@@ -71,6 +76,8 @@ class Service:
         if not self.settings.cfg.access.password_hash:
             print("管理员一次性设置码", setup_code(self.settings), flush=True)
         self.uploads.worker.start()
+        self.cleanup.worker.start()
+        self.legacy.worker.start()
         self.worker.start()
 
     def close(self):
@@ -82,8 +89,26 @@ class Service:
         if self.worker.is_alive():
             self.worker.join()
         self.watch.close()
+        self.cleanup.close()
+        self.legacy.close()
         self.models.close()
         self.db.close()
+
+    def folders_changed(self, changed):
+        self.cleanup.wake.set()
+        self.legacy.wake.set()
+        if not changed:
+            return None
+        try:
+            if self.stopping or self.stop.is_set():
+                raise Problem("服务正在停止。")
+            return self.jobs.schedule_scan(changed)
+        except (Problem, sqlite3.Error) as exc:
+            # The YAML and folder rows are already committed.
+            detail = str(exc) if isinstance(exc, Problem) else type(exc).__name__
+            self.db.log_background(f"文件夹已保存，未能启动自动扫描。{detail}", "WARNING")
+            self.watch.request_scan()
+            return None
 
     def dispatch(self, job, kind, **kwargs):
         if kind == "model_load":
@@ -101,6 +126,16 @@ class Service:
                 if kwargs.get("book") and doc["book_id"]:
                     return self.watch.process_book(job, doc["book_id"], False, doc["doc_id"])
                 return {"chunks": self.index.ingest(doc, job, kwargs["force"])}
+        if kind == "scan" and "folder_ids" in kwargs:
+            job("等待当前扫描完成")
+            while not self.watch.lock.acquire(timeout=0.1):
+                job.check()
+            try:
+                ids = self.jobs.claim_scan(job)
+                job("扫描文件夹")
+                return self.watch.scan(job, automatic=True, folder_ids=ids)
+            finally:
+                self.watch.lock.release()
         return self.watch.scan(job, **kwargs)
 
     def check_update(self):
@@ -123,29 +158,49 @@ class Service:
             "progress": update.read(self.settings.data / "update.json") or update.idle(),
         }
 
-    def request(self, action, expected=None, force=False, reason=None):
+    def require_idle(self, force):
+        # The background scan resumes after a restart. Explicit work does not.
+        scanning = self.watch.sync_state["running"] and not self.watch.automatic
+        if self.stopping or not force and (self.jobs.live or scanning):
+            raise Problem("有任务正在运行，请等待完成后重试。", 409)
+
+    def request(self, action, expected=None, force=False, reason=None, *, checked_at=None):
         if action != "shutdown" and not self.nonce:
             raise Problem("请使用 python supervisor.py 启动服务。", 409)
         if not self.control_lock.acquire(False):
             raise Problem("服务正在处理其他操作。", 409)
         try:
-            # The background scan resumes after a restart. Explicit work does not.
-            scanning = self.watch.sync_state["running"] and not self.watch.automatic
-            if self.stopping or not force and (self.jobs.live or scanning):
-                raise Problem("有任务正在运行，请等待完成后重试。", 409)
+            self.require_idle(force)
             if action != "shutdown":
                 previous = None
                 mode = self.settings.cfg.download_proxy
+                branch, target = self.update["branch"], self.update["target"]
                 if action == "apply":
+                    # Different branches can point to the same target commit. Bind
+                    # the manager's confirmation to the check that opened its dialog.
+                    if (
+                        not self.update["can_update"]
+                        or expected != self.update["target_commit"]
+                        or (checked_at is not None and checked_at != self.update["checked_at"])
+                    ):
+                        raise Problem("更新信息已失效，请重新检查更新。", 409)
                     try:
-                        previous = update.preflight(ROOT, expected, proxy_mode=mode)
+                        previous = update.preflight(
+                            ROOT, expected, proxy_mode=mode, branch=branch, target=target
+                        )
                     except update.UpdateError as exc:
                         raise Problem(str(exc), 409) from None
+                    if previous != self.update["commit"]:
+                        raise Problem("本地提交已变化，请重新检查更新。", 409)
+                    # Fetching can take minutes, during which new jobs can start.
+                    self.require_idle(force)
                 request = {
                     "nonce": self.nonce,
                     "action": action,
                     "from": previous,
                     "to": expected,
+                    "branch": branch,
+                    "target": target,
                     # After a power cut the supervisor can rediscover the proxy without storing credentials.
                     "download_proxy": mode,
                     "port": self.settings.cfg.server.port,

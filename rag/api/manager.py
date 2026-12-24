@@ -89,6 +89,7 @@ class Engine(BaseModel):
 
 class Apply(Verify):
     expected_commit: str = Field(pattern="^[0-9a-f]{40,64}$")
+    checked_at: float | None = None
 
 
 class Shutdown(BaseModel):
@@ -131,7 +132,7 @@ def filesystem(path):
     }
 
 
-def alerts(db, states):
+def alerts(db, states, legacy):
     """Current problems only. The log page keeps the history."""
     items = []
 
@@ -159,6 +160,8 @@ def alerts(db, states):
             f"{n} 份文件的源文件已删除，索引到期后会自动清理。",
             "files?status=deleted",
         )
+    if legacy:
+        add("info", "legacy_index", f"发现 {len(legacy)} 处旧版索引文件，新版不再使用。", "indexes")
     return items
 
 
@@ -213,7 +216,7 @@ def router(s):
             "models": states,
             "index": {
                 "active_version": active["version"] if active else None,
-                "documents": db.count("documents"),
+                "documents": db.count("documents", "folder_id IS NOT NULL"),
                 "chunks": db.count("chunks", "version=?", (db.version(),)),
                 "building_job_id": building["job_id"] if building else None,
             },
@@ -226,8 +229,12 @@ def router(s):
                 "folders": db.count("folders", "enabled AND auto_index"),
                 "activity": s.watch.activity,
             },
-            "update": {k: s.update[k] for k in ("behind", "checked_at")},
-            "alerts": alerts(db, states | {"candidate": waiting and bool(active)}),
+            "update": {
+                k: s.update[k] for k in ("target", "target_commit", "ahead", "behind", "checked_at")
+            },
+            "alerts": alerts(
+                db, states | {"candidate": waiting and bool(active)}, s.legacy.result["items"]
+            ),
         }
 
     @api.get("/models")
@@ -290,8 +297,10 @@ def router(s):
     def indexes():
         return {
             "items": db.rows("""SELECT v.version,v.state,v.model_name,v.dimension,v.target_tokens,
-           count(DISTINCT c.doc_id) documents,count(c.chunk_id) chunks,NULL size_bytes,v.created_at,v.activated_at
-           FROM versions v LEFT JOIN chunks c ON c.version=v.version GROUP BY v.version ORDER BY created_at DESC""")
+           count(DISTINCT d.doc_id) documents,count(c.version) chunks,NULL size_bytes,v.created_at,v.activated_at
+           FROM versions v LEFT JOIN chunks c ON c.version=v.version
+           LEFT JOIN documents d ON d.doc_id=c.doc_id AND d.folder_id IS NOT NULL
+           GROUP BY v.version ORDER BY created_at DESC""")
         }
 
     @api.post("/indexes/build", status_code=202)
@@ -299,6 +308,14 @@ def router(s):
         return submit(
             "index_build", "构建索引", target=s.index.target(body.target_tokens), strategy=body.strategy
         )
+
+    @api.get("/indexes/legacy")
+    def legacy_indexes():
+        return s.legacy.result
+
+    @api.post("/indexes/legacy/check")
+    def check_legacy_indexes():
+        return s.legacy.check()
 
     @api.post("/indexes/{version}/activate", status_code=202)
     def activate(version: str):
@@ -317,26 +334,17 @@ def router(s):
 
     @api.post("/folders")
     def add(body: Folder):
-        folder = s.watch.change(None, body.model_dump(include=set(Folder.model_fields)))
-        if folder["auto_index"] and folder["enabled"] and not settings.cfg.watchdog.enabled:
-            submit("scan", "扫描新文件夹", folder_id=folder["id"])
-        return folder
+        return s.watch.change(
+            None, body.model_dump(include=set(Folder.model_fields)), s.folders_changed
+        )
 
     @api.patch("/folders/{id}")
     def patch(id: str, body: PatchFolder):
-        folder = s.watch.change(id, body.model_dump(exclude_none=True))
-        if (
-            body.book_mode
-            and folder["auto_index"]
-            and folder["enabled"]
-            and not settings.cfg.watchdog.enabled
-        ):
-            submit("scan", "更新书的目录", folder_id=id)
-        return folder
+        return s.watch.change(id, body.model_dump(exclude_none=True), s.folders_changed)
 
     @api.delete("/folders/{id}")
     def remove(id: str):
-        return s.watch.change(id, None)
+        return s.watch.change(id, None, s.folders_changed)
 
     @api.post("/folders/{id}/scan", status_code=202)
     def scan(id: str):
@@ -464,7 +472,7 @@ def router(s):
     @api.post("/update/apply", status_code=202)
     def apply(body: Apply, request: Request):
         s.auth.verify(request, body.password)
-        return s.request("apply", body.expected_commit)
+        return s.request("apply", body.expected_commit, checked_at=body.checked_at)
 
     @api.post("/service/restart")
     def restart():

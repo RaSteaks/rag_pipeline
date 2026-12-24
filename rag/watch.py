@@ -8,7 +8,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import book_views, books
+from . import book_views, books, legacy_indexes
 from .catalog import encode, uid
 from .config import TYPES, Folder, Problem, real
 from .indexing import change_time, signature
@@ -21,6 +21,16 @@ def folder_dict(row):
     for field in ("enabled", "recursive", "auto_index"):
         row[field] = bool(row[field])
     return row
+
+
+def scope(folder):
+    return (
+        folder["enabled"],
+        folder["auto_index"],
+        folder["recursive"],
+        frozenset(folder["file_types"]),
+        folder["book_mode"],
+    )
 
 
 def excluded_directory(path, rules):
@@ -40,24 +50,29 @@ class Watcher:
         self.db = db
         self.index = index
         # A scan can take hours. Folder edits use their own lock so that they
-        # never wait for it. Foreign keys reject results for removed folders.
+        # never wait for it. Publication rechecks membership in the transaction.
         self.lock = threading.RLock()
         self.edit = threading.RLock()
         self.stop = threading.Event()
         self.wake = threading.Event()
+        self.rescan = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True, name="watch")
         self.running = False
         self.last = None
         self.sync_state = {"running": False, "started_at": None, "mode": None, "error": None}
         self.activity = None
         self.automatic = False
+        self.configured = None
         self.configure()
 
-    def configure(self):
+    def configure(self, notify=None):
         with self.edit:
-            sources = self.settings.cfg.knowledge_sources
+            cfg = self.settings.cfg
+            sources = cfg.knowledge_sources
             paths = {source.path for source in sources}
-            for row in self.db.rows("SELECT id,path FROM folders"):
+            previous = {}
+            for row in self.db.rows("SELECT * FROM folders"):
+                previous[row["id"]] = folder_dict(row)
                 path = str(real(row["path"]))
                 if row["path"] not in paths and path in paths:
                     # The same directory under a corrected spelling.
@@ -80,21 +95,55 @@ class Watcher:
                         source.book_mode,
                     ),
                 )
-            for row in self.db.rows("SELECT id,path FROM folders"):
-                if row["path"] not in paths:
-                    for doc in self.db.rows(
-                        "SELECT doc_id FROM documents WHERE folder_id=?", (row["id"],)
-                    ):
-                        self.index.purge(doc["doc_id"])
-                    self.db.write("DELETE FROM folders WHERE id=?", (row["id"],))
-            # A file that was taken out of scope is not a deleted file. Drop it now.
-            for folder in self.folders():
+            # Detached rows are the durable cleanup queue. Hide them and free
+            # their paths immediately, without waiting for vector publication.
+            with self.db.transaction() as db:
+                for row in self.db.rows("SELECT id,path FROM folders"):
+                    if row["path"] not in paths:
+                        db.execute(
+                            """UPDATE documents SET folder_id=NULL,book_id=NULL,revision=NULL,
+                               status='removed',deleted_at=?,purge_at=NULL WHERE folder_id=?""",
+                            (time.time(), row["id"]),
+                        )
+                        db.execute("DELETE FROM folders WHERE id=?", (row["id"],))
+
+            def rules(exclude):
+                return {d.replace("\\", "/").strip("/") for d in exclude.dirs}, set(exclude.files)
+
+            # Exclusions may have been edited on disk while the service was down.
+            rules_changed = self.configured is None or rules(cfg.exclude) != rules(
+                self.configured.exclude
+            )
+            changed = {}
+            excluded = []
+            reenabled = False
+            for row in self.db.rows("SELECT * FROM folders"):
+                folder = folder_dict(row)
+                id = folder["id"]
+                before = previous.get(id)
+                if not rules_changed and before and scope(before) == scope(folder):
+                    continue
+                if before and not before["enabled"] and folder["enabled"]:
+                    reenabled = True
+                if folder["enabled"] and folder["auto_index"]:
+                    changed[id] = before is None
+                # A file that was taken out of scope is not a deleted file. Drop it now.
                 for doc in self.db.rows(
-                    "SELECT doc_id,relative_path FROM documents WHERE folder_id=?", (folder["id"],)
+                    "SELECT doc_id,relative_path FROM documents WHERE folder_id=?", (id,)
                 ):
                     if not self.wanted(folder, doc["relative_path"]):
-                        self.index.purge(doc["doc_id"])
-            self.wake.set()
+                        excluded.append(doc["doc_id"])
+            if excluded:
+                self.index.purge(excluded)
+            if not notify or cfg.watchdog != self.configured.watchdog:
+                self.request_scan()
+            elif reenabled and self.db.active():
+                # A rebuild may have skipped disabled folders. Restore vectors for
+                # known documents, including manual folders, without a full scan.
+                self.wake.set()
+            self.configured = cfg
+            if notify:
+                return notify(changed)
 
     def wanted(self, folder, rel):
         """Whether the folder and exclusion settings cover this file, going by its name."""
@@ -141,7 +190,7 @@ class Watcher:
                 )
         return list(by_id.values())
 
-    def change(self, id, changes):
+    def change(self, id, changes, notify=None):
         with self.edit, self.settings.lock:
             sources = list(self.settings.cfg.knowledge_sources)
             if id:
@@ -154,11 +203,12 @@ class Watcher:
                 source = Folder.model_validate(changes)
                 sources.append(source)
             self.settings.save(knowledge_sources=sources)
-            self.configure()
+            job_id = self.configure(notify)
             if changes is None:
                 return {"status": "ok"}
             path = self.settings.cfg.knowledge_sources[-1].path
-            return next(f for f in self.folders() if f["path"] == path)
+            folder = next(f for f in self.folders() if f["path"] == path)
+            return folder | {"job_id": job_id}
 
     def document(self, id):
         return self.db.one(
@@ -173,11 +223,27 @@ class Watcher:
         root = Path(folder["path"])
         cfg = self.settings.cfg
         if excluded_directory(root, cfg.exclude.dirs):
-            return {}, set()
+            return {}, set(), set()
         if root.is_relative_to(self.settings.data):
             raise OSError
         if not root.is_dir() or root.resolve() != root:
             raise OSError
+
+        def relative(path):
+            rel = str(path.relative_to(root))
+            if sys.platform == "darwin":
+                # Use the same spelling for uploaded files, legacy markers and the
+                # walk, but only if NFC and the enumerated name address the same file.
+                nfc = unicodedata.normalize("NFC", rel)
+                if nfc != rel and (root / nfc).is_file() and path.samefile(root / nfc):
+                    return nfc
+            return rel
+
+        # The background check may still be running when a new folder is scanned.
+        ignored = {
+            relative(marker)
+            for _, _, marker, _ in legacy_indexes.inspect(self.settings, cfg.indexes, {root}, folder)
+        }
         found = {}
         paths = set()
 
@@ -197,13 +263,9 @@ class Watcher:
             ]
             for name in files:
                 p = directory / name
-                rel = str(p.relative_to(root))
-                if sys.platform == "darwin":
-                    # HFS+ can enumerate a newly uploaded NFC name in decomposed form.
-                    # Keep the queued row's spelling only if both address the same file.
-                    nfc = unicodedata.normalize("NFC", rel)
-                    if nfc != rel and (root / nfc).is_file() and p.samefile(root / nfc):
-                        rel = nfc
+                rel = relative(p)
+                if rel in ignored:
+                    continue
                 wanted = self.wanted(folder, rel)
                 if not wanted and folder["book_mode"] == "files":
                     continue
@@ -215,9 +277,19 @@ class Watcher:
                         found[rel] = signature(p)
         if not root.is_dir():
             raise OSError
-        return found, paths
+        return found, paths, ignored
 
-    def scan(self, job, folder_id=None, source_name=None, rebuild=False, automatic=False):
+    def selected_folders(self, ids):
+        # An earlier folder can take hours. Check each folder just before its turn.
+        for id in ids:
+            with self.edit:
+                folder = self.current_folder(id)
+            if folder:
+                yield folder
+
+    def scan(
+        self, job, folder_id=None, source_name=None, rebuild=False, automatic=False, folder_ids=None
+    ):
         with self.lock:
             job.check()
             started = time.time()
@@ -246,12 +318,15 @@ class Watcher:
                 "failed_files": 0,
             }
             try:
-                folders = self.folders(folder_id)
+                folders = (
+                    self.folders(folder_id) if folder_ids is None else self.selected_folders(folder_ids)
+                )
                 if source_name:
                     folders = [f for f in folders if f["name"] == source_name]
                 if not folders and (folder_id or source_name):
                     raise Problem("未找到指定文件夹。", 404)
                 for folder in folders:
+                    job.check()
                     if not folder["enabled"] or automatic and not folder["auto_index"]:
                         continue
                     id = folder["id"]
@@ -352,7 +427,7 @@ class Watcher:
     def scan_folder(self, job, folder, result, rebuild, automatic):
         id = folder["id"]
         exclude = self.settings.cfg.exclude
-        files, paths = self.snapshot(folder)
+        files, paths, ignored = self.snapshot(folder)
         previous = {
             Path(b["relative_path"]): b
             for b in self.db.rows(
@@ -393,7 +468,9 @@ class Watcher:
                 del known[rel]
                 result["skipped_files"] += 1
         # An out-of-scope file is still on disk and cannot be the source of a move.
-        excluded = {rel: known.pop(rel) for rel in omitted & known.keys()}
+        # A previously indexed manifest is out of scope, not a missing document
+        # whose old contents should remain searchable during the grace period.
+        excluded = {rel: known.pop(rel) for rel in (omitted | ignored) & known.keys()}
         # An editor may truncate an existing chapter before writing its new
         # contents. Apply the quiet period before treating it as an empty page.
         blank = [rel for rel in excluded if rel in removed and excluded[rel]["book_id"]]
@@ -402,10 +479,10 @@ class Watcher:
                 return
             job.check()
             if any(signature(Path(folder["path"]) / rel) != removed[rel] for rel in blank):
-                self.wake.set()
+                self.request_scan()
                 return
         self.follow_moves(folder, files, known)
-        if found or previous:
+        if found or previous or excluded:
             with self.edit:
                 current = self.current_folder(id)
                 if (
@@ -414,8 +491,8 @@ class Watcher:
                     or any(current[k] != folder[k] for k in ("book_mode", "recursive", "file_types"))
                 ):
                     return
-                for doc in excluded.values():
-                    self.index.purge(doc["doc_id"])
+                if excluded:
+                    self.index.purge([doc["doc_id"] for doc in excluded.values()])
                 with self.db.transaction() as db:
                     books.publish(db, id, found, known, files, time.time())
                 known = {
@@ -476,7 +553,7 @@ class Watcher:
             path = Path(folder["path"]) / rel
             if not path.is_file() or signature(path) != sig:
                 result["skipped_files"] += 1
-                self.wake.set()
+                self.request_scan()
                 continue
             # Only the scope check and row claim need to exclude concurrent edits.
             with self.edit:
@@ -507,8 +584,9 @@ class Watcher:
                 result["skipped_files"] += 1
                 continue
             try:
-                result["added_chunks"] += self.index.ingest(self.document(doc_id), job, rebuild)
-                result["indexed_files"] += 1
+                added = self.index.ingest(self.document(doc_id), job, rebuild)
+                result["added_chunks"] += added
+                result["indexed_files" if added else "skipped_files"] += 1
             except Problem:
                 result["failed_files"] += 1
 
@@ -541,26 +619,38 @@ class Watcher:
                 raise Problem(f"有 {failed} 个页面处理失败，请检查文件或模型。")
             return {"chunks": chunks}
 
+    def request_scan(self):
+        self.rescan.set()
+        self.wake.set()
+
     def loop(self):
+        next_scan = 0
         while not self.stop.is_set():
             self.wake.clear()
             cfg = self.settings.cfg.watchdog
+            # A repair-only wake must neither trigger nor postpone the periodic scan.
+            due = time.monotonic() >= next_scan or cfg.enabled != self.running
+            if self.rescan.is_set():
+                self.rescan.clear()
+                due = True
             self.running = cfg.enabled
             job = Progress(self.db, stop=self.stop)
             try:
                 with self.lock:
                     self.index.repair(job)
-                    if cfg.enabled:
+                    if due and cfg.enabled:
                         self.scan(job, automatic=True)
-                    else:
+                    elif due:
                         self.expire()
             except Cancelled:
                 break
             except Exception as exc:  # noqa: BLE001
                 # This thread is the only one that notices new files. It must survive.
                 detail = str(exc) if isinstance(exc, Problem) else type(exc).__name__
-                self.db.log(f"自动扫描失败（{detail}），将在下一轮重试。", "ERROR")
-            self.wake.wait(max(0.25, cfg.batch_interval_seconds))
+                self.db.log_background(f"自动扫描失败（{detail}），将在下一轮重试。", "ERROR")
+            if due:
+                next_scan = time.monotonic() + max(0.25, cfg.batch_interval_seconds)
+            self.wake.wait(next_scan - time.monotonic())
         self.running = False
 
     def close(self):

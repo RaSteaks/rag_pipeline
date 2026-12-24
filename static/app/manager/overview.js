@@ -1,6 +1,6 @@
 import { h, put, num, duration } from "../dom.js";
 import { pile } from "../glass.js";
-import { heading, panel, facts, jobProgress, modelTag, action, post } from "./common.js";
+import { heading, panel, facts, jobProgress, modelTag, action, post, updateLabel } from "./common.js";
 
 /* 文档、切片、搜索三步各是什么状态，哪一步卡住一眼能看到 */
 function flow(d) {
@@ -44,7 +44,7 @@ export default async function overview(ctx) {
           ["版本", [d.service.version, d.service.commit && ` (${d.service.commit.slice(0, 7)})`]],
           d.jobs.failed > 0 && ["失败任务", h("a", { href: "/manager/jobs?state=failed" }, `${num(d.jobs.failed)} 个`)],
           ["已运行", duration(Date.now() / 1000 - d.service.started_at)],
-          ["代码更新", d.update.behind ? h("a", { href: "/manager/update" }, `有 ${num(d.update.behind)} 个新提交`) : d.update.checked_at ? "已是最新" : "尚未检查"],
+          ["代码更新", h("a", { href: "/manager/update" }, updateLabel(d.update, d.service.commit))],
         ]), h("a", { href: "/manager/dependencies" }, "检测服务依赖"))));
   }, 4000);
 }

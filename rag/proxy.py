@@ -30,7 +30,7 @@ def download_environment(mode: ProxyMode, *, host=None):
     native = system_proxies()
     sources = (native, inherited) if mode == "system" else (inherited, native)
     bypass = inherited.get("no", "")
-    # Git does not read the desktop proxy exception list. Keep those exceptions scoped to origin.
+    # Git does not read the desktop proxy exception list. Only bypass the selected remote host.
     if host and native and bypass != "*":
         skip = getattr(urllib.request, "proxy_bypass_macosx_sysconf", None)
         skip = skip or getattr(urllib.request, "proxy_bypass_registry", None)

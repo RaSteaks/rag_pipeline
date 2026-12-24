@@ -20,6 +20,16 @@ export const cell = (label, ...children) => h("td", { dataset: { label } }, chil
 
 export const post = (path, body = {}) => api(`/manager${path}`, { method: "POST", body });
 
+// 没有远端新提交也可能是本地领先，只有本次检查成功且提交一致才显示最新。
+export function updateLabel(update, commit) {
+  if (!update.checked_at) return "尚未检查";
+  if (update.behind == null || update.ahead == null || !update.target_commit) return "检查失败";
+  if (update.ahead && update.behind) return `已分叉，本地领先 ${num(update.ahead)} 个提交，落后 ${num(update.behind)} 个提交`;
+  if (update.ahead) return `本地领先 ${num(update.ahead)} 个提交`;
+  if (update.behind) return `有 ${num(update.behind)} 个新提交`;
+  return commit === update.target_commit ? "已是最新" : "请重新检查";
+}
+
 // 按钮动作：执行期间禁用，失败弹提示
 export function action(label, fn, { kind = "", success } = {}) {
   const button = h("button", { class: `btn ${kind}`.trim(), type: "button", onclick: async () => {
@@ -69,18 +79,20 @@ export function jobProgress(job) {
 
 // 跟踪一个任务直到结束，结果显示在 box 中
 export function follow(ctx, jobId, box, done) {
-  let finished = false;
-  ctx.poll(async () => {
-    if (finished) return;
+  ctx.poll(async (stop) => {
     const job = await ctx.get(`/manager/jobs/${jobId}`);
-    if (!ctx.current() || finished) return;
-    put(box, jobProgress(job), jobActive(job) && job.cancellable
-      && action("取消", () => post(`/jobs/${jobId}/cancel`)));
-    if (!jobActive(job)) {
-      finished = true;
-      if (job.state === "succeeded") { put(box); toast(`${job.title}：已完成`); }
-      done?.(job);
+    if (!ctx.current()) return;
+    if (jobActive(job)) {
+      put(box, jobProgress(job), job.cancellable && action("取消", () => post(`/jobs/${jobId}/cancel`)));
+      return;
     }
+    stop();
+    if (job.state === "failed") put(box, jobProgress(job), jobTag(job));
+    else {
+      put(box);
+      toast(`${job.title}：${JOB_STATE[job.state]}`);
+    }
+    await done?.(job);
   }, 1200);
 }
 

@@ -124,17 +124,17 @@ def router(s):
                     "请通过账户和设置页面更改访问权限。运行数据目录只能在本机停服后修改。", 409
                 )
             settings.save(**cfg.model_dump())
-            s.watch.configure()
-        return {"status": "reloaded", "sources": len(cfg.knowledge_sources)}
+            job_id = s.watch.configure(s.folders_changed)
+        return {"status": "reloaded", "sources": len(cfg.knowledge_sources)}, job_id
 
     @api.put(BASE + "/config")
     def save(body: Text):
-        apply(body.yaml_text, body.version)
-        return config()
+        _, job_id = apply(body.yaml_text, body.version)
+        return config() | {"job_id": job_id}
 
     @api.post("/config/save-text")
     def save_legacy(body: LegacyText):
-        result = apply(body.yaml_text, body.version)
+        result, _ = apply(body.yaml_text, body.version)
         return {
             "status": "ok",
             "path": str(settings.path),
@@ -159,7 +159,7 @@ def router(s):
     def reload_config():
         with s.watch.edit, settings.lock:
             cfg = settings.reload()
-            s.watch.configure()
+            s.watch.configure(s.folders_changed)
         return {"status": "reloaded", "sources": len(cfg.knowledge_sources)}
 
     @api.get("/logs")

@@ -8,7 +8,7 @@
 - 模型由服务通过 llama.cpp 的 `llama-server` 自动加载，用户不需要提前启动。
 - 知识点 = 文档章节。不使用大模型改写内容。
 - 新文件直接入库。源文件删除后索引保留 3 天，期间仍可检索和阅读，并明确标注已删除，到期清理。
-- 代码更新跟踪 `origin/main`，仅由管理员手动触发，更新后自动重启并检查模型加载，失败回滚。
+- 代码更新跟踪当前分支的 Git 上游，未配置时检查 `origin` 上的同名分支。仅由管理员手动触发，更新后自动重启并检查模型加载，失败回滚。
 - 管理功能始终需要管理员账户密码。
 - 以 `main` 为基线重构：后端整理为 `rag/` 包，根目录只保留启动入口。`origin/feat/security-headers-and-xss-hardening` 分支仅供参考，不直接合入，也不要求兼容它的接口和配置。
 - 旧接口 `/search` `/sync` `/status` `/stats` `/health` 的请求和响应保持兼容，只允许增加字段。
@@ -181,11 +181,12 @@ GET /overview -> {
   models:{embedding:ModelState, reranker:ModelState},
   index:{active_version|null,documents,chunks,building_job_id|null},
   jobs:{running,queued,failed}, watcher:{running,folders,activity:{folder,done,total,current}|null},
-  update:{behind|null,checked_at|null},
+  update:{target|null,target_commit|null,ahead|null,behind|null,checked_at|null},
   alerts:[{level:"error"|"warning"|"info",code,message,section|null}]}
 ModelState = {state:"not_selected"|"loading"|"ready"|"failed"|"stopped"|"disabled",
               model_id|null,name|null,runtime:"managed"|"external",error|null,profile:Profile|null}
 ```
+- 最近一次检查发现旧版索引时，`alerts` 里有一条 `{level:"info",code:"legacy_index",message:"发现 N 处旧版索引文件，新版不再使用。",section:"indexes"}`。概览只读取缓存。
 
 ### 模型
 ```
@@ -230,20 +231,27 @@ GET  /indexes -> {items:[{version,state:"active"|"building"|"ready"|"failed",mod
                   target_tokens,documents,chunks,size_bytes|null,created_at,activated_at|null}]}
 POST /indexes/build {target_tokens?, strategy:"keep_search"|"save_memory"}  -> job
 POST /indexes/{version}/activate -> job      DELETE /indexes/{version}
+GET  /indexes/legacy       -> LegacyIndexes（上次检查的结果）
+POST /indexes/legacy/check -> LegacyIndexes（立即检查并返回新结果）
+LegacyIndexes = {checked_at:number|null,items:[{kind:"chroma"|"bm25"|"manifest",path,
+                 size_bytes:number|null,modified_at:number|null,folder:{id,name}|null}]}
 ```
 - `hard_max_tokens = floor(min(embedding.max_input_tokens, reranker.max_input_tokens - 查询预留 256) * 0.9)`；Reranker 停用时只看 Embedding。推荐目标默认 512，并受硬上限约束。
 - `keep_search`：构建期间旧模型继续服务。`save_memory`：先停旧模型，期间只做关键词检索，完成后恢复混合检索。
 - 当前索引和构建中的索引都必须接收构建期间的新增、修改、删除。
 - 停用 Embedding 时切换历史版本返回 409。估算、预览、构建和修复只向模型提交已启用文件夹的内容，重新启用后补齐缺失向量。
+- 仅管理员可查看或检查旧版索引。启动、保存文件夹、保存或重载配置后在后台检查，首次完成前 `checked_at` 为 `null`。发现新位置时记一条 INFO 日志。位于知识文件夹内时返回对应的 `folder`。Chroma 不统计整个目录的大小，`size_bytes` 为 `null`，修改时间取自 `chroma.sqlite3`。
 
 ### 文件夹
 ```
 Folder = {id,name,path,enabled,recursive,auto_index,weight,file_types:[],book_mode:"auto"|"book"|"files",
           status:"ok"|"offline"|"scanning",documents,failed,deleted,last_scan_at|null,
           books:[{book_id,title,whole_folder,relative_path,source|null,chapters,failed,skipped}]}
-GET /folders   POST /folders {name?,path,recursive=true,auto_index=true,weight=1,file_types?} -> Folder（立即扫描）
+GET /folders -> {items:[Folder],total}
+POST /folders {name?,path,enabled=true,recursive=true,auto_index=true,weight=1,file_types?,book_mode?} -> Folder + {job_id:string|null}
+PATCH /folders/{id} -> Folder + {job_id:string|null}
 POST /scan -> job（检查全部已启用的文件夹）
-PATCH /folders/{id}   DELETE /folders/{id}（同时移除索引，不动源文件）   POST /folders/{id}/scan -> job
+DELETE /folders/{id} -> {"status":"ok"}   POST /folders/{id}/scan -> job
 GET /fs?path= -> {path|null,parent|null,entries:[{name,path,readable}]}   只列目录；path 为空时返回盘符或起点
 GET /files?folder=&status=&q=&limit=&offset=
   -> items:[{doc_id,title,relative_path,folder:{id,name},status:"queued"|"parsing"|"chunking"|
@@ -253,11 +261,14 @@ POST /files/{doc_id}/retry -> job     POST /files/{doc_id}/reparse -> job     DE
 PATCH /books/{book_id} {title|null} -> Book        POST /books/{book_id}/reparse -> job
 ```
 - `Folder.documents` 仍然数全部文件，包含书的章节。`books[].skipped` 是书的目录里没有收录的文件数。
+- 移除文件夹后，文件夹和其中的文档立即从知识库和搜索结果中消失，原文件不受影响，可马上重新添加同一目录。后台分批清理索引，不创建任务。服务中断后会在下次启动时继续清理。清理期间，`/overview`、`/indexes` 和 `/stats` 的切片数会逐步减少。
 - `GET /files` 不带 `status` 时把一本书合成一条：`{kind:"book",book_id,title,folder,relative_path,status,chapters,failed,chunks,updated_at}`，其余条目为 `kind:"document"`。带 `?book={book_id}` 时按目录顺序返回这本书的全部文件。带 `status` 时始终逐个文件返回。逐个返回的文件都带 `book:{book_id,title}|null`。
 - `PATCH /books/{book_id}` 修改书名，`null` 恢复为自动识别的名字。书名属于切片前缀，修改后重新处理这本书。
 - 整个文件夹是一本有目录文件的书时，`GET /uploads` 中它的 `writable` 为 false，`reason` 说明要把文件直接放进书的目录；也不作为推荐的文件夹。
 - 不允许重复添加同一目录，也不允许互相嵌套（409，说明冲突的文件夹）。
-- `auto_index=false` 的文件夹只在手动扫描时更新。
+- 只为 `enabled=true` 且 `auto_index=true` 的文件夹安排自动扫描。新增、更换路径、重新启用、开启自动收录，以及修改 `recursive`、`file_types`、`book_mode` 或全局排除规则都会触发。只改名称、权重、同一目录的路径写法或移除文件夹不触发。
+- 文件夹接口、配置编辑器、`/config/save-text`、`/config/save-quick`、`/reload-config` 采用相同规则，不受 `watchdog.enabled` 限制。一次保存只安排一个 `scan` 任务，全部为新增目录时叫“收录新增文件夹”，否则叫“更新文件夹索引”。等待当前扫描结束期间的变更会合并到同一任务，可取消和重试。轮到某个目录时若已移除、停用或关闭自动收录则跳过。
+- `job_id` 指向本次或合并后的任务。无需扫描或任务无法入队时为 `null`。入队失败会记一条 WARNING 日志，已保存的配置仍然有效，可等待定期检查或手动扫描。
 - 省略 `file_types` 时默认收录 `.md`、`.pdf`、`.docx`、`.html` 和 `.txt`。目录排除项可包含连续多级目录，支持两种路径分隔符和末尾的斜杠。
 - 修改子文件夹、文件类型或排除规则后，不再属于收录范围的文件立即移出索引；只有源文件真的不见了才保留 3 天。
 - 整个文件夹离线（盘符或网络盘不可用）时标为 `offline`，不得把其中文件当作已删除。
@@ -306,16 +317,19 @@ PUT  /pdf {engine}        POST /pdf/engines/mineru/install -> job
 
 ### 代码更新与服务
 ```
-GET  /update -> {branch,commit,target:"origin/main",target_commit|null,behind|null,download_proxy:"auto"|"system"|"tun",
+GET  /update -> {branch,commit,target|null,target_commit|null,ahead|null,behind|null,download_proxy:"auto"|"system"|"tun",
                  commits:[{commit,subject,author,at|null}],files_changed|null,checked_at|null,
                  can_update,block_reason|null,
                  progress:{phase:"idle"|"fetching"|"stopping"|"updating"|"dependencies"|"restarting"|
                            "checking_models"|"done"|"rolled_back"|"failed",
                            from|null,to|null,error|null,started_at|null,finished_at|null,log:[]}}
-POST /update/check        POST /update/apply {password,expected_commit} -> 202
+POST /update/check        POST /update/apply {password,expected_commit,checked_at?} -> 202
 POST /service/restart     POST /service/shutdown {force=false}
 ```
-- `download_proxy` 通过 `PATCH /settings` 保存，下次连接时生效。检查更新和应用前复核对 HTTP(S) 远端使用所选模式。自动模式保留 Git 设置并优先读取环境变量，系统代理模式优先读取系统静态代理并临时覆盖 origin 的代理，TUN 模式清除下载进程的显式代理，依赖主机路由。
+- `POST /update/check` 从当前分支的上游拉取指定远端分支的提交，只更新远端跟踪引用。`target` 为远端名和分支名，例如 `origin/main`。未配置上游时使用 `origin/<当前分支>`。分离 HEAD、目标不存在或拉取失败时返回失败原因，不使用旧引用作为本次检查结果。
+- `ahead` 和 `behind` 分别表示本地和远端独有的提交数。未检查时 `checked_at` 为空，未检查或检查失败时比较结果为空。只有成功检查并确认两端提交一致才显示最新。
+- 应用更新前必须成功检查。管理页传回打开确认框时的 `checked_at`，若期间有新的检查则返回 409。旧客户端可省略此字段，使用服务端最近一次检查。服务重新获取远端提交，核对本地分支和提交、上游分支和目标提交，工作区干净且可快进时才应用。更新和回滚都核对原分支，旧恢复记录按 `main` 处理。
+- `download_proxy` 通过 `PATCH /settings` 保存，下次连接时生效。检查更新和应用前复核对 HTTP(S) 远端使用所选模式。自动模式保留 Git 设置并优先读取环境变量，系统代理模式优先读取系统静态代理并临时覆盖所选远端的代理，TUN 模式清除下载进程的显式代理，依赖主机路由。
 - 更新请求和恢复记录只传递模式，安装及回滚时由 supervisor 重新读取代理。旧记录未包含此字段时使用 `auto`。接口不返回代理地址、认证信息或 Git 原始错误。
 
 ### 设置、账户、日志、历史
@@ -325,7 +339,8 @@ GET/PATCH /settings -> {access:{mode,public_read,trusted_proxies:[]},port,delete
                         retrieval:{vector_top_k,bm25_top_k,rrf_top_k,final_top_k,max_chunks_per_doc},
                         restart_required}
                       启用 public 或 public_read 时 PATCH 需带 password
-GET/PUT  /config {yaml_text,version} -> {yaml_text,path,version}
+GET  /config -> {yaml_text,path,version}
+PUT  /config {yaml_text,version} -> {yaml_text,path,version,job_id:string|null}
                       PUT 带回读取时的 version。期间配置有其他改动或磁盘文件有未重载的编辑，返回 409 并保留磁盘文件
 POST /account {current_password,username?,new_password?}
 GET  /api-token -> {configured}    POST /api-token {password} -> {token}（只显示一次）   DELETE /api-token
@@ -335,6 +350,8 @@ GET  /logs?limit=&min_level=       GET /history?limit=&offset=&keyword=   DELETE
 ## 7. 数据与索引行为
 
 - 运行数据默认放在 `data/`（忽略提交）：SQLite 目录库、解析后的 Markdown/图片、各版本索引、更新状态、日志。旧的 `indexes.*` 路径可识别；升级不得删除旧索引。
+- 只读检查 `indexes.chroma_path`、`indexes.bm25_path`、`indexes.manifest_path`。相对路径分别以配置文件所在目录和项目根目录为起点。还检查这两处及每个已启用知识文件夹最上层的 `chromadb/`、`bm25_index/` 和 `index_manifest.json`，不递归，按实际路径去重，跳过当前数据目录。
+- Chroma 目录须有 `chroma.sqlite3`，BM25 目录须有 `bm25_index.json`。清单只检查不超过 4 MiB 的非空路径到哈希值的 JSON 映射。扫描文档时按实际路径跳过已确认的索引文件，已收录的记录立即移出检索范围，不进入源文件删除保留期。同名普通文档仍可收录。检查不会打开数据库、加载旧索引或改动旧文件。
 - 解析结果按"文件哈希 + 引擎 + 解析器版本"缓存，换模型不重新解析。
 - 索引版本由"模型身份 + 维度 + 切片参数 + 切片器版本"决定，每个版本独立集合。
 - 切片：按章节、段落、列表、表格、代码、公式块组合；使用当前 Embedding 模型的分词器计数；超长块按句子、再按 token 边界拆分；表格按行拆分并重复表头；任何文字不得丢失或被静默截断；短章节、短文档必须入库。切片不加字符重叠，改用标题路径作为检索上下文，且计入长度。

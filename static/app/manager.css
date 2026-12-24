@@ -14,7 +14,8 @@
 .lead { color: var(--ink-2); margin-bottom: 1.25rem; max-width: 44rem; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
 .stack { display: grid; gap: 1rem; min-width: 0; }
-.stack + div { margin-top: 1rem; }
+.stack + div, .apart { margin-top: 1rem; }
+.page-head + .notice { margin-bottom: 1rem; }
 .columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr)); gap: 1rem; }
 .columns.two { grid-template-columns: repeat(auto-fit, minmax(min(24rem, 100%), 1fr)); }
 .panel { background: var(--sheet); border-radius: var(--round-l); box-shadow: var(--lift-1); padding: 1.35rem 1.5rem; display: grid; gap: 0.9rem; align-content: start; min-width: 0; }

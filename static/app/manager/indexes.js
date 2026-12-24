@@ -1,13 +1,29 @@
 import { api } from "../api.js";
 import { h, put, num, bytes, dateTime, empty } from "../dom.js";
-import { heading, action, post, confirm, table, cell, follow } from "./common.js";
+import { heading, panel, action, post, confirm, table, cell, follow } from "./common.js";
 
 const STATE = { active: "使用中", building: "正在构建", ready: "可切换", failed: "构建失败" };
+const LEGACY = { chroma: "Chroma 向量库", bm25: "BM25 关键词索引", manifest: "文件清单" };
+
+/* 重写前的版本留在电脑上的索引文件。只列出位置，不提供删除 */
+function legacyPanel(d, recheck) {
+  return panel("旧版索引文件",
+    h("p", { class: "meta" }, !d.checked_at ? "还没有检查。"
+      : d.items.length ? "新版不使用也不改动这些文件。手动清理前，请确认新索引正常，并核对目录中是否还有其他文件。"
+      : `没有发现旧版索引文件。上次检查：${dateTime(d.checked_at)}`),
+    d.items.length > 0 && table(["类型", "位置", "大小", "修改时间"], d.items.map((f) => h("tr", {},
+      cell("类型", h("strong", { class: "nowrap" }, LEGACY[f.kind] || f.kind)),
+      cell("位置", h("span", { class: "path" }, f.path), f.folder && h("span", { class: "hint" }, `在文件夹“${f.folder.name}”里`)),
+      cell("大小", h("span", { class: "nowrap" }, bytes(f.size_bytes ?? NaN))),
+      cell("修改时间", h("span", { class: "nowrap" }, dateTime(f.modified_at) || "未知")))), "旧版索引文件列表"),
+    h("div", { class: "actions" }, action("重新检查", recheck, { success: "检查完成" })));
+}
 
 export default async function indexes(ctx) {
   const box = h("div");
   const jobBox = h("div", { class: "job-box" });
-  put(ctx.main, heading("索引版本"), h("p", { class: "lead" }, "每次更换模型或切片方案都会生成新版本。旧版本留在这里，可以随时切换回去。"), jobBox, box);
+  const legacyBox = h("div", { class: "apart" });
+  put(ctx.main, heading("索引版本"), h("p", { class: "lead" }, "每次更换模型或切片方案都会生成新版本。旧版本留在这里，可以随时切换回去。"), jobBox, box, legacyBox);
   async function refresh() {
     const { items } = await ctx.get("/manager/indexes");
     if (!ctx.current()) return;
@@ -27,5 +43,13 @@ export default async function indexes(ctx) {
           if (ok) await refresh();
         }))))), "索引版本列表"));
   }
-  await ctx.poll(refresh, 5000);
+  // 内容没变时不重画，免得打断正在点的按钮或选中的路径
+  let shown = "";
+  function showLegacy(d) {
+    const next = JSON.stringify(d);
+    if (!ctx.current() || next === shown) return;
+    shown = next;
+    put(legacyBox, legacyPanel(d, async () => showLegacy(await post("/indexes/legacy/check"))));
+  }
+  await ctx.poll(async () => { await refresh(); showLegacy(await ctx.get("/manager/indexes/legacy")); }, 5000);
 }

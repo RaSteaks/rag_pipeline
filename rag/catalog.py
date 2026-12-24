@@ -1,13 +1,17 @@
 """SQLite is the publication boundary for both lexical and vector search."""
 
 import json
+import logging
 import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 from .config import Problem
+
+# A single large document can hold the WAL write lock throughout its cascade.
+WRITE_TIMEOUT_SECONDS = 60
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -45,6 +49,7 @@ CREATE TABLE IF NOT EXISTS chunks(
  chunk_id TEXT PRIMARY KEY,version TEXT,doc_id TEXT REFERENCES documents ON DELETE CASCADE,
  revision TEXT,section_id TEXT,block_ids TEXT,page_start INTEGER,position INTEGER,text TEXT,body TEXT,tokens INTEGER);
 CREATE INDEX IF NOT EXISTS catalogue ON chunks(version,doc_id,revision);
+CREATE INDEX IF NOT EXISTS chunks_by_document ON chunks(doc_id);
 CREATE INDEX IF NOT EXISTS links ON chunks(section_id,version);
 CREATE VIRTUAL TABLE IF NOT EXISTS keywords USING fts5(terms,tokenize="unicode61 tokenchars '._>-'");
 CREATE TRIGGER IF NOT EXISTS remove_terms AFTER DELETE ON chunks BEGIN
@@ -84,7 +89,8 @@ def section_ring(outline):
 class Catalog:
     def __init__(self, data):
         self.lock = threading.RLock()
-        self.conn = sqlite3.connect(data / "catalog.sqlite", check_same_thread=False)
+        self.path = data / "catalog.sqlite"
+        self.conn = sqlite3.connect(self.path, timeout=WRITE_TIMEOUT_SECONDS, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         # CREATE TABLE IF NOT EXISTS leaves the tables of an earlier build as they were.
@@ -136,6 +142,15 @@ class Catalog:
         with self.lock, self.conn:
             yield self.conn
 
+    @contextmanager
+    def cleanup_writer(self):
+        # Detached rows are already invisible. A separate WAL writer lets readers
+        # keep using the shared connection during cascades and checkpoints.
+        with closing(sqlite3.connect(self.path, timeout=WRITE_TIMEOUT_SECONDS)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            yield db
+
     def write(self, sql, args=()):
         with self.transaction() as db:
             return db.execute(sql, args).rowcount
@@ -168,6 +183,14 @@ class Catalog:
                 (time.time(), level, message),
             )
             db.execute("DELETE FROM logs WHERE id <= (SELECT max(id)-2000 FROM logs)")
+
+    def log_background(self, message, level="INFO"):
+        # A full disk can prevent both a background operation and its error log.
+        # Keep the worker alive and report the failure through the process logger.
+        try:
+            self.log(message, level)
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("无法写入数据库日志。%s", message)
 
     def close(self):
         with self.lock:

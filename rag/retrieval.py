@@ -86,9 +86,11 @@ def search(service, query, top_k, folder=None, legacy=False, record=True):
     with db.lock:
         version = db.version()
         embed = service.models.use("embedding")
-        # Vectors of a disabled folder would take the places of usable ones.
+        # Disabled folders and vectors awaiting cleanup would crowd out usable hits.
         folders = [r["id"] for r in db.rows("SELECT id FROM folders WHERE enabled=1")]
-        everything = len(folders) == db.count("folders")
+        everything = len(folders) == db.count("folders") and not db.one(
+            "SELECT 1 FROM documents WHERE folder_id IS NULL LIMIT 1"
+        )
     if folder:
         folders = [folder] if folder in folders else []
         everything = False

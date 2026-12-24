@@ -12,6 +12,8 @@ from rag.service import Service
 @pytest.fixture
 def settings(tmp_path, monkeypatch):
     monkeypatch.delenv("RAG_SUPERVISOR", raising=False)
+    # A developer's checkout may still contain indexes from the old service.
+    monkeypatch.setattr("rag.legacy_indexes.ROOT", tmp_path / "project")
     root = tmp_path / "books"
     root.mkdir()
     cfg = Settings(tmp_path / "config.yaml")

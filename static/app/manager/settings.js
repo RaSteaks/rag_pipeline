@@ -94,7 +94,7 @@ export default async function settings(ctx) {
       const saved = await dialog({ title: "编辑配置文件", submitText: "保存", wide: true,
         body: [h("p", { class: "hint" }, `${cfg.path}。${MASK_NOTE}`), h("textarea", { name: "yaml", class: "mono code", rows: "22", spellcheck: "false", "aria-label": "配置内容" }, cfg.yaml_text)],
         submit: (f) => api("/manager/config", { method: "PUT", body: { yaml_text: f.get("yaml"), version: cfg.version } }) });
-      if (saved) { toast("配置已保存"); await reload(); }
+      if (saved) { toast(saved.job_id ? "配置已保存，正在更新文件夹的索引" : "配置已保存"); await reload(); }
     })))));
   if (ctx.params.get("section") === "pdf") engine.closest("section").scrollIntoView();
 }

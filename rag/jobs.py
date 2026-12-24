@@ -1,7 +1,7 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, Lock
+from threading import Event, RLock
 
 from .catalog import encode, uid
 from .config import Problem
@@ -42,8 +42,35 @@ class Jobs:
         self.db = db
         self.dispatch = dispatch
         self.pool = ThreadPoolExecutor(4, "rag")
-        self.lock = Lock()
+        self.lock = RLock()
         self.live = {}
+        self.waiting_scan = None
+
+    def schedule_scan(self, changed):
+        title = "收录新增文件夹" if all(changed.values()) else "更新文件夹索引"
+        with self.lock:
+            waiting = self.live.get(self.waiting_scan)
+            if not waiting or waiting.stop.is_set():
+                self.waiting_scan = self.submit("scan", title, folder_ids=list(changed))["job_id"]
+                return self.waiting_scan
+            # Keep the merged list in the job itself so retry also covers later edits.
+            row = self.db.one("SELECT title,payload FROM jobs WHERE job_id=?", (waiting.id,))
+            payload = json.loads(row["payload"])
+            payload["folder_ids"] = list(dict.fromkeys([*payload["folder_ids"], *changed]))
+            if all(changed.values()):
+                title = row["title"]
+            self.db.write(
+                "UPDATE jobs SET title=?,payload=? WHERE job_id=?", (title, encode(payload), waiting.id)
+            )
+            return waiting.id
+
+    def claim_scan(self, job):
+        # Seal the batch only once the scan lock is held. Later edits get a new job.
+        with self.lock:
+            if self.waiting_scan == job.id:
+                self.waiting_scan = None
+            row = self.db.one("SELECT payload FROM jobs WHERE job_id=?", (job.id,))
+            return json.loads(row["payload"])["folder_ids"]
 
     def submit(self, kind, title, *, prepare=None, **kwargs):
         job = Progress(self.db, uid())
@@ -61,13 +88,13 @@ class Jobs:
                 # The worker's first write waits for this transaction. If the
                 # pool rejects the job, roll back the upload and its row too.
                 try:
-                    self.pool.submit(self.run, job, kind, title, kwargs)
+                    self.pool.submit(self.run, job, kind, kwargs)
                 except RuntimeError as exc:
                     raise Problem("无法启动后台任务，请稍后重试。", 503) from exc
             self.live[job.id] = job
         return {"job_id": job.id}
 
-    def run(self, job, kind, title, kwargs):
+    def run(self, job, kind, kwargs):
         if not self.db.write(
             "UPDATE jobs SET state='running',started_at=? WHERE job_id=?", (time.time(), job.id)
         ):
@@ -89,8 +116,9 @@ class Jobs:
             # Persist a safe summary, retaining the original exception on the worker future.
             raise
         finally:
-            self.db.log(
-                " ".join(filter(None, (title, self.current(job.id))))
+            row = self.db.one("SELECT title,current FROM jobs WHERE job_id=?", (job.id,))
+            self.db.log_background(
+                " ".join(filter(None, (row["title"], row["current"])))
                 + " "
                 + (error or {"succeeded": "完成", "cancelled": "已取消"}.get(state, "失败")),
                 "ERROR" if error else "INFO",
@@ -101,10 +129,6 @@ class Jobs:
             )
             with self.lock:
                 self.live.pop(job.id, None)
-
-    def current(self, id):
-        row = self.db.one("SELECT current FROM jobs WHERE job_id=?", (id,))
-        return row and row["current"]
 
     def cancel(self, id):
         with self.lock:

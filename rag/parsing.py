@@ -90,7 +90,7 @@ def describe_pages(path, blocks, todo, vision, job):
     return failed
 
 
-def parse_file(path, settings, job, force=False):
+def parse_file(path, settings, job, force=False, *, reserve=None):
     """Returns the content hash, cache key, engine, page count and outline."""
     cfg = settings.cfg
     data = settings.data
@@ -102,11 +102,17 @@ def parse_file(path, settings, job, force=False):
         engine = cfg.pdf_engine
         if engine == "auto":
             engine = "mineru" if mineru.available(data) else "pymupdf"
-    key = cache_key(content, engine, vision)
-    root = data / "parsed" / key
-    assets = root / "assets"
-    assets.mkdir(parents=True, exist_ok=True)
-    cache = root / "blocks.json"
+
+    def prepare(engine):
+        key = cache_key(content, engine, vision)
+        if reserve:
+            reserve(key)
+        root = data / "parsed" / key
+        assets = root / "assets"
+        assets.mkdir(parents=True, exist_ok=True)
+        return key, root, assets, root / "blocks.json"
+
+    key, root, assets, cache = prepare(engine)
     pages = None
     blocks = []
     todo = None
@@ -131,11 +137,7 @@ def parse_file(path, settings, job, force=False):
                 raise
             except (Problem, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
                 engine = "pymupdf"
-                key = cache_key(content, engine, vision)
-                root = data / "parsed" / key
-                assets = root / "assets"
-                assets.mkdir(parents=True, exist_ok=True)
-                cache = root / "blocks.json"
+                key, root, assets, cache = prepare(engine)
                 job.db.log("MinerU 解析失败，已改用 PyMuPDF。请检查引擎安装与模型下载。", "WARNING")
         if engine == "pymupdf":
             blocks = pdf.extract(path, assets, job)

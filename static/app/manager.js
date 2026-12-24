@@ -61,26 +61,34 @@ async function route() {
     current: () => mine === token,
     onCleanup: (fn) => cleanups.push(fn),
     get: (path) => api(path, { signal: abort.signal }),
-    // 页面隐藏时暂停；同一轮询不会重叠
+    // 页面隐藏时暂停。单个任务可以在结束时停止轮询，无需等到切换栏目。
     poll(fn, ms) {
+      if (abort.signal.aborted) return;
       let timer = null;
+      let running = false;
       let stopped = false;
       const run = async () => {
         clearTimeout(timer);
-        if (stopped) return;
+        if (stopped || running) return;
         if (!document.hidden) {
-          try { await fn(); connection(true); } catch (e) {
+          running = true;
+          try { await fn(stop); connection(true); } catch (e) {
             if (e.name === "AbortError") return;
             connection(e.status !== 0);
             if (e.status !== 0) console.warn(e);
-          }
+          } finally { running = false; }
         }
-        clearTimeout(timer);
         if (!stopped) timer = setTimeout(run, ms);
       };
       const wake = () => { if (!document.hidden) run(); };
+      const stop = () => {
+        stopped = true;
+        clearTimeout(timer);
+        document.removeEventListener("visibilitychange", wake);
+        abort.signal.removeEventListener("abort", stop);
+      };
       document.addEventListener("visibilitychange", wake);
-      cleanups.push(() => { stopped = true; clearTimeout(timer); document.removeEventListener("visibilitychange", wake); });
+      abort.signal.addEventListener("abort", stop);
       return run();
     },
   };

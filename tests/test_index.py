@@ -160,6 +160,7 @@ def test_folder_edits_do_not_wait_for_a_running_scan(service, job, books, tmp_pa
         scan.join(10)
     # Results for the removed folder are discarded.
     assert not scan.is_alive()
+    service.cleanup.drain()
     assert service.db.count("documents") == service.db.count("chunks") == 0
 
 

@@ -49,9 +49,19 @@ def test_access_matrix(admin, settings, mode, public_read):
             assert admin.get(path).status_code == (200 if legacy else denied)
         for path in ("/search", "/sync"):
             assert admin.post(path, json={"query": "x"}).status_code == (200 if legacy else denied)
-        for path in (M + "/overview", M + "/models", M + "/logs", "/config/editor", "/logs"):
+        for path in (
+            M + "/overview",
+            M + "/models",
+            M + "/logs",
+            M + "/indexes/legacy",
+            "/config/editor",
+            "/logs",
+        ):
             response = admin.get(path)
             assert response.status_code == (200 if role == "admin" else denied), (path, response.text)
+        assert admin.post(M + "/indexes/legacy/check").status_code == (
+            200 if role == "admin" else denied
+        )
         assert admin.post("/reload-config").status_code == (200 if role != "anonymous" else 401)
         # Invalid payload prevents an authorized test request actually stopping the service.
         assert admin.post("/shutdown", json={"timeout_seconds": -1}).status_code == (

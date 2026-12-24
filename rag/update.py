@@ -33,27 +33,27 @@ def read(path):
     return value if isinstance(value, dict) else {}
 
 
-def git(root, *args, proxy_mode=None):
+def git(root, *args, proxy_mode=None, remote_name="origin"):
     options = []
     env = os.environ.copy()
     if proxy_mode is not None:
         try:
-            remote = urlsplit(git(root, "remote", "get-url", "origin"))
+            remote = urlsplit(git(root, "remote", "get-url", remote_name))
         except ValueError as exc:
-            raise UpdateError("无法解析 origin 地址，请检查 Git 远端设置。") from exc
+            raise UpdateError("无法解析仓库地址，请检查 Git 远端设置。") from exc
         if remote.scheme in ("http", "https"):
             env = download_environment(proxy_mode, host=remote.hostname)
             # A remote-specific override wins over saved Git proxies, including URL-specific ones.
             # Keep any proxy credentials in the child's environment, never on the command line.
             if proxy_mode == "tun":
-                options = ["-c", "remote.origin.proxy="]
+                options = ["-c", f"remote.{remote_name}.proxy="]
             elif proxy_mode == "system":
                 key = remote.scheme + "_proxy"
                 if not env.get(key):
                     raise UpdateError(
                         "没有检测到系统代理，请开启系统代理，或在使用 TUN 时选择 TUN 模式。"
                     )
-                options = ["--config-env=remote.origin.proxy=" + key]
+                options = [f"--config-env=remote.{remote_name}.proxy={key}"]
     env["GIT_TERMINAL_PROMPT"] = "0"
     result = subprocess.run(
         ["git", *options, *args],
@@ -67,6 +67,8 @@ def git(root, *args, proxy_mode=None):
         if proxy_mode is not None:
             # Git diagnostics can contain authenticated URLs. Only expose a classified error.
             error = result.stderr.lower()
+            if b"couldn't find remote ref" in error:
+                raise UpdateError("远端不存在要检查的分支，请确认该分支已推送或重新设置上游。")
             if b"proxy" in error or b"407" in error:
                 raise UpdateError(
                     "无法通过代理连接远端，请检查代理地址、端口和认证，或切换下载代理模式。"
@@ -75,7 +77,7 @@ def git(root, *args, proxy_mode=None):
                 raise UpdateError("远端证书或 TLS 连接失败，请检查代理和系统证书。")
             if any(s in error for s in (b"resolve host", b"connect", b"timed out", b"network")):
                 raise UpdateError("无法连接 Git 远端，请检查 DNS、网络和下载代理模式。")
-        raise UpdateError("Git 操作失败，请检查仓库、网络和 origin/main 权限。")
+        raise UpdateError("Git 操作失败，请检查仓库、网络和远端分支权限。")
     return result.stdout.decode("utf-8", "replace").strip()
 
 
@@ -86,42 +88,80 @@ def revision(root):
         return None, None
 
 
-def inspect(root, supervised, fetch=False, proxy_mode="auto"):
+def upstream(root, branch):
+    if not branch:
+        raise UpdateError("当前处于分离 HEAD 状态，请先切换到要更新的分支。")
+    # Resolve the configured source even when a single-branch clone has no cached tracking ref.
+    remote = git(root, "config", "--default", "origin", "--get", f"branch.{branch}.remote")
+    ref = git(root, "config", "--default", f"refs/heads/{branch}", "--get", f"branch.{branch}.merge")
+    if remote.startswith("-") or remote not in git(root, "remote").splitlines():
+        raise UpdateError("未找到当前分支的远端仓库，请检查 Git 上游设置。")
+    if not ref.startswith("refs/heads/") or ref == "refs/heads/HEAD":
+        raise UpdateError("上游必须是远端分支，请检查 Git 上游设置。")
+    git(root, "check-ref-format", ref)
+    return remote, ref
+
+
+def inspect(root, supervised, fetch=False, proxy_mode="auto", *, cached=False):
     branch, commit = revision(root)
     result = {
         "branch": branch,
         "commit": commit,
-        "target": "origin/main",
+        "target": None,
         "target_commit": None,
+        "ahead": None,
         "behind": None,
         "commits": [],
         "files_changed": None,
         "checked_at": time.time() if fetch else None,
         "can_update": False,
-        "block_reason": None,
+        "block_reason": None if supervised else "请使用 python supervisor.py 启动服务后再更新。",
     }
     try:
         if not commit:
             raise UpdateError("当前目录不是 Git 仓库，请使用完整克隆。")
+        remote, ref = upstream(root, branch)
+        name = remote + "/" + ref.removeprefix("refs/heads/")
+        result["target"] = name
+        # Only the supervisor may reuse the tracking ref after the service
+        # has fetched and confirmed it. Startup has no fresh comparison yet.
+        if not fetch and not cached:
+            return result
+        # The remote's fetch refspec may map this branch to a different local
+        # tracking name. Single-branch clones may have no mapping at all.
+        tracking = git(root, "for-each-ref", "--format=%(upstream)", "refs/heads/" + branch)
+        if not tracking:
+            tracking = "refs/remotes/" + name
+        if not tracking.startswith("refs/remotes/"):
+            raise UpdateError("上游没有映射到远端跟踪引用，请检查 Git 远端设置。")
         if fetch:
+            # Refresh only the remote-tracking ref, even after a force push. HEAD stays
+            # untouched until the administrator confirms a fast-forward to this exact commit.
             git(
                 root,
                 "fetch",
                 "--no-tags",
-                "origin",
-                "main:refs/remotes/origin/main",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--refmap=",
+                "--",
+                remote,
+                f"+{ref}:{tracking}",
                 proxy_mode=proxy_mode,
+                remote_name=remote,
             )
-        target = git(root, "rev-parse", "refs/remotes/origin/main")
-        result["target_commit"] = target
-        result["behind"] = int(git(root, "rev-list", "--count", "HEAD.." + target))
-        result["files_changed"] = len(git(root, "diff", "--name-only", "HEAD", target).splitlines())
+        target = git(root, "rev-parse", "--verify", tracking + "^{commit}")
+        ahead, behind = map(
+            int, git(root, "rev-list", "--left-right", "--count", f"{commit}...{target}").split()
+        )
+        changed = len(git(root, "diff", "--name-only", commit, target).splitlines())
+        commits = []
         for line in git(
-            root, "log", "-30", "--format=%H%x09%at%x09%an%x09%s", "HEAD.." + target
+            root, "log", "-30", "--format=%H%x09%at%x09%an%x09%s", f"{commit}..{target}"
         ).splitlines():
             # A commit may have an empty subject or author. git() trims the last tab.
             sha, stamp, author, subject = (line.split("\t", 3) + ["", "", ""])[:4]
-            result["commits"].append(
+            commits.append(
                 {
                     "commit": sha,
                     "subject": subject or "（无说明）",
@@ -129,23 +169,26 @@ def inspect(root, supervised, fetch=False, proxy_mode="auto"):
                     "at": float(stamp) if stamp.isdigit() else None,
                 }
             )
-        if branch != "main":
-            raise UpdateError("请切换到 main 分支后再更新。")
-        if git(root, "status", "--porcelain"):
+        dirty = git(root, "status", "--porcelain")
+        if revision(root) != (branch, commit):
+            raise UpdateError("检查期间本地分支或提交已变化，请重新检查更新。")
+        result.update(
+            target_commit=target, ahead=ahead, behind=behind, files_changed=changed, commits=commits
+        )
+        if dirty:
             raise UpdateError("工作区有未提交的改动，请先处理后再更新。")
-        if git(root, "merge-base", "HEAD", target) != commit:
-            raise UpdateError("本地提交与 origin/main 不一致，无法快进，请手动处理。")
-        if target == commit:
-            raise UpdateError("已是最新版本。")
-        result["can_update"] = True
+        if ahead:
+            raise UpdateError(f"本地有 {ahead} 个提交不在 {name}，无法快进，请手动处理。")
+        if target != commit:
+            if git(root, "merge-base", commit, target) != commit:
+                raise UpdateError(f"当前提交无法快进到 {name}，请手动处理。")
+            result["can_update"] = supervised
     except subprocess.TimeoutExpired:
         result["block_reason"] = "Git 操作超时，请检查网络和下载代理模式后重试。"
     except (UpdateError, OSError) as exc:
         result["block_reason"] = (
             str(exc) if isinstance(exc, UpdateError) else "检查失败，请确认 Git 已安装且网络可用。"
         )
-    if not supervised and (not fetch or result["target_commit"]):
-        result.update(can_update=False, block_reason="请使用 python supervisor.py 启动服务后再更新。")
     return result
 
 
@@ -186,10 +229,14 @@ def progress(data, phase, message, **changes):
     write(path, state)
 
 
-def preflight(root, expected, previous=None, proxy_mode="auto"):
-    result = inspect(root, True, fetch=previous is None, proxy_mode=proxy_mode)
+def preflight(root, expected, previous=None, proxy_mode="auto", *, branch=None, target=None):
+    result = inspect(
+        root, True, fetch=previous is None, proxy_mode=proxy_mode, cached=previous is not None
+    )
+    if (branch and result["branch"] != branch) or (target and result["target"] != target):
+        raise UpdateError("分支或更新目标已变化，请重新检查更新。")
     if not result["can_update"]:
-        raise UpdateError(result["block_reason"])
+        raise UpdateError(result["block_reason"] or "已是最新版本。")
     if result["target_commit"] != expected or previous and result["commit"] != previous:
         raise UpdateError("版本已经变化，请重新检查更新。")
     return result["commit"]
@@ -306,7 +353,13 @@ class Supervisor:
         previous = request["from"]
         target = request["to"]
         try:
-            preflight(self.root, target, previous)
+            preflight(
+                self.root,
+                target,
+                previous,
+                branch=request.get("branch", "main"),
+                target=request.get("target", "origin/main"),
+            )
             self.begin(request)
         except (OSError, UpdateError, subprocess.SubprocessError) as exc:
             error = str(exc) if isinstance(exc, UpdateError) else "更新前检查失败，请检查磁盘和 Git。"
@@ -315,7 +368,11 @@ class Supervisor:
             return
         try:
             progress(self.data, "updating", "正在快进到已确认提交", **{"from": previous, "to": target})
-            git(self.root, "merge", "--ff-only", target)
+            # A branch's mergeOptions can request a squash, which exits successfully
+            # without advancing HEAD. Never install or report an unconfirmed checkout.
+            git(self.root, "merge", "--ff-only", "--no-squash", target)
+            if revision(self.root) != (request.get("branch", "main"), target):
+                raise UpdateError("未能快进到已确认的分支和提交。")
             progress(self.data, "dependencies", "正在安装依赖")
             install(self.root, request.get("download_proxy", "auto"))
             self.check(request)
@@ -332,10 +389,8 @@ class Supervisor:
         previous = request["from"]
         try:
             head = git(self.root, "rev-parse", "HEAD")
-            if (
-                head not in (previous, request["to"])
-                or git(self.root, "branch", "--show-current") != "main"
-            ):
+            branch = git(self.root, "branch", "--show-current")
+            if head not in (previous, request["to"]) or branch != request.get("branch", "main"):
                 # Somebody repaired the checkout by hand. Do not touch it again.
                 self.finish()
                 raise UpdateError("工作区已发生变化。")
