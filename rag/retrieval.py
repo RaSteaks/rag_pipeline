@@ -4,6 +4,7 @@ import re
 import time
 from collections import Counter, defaultdict
 
+from .book_views import reference
 from .config import Problem
 
 # Remove real markup only. vector<int> and <name> are content.
@@ -143,9 +144,10 @@ def search(service, query, top_k, folder=None, legacy=False, record=True):
         batch = keys[pos : pos + 500]
         for row in db.rows(
             """SELECT c.*,s.title,s.path,d.title doc_title,d.format,d.relative_path,d.purge_at,
-            d.deleted_at,d.content,d.signature,f.name,f.path root,f.id,f.weight FROM chunks c
+            d.deleted_at,d.content,d.signature,f.name,f.path root,f.id,f.weight,d.book_id,b.title book_title FROM chunks c
             JOIN sections s ON s.section_id=c.section_id JOIN documents d ON d.doc_id=c.doc_id
-            JOIN folders f ON f.id=d.folder_id WHERE f.enabled=1 AND c.version=? AND c.chunk_id IN ("""
+            JOIN folders f ON f.id=d.folder_id LEFT JOIN books b ON b.book_id=d.book_id
+            WHERE f.enabled=1 AND c.version=? AND c.chunk_id IN ("""
             + ",".join("?" * len(batch))
             + ")",
             [version, *batch],
@@ -211,6 +213,7 @@ def search(service, query, top_k, folder=None, legacy=False, record=True):
         }
         item.update(
             path=json.loads(r["path"]),
+            book=reference(r),
             folder={"id": r["id"], "name": r["name"]},
             deleted=r["deleted_at"] is not None,
             snippet=plain,

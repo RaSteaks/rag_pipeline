@@ -1,6 +1,6 @@
 import { api, query } from "../api.js";
 import { h, put, num, ago, purgeText, empty, pager } from "../dom.js";
-import { heading, action, post, confirm, table, cell } from "./common.js";
+import { heading, action, post, confirm, renameBook, table, cell } from "./common.js";
 
 const STATUS = {
   queued: "排队中", parsing: "正在解析", chunking: "正在切片", embedding: "正在生成向量", ready: "可以搜索", failed: "失败", deleted: "源文件已删除",
@@ -9,6 +9,7 @@ const STATUS = {
 export default async function files(ctx) {
   const limit = 50;
   const get = (k) => ctx.params.get(k) || "";
+  if (get("book")) return bookFiles(ctx, get("book"));
   const state = { folder: get("folder"), status: get("status"), q: get("q"), offset: Number(get("offset")) || 0 };
   const update = (c) => ctx.go(`/manager/files${query({ ...state, offset: 0, ...c, ...(c.offset ? {} : { offset: "" }) })}`);
   const search = h("input", { type: "search", value: state.q, placeholder: "按文件名筛选", "aria-label": "按文件名筛选" });
@@ -20,28 +21,71 @@ export default async function files(ctx) {
       h("select", { "aria-label": "状态", onchange: (e) => update({ status: e.target.value }) }, h("option", { value: "" }, "全部状态"),
         Object.entries(STATUS).map(([v, t]) => h("option", { value: v, selected: v === state.status }, t))), search, count), box);
   const { items: folders } = await ctx.get("/manager/folders?limit=500");
-  folderSelect.append(...folders.map((f) => h("option", { value: f.id, selected: f.id === state.folder }, f.name)));
+  folderSelect.append(...folders.map((f) => h("option", { value: f.id, selected: f.id === state.folder }, f.books.find((b) => b.whole_folder)?.title || f.name)));
 
   async function refresh() {
     const data = await ctx.get(`/manager/files${query({ ...state, limit })}`);
     if (!ctx.current()) return;
-    count.textContent = `${num(data.total)} 份`;
+    count.textContent = data.items.some((f) => f.kind === "book") ? `${num(data.total)} 项` : `${num(data.total)} 份`;
     if (!data.items.length) { put(box, empty("没有符合条件的文件")); return; }
-    put(box, table(["文件", "状态", "内容", "更新", "操作"], data.items.map((f) => h("tr", {},
-      cell("文件", ["ready", "deleted"].includes(f.status) ? h("a", { href: `/read/${encodeURIComponent(f.doc_id)}` }, f.title) : h("strong", {}, f.title),
-        h("span", { class: "hint path" }, `${f.folder.name} / ${f.relative_path}`)),
-      cell("状态", h("span", { class: `tag${f.status === "failed" ? " bad" : f.status === "deleted" ? " warn" : f.status === "ready" ? " good" : ""}` }, STATUS[f.status]),
-        f.status === "deleted" && h("span", { class: "hint" }, purgeText(f.purge_at)), f.error && h("span", { class: f.status === "failed" ? "hint error" : "hint" }, f.error)),
-      cell("内容", f.pages && h("span", { class: "nowrap" }, `${num(f.pages)} 页 `), h("span", { class: "nowrap" }, `${num(f.chunks)} 片`), f.engine && h("span", { class: "hint" }, f.engine)),
-      cell("更新", h("span", { class: "nowrap" }, ago(f.updated_at))),
-      cell("操作", h("div", { class: "actions" },
-        f.status === "failed" && action("重试", async () => { await post(`/files/${f.doc_id}/retry`); await refresh(); }, { success: "已重新加入处理队列" }),
-        f.status === "ready" && action("重新解析", async () => { await post(`/files/${f.doc_id}/reparse`); await refresh(); }, { success: "已重新加入处理队列" }),
-        f.status === "deleted" && action("立即清理", async () => {
-          const ok = await confirm(`清理“${f.title}”？`, "它的内容会立即从知识库中移除，无法恢复。", "清理", () => api(`/manager/files/${f.doc_id}`, { method: "DELETE" }));
-          if (ok) await refresh();
-        }))))), "文件列表"),
+    put(box, table(COLUMNS, data.items.map((f) => (f.kind === "book" ? bookRow(f, refresh) : fileRow(f, refresh))), "文件列表"),
     pager({ total: data.total, limit, offset: state.offset, go: (offset) => update({ offset }) }));
   }
   await ctx.poll(refresh, 4000);
+}
+
+const COLUMNS = ["文件", "状态", "内容", "更新", "操作"];
+
+/* 一本书合成一行，点进去才看到各章 */
+function bookRow(b, refresh) {
+  const href = `/manager/files${query({ book: b.book_id })}`;
+  return h("tr", {},
+    cell("文件", h("a", { href }, b.title), h("span", { class: "hint path" }, [b.folder.name, b.relative_path].filter(Boolean).join(" / "))),
+    cell("状态", h("span", { class: `tag${b.status === "failed" ? " bad" : b.status === "ready" ? " good" : ""}` }, b.status === "processing" ? "正在处理" : STATUS[b.status]),
+      b.failed > 0 && h("a", { class: "hint error", href }, `${num(b.failed)} 章失败`)),
+    cell("内容", h("span", { class: "nowrap" }, `${num(b.chapters)} 章 `), h("span", { class: "nowrap" }, `${num(b.chunks)} 片`)),
+    cell("更新", h("span", { class: "nowrap" }, ago(b.updated_at))),
+    cell("操作", bookActions(b, refresh)));
+}
+
+const bookActions = (b, refresh) => h("div", { class: "actions" },
+  action("改书名", async () => { if (!await renameBook(b)) return null; await refresh(); return true; }, { success: "书名已保存" }),
+  action("重新解析", async () => { await post(`/books/${encodeURIComponent(b.book_id)}/reparse`); await refresh(); }, { success: "整本书已重新加入处理队列" }));
+
+/* 一本书的全部文件，按目录顺序 */
+async function bookFiles(ctx, id) {
+  const top = h("div");
+  const box = h("div");
+  put(ctx.main, top, box);
+  let shown = "";
+  async function refresh() {
+    const [book, data] = await Promise.all([ctx.get(`/library/books/${encodeURIComponent(id)}`), ctx.get(`/manager/files${query({ book: id, limit: 500 })}`)]);
+    if (!ctx.current()) return;
+    if (shown !== book.title) { // 标题里有按钮，内容没变时不重画，免得打断操作
+      shown = book.title;
+      put(top, heading(book.title, ...bookActions(book, refresh).childNodes),
+        h("p", { class: "lead" }, h("a", { href: "/manager/files" }, "全部文件"), `，${book.source ? `章节顺序来自 ${book.source}` : "章节按文件名排列"}`));
+    }
+    put(box, table(COLUMNS, data.items.map((f) => fileRow(f, refresh, false)), `“${book.title}”的文件`));
+  }
+  await ctx.poll(refresh, 4000);
+}
+
+/* 单个文件。of 为真时注明它属于哪本书 */
+function fileRow(f, refresh, of = true) {
+  return h("tr", {},
+    cell("文件", ["ready", "deleted"].includes(f.status) ? h("a", { href: `/read/${encodeURIComponent(f.doc_id)}` }, f.title) : h("strong", {}, f.title),
+      of && f.book && h("a", { class: "hint", href: `/manager/files${query({ book: f.book.book_id })}` }, f.book.title),
+      h("span", { class: "hint path" }, `${f.folder.name} / ${f.relative_path}`)),
+    cell("状态", h("span", { class: `tag${f.status === "failed" ? " bad" : f.status === "deleted" ? " warn" : f.status === "ready" ? " good" : ""}` }, STATUS[f.status]),
+      f.status === "deleted" && h("span", { class: "hint" }, purgeText(f.purge_at)), f.error && h("span", { class: f.status === "failed" ? "hint error" : "hint" }, f.error)),
+    cell("内容", f.pages && h("span", { class: "nowrap" }, `${num(f.pages)} 页 `), h("span", { class: "nowrap" }, `${num(f.chunks)} 片`), f.engine && h("span", { class: "hint" }, f.engine)),
+    cell("更新", h("span", { class: "nowrap" }, ago(f.updated_at))),
+    cell("操作", h("div", { class: "actions" },
+      f.status === "failed" && action("重试", async () => { await post(`/files/${f.doc_id}/retry`); await refresh(); }, { success: "已重新加入处理队列" }),
+      f.status === "ready" && action("重新解析", async () => { await post(`/files/${f.doc_id}/reparse`); await refresh(); }, { success: "已重新加入处理队列" }),
+      f.status === "deleted" && action("立即清理", async () => {
+        const ok = await confirm(`清理“${f.title}”？`, "它的内容会立即从知识库中移除，无法恢复。", "清理", () => api(`/manager/files/${f.doc_id}`, { method: "DELETE" }));
+        if (ok) await refresh();
+      }))));
 }

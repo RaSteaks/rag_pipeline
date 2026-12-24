@@ -14,12 +14,17 @@ PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS folders(
  id TEXT PRIMARY KEY,path TEXT UNIQUE,name TEXT,enabled INTEGER,recursive INTEGER,auto_index INTEGER,
- weight REAL,file_types TEXT,status TEXT DEFAULT 'ok',last_scan_at REAL);
+ weight REAL,file_types TEXT,status TEXT DEFAULT 'ok',last_scan_at REAL,book_mode TEXT DEFAULT 'auto');
+CREATE TABLE IF NOT EXISTS books(
+ book_id TEXT PRIMARY KEY,folder_id TEXT REFERENCES folders ON DELETE CASCADE,relative_path TEXT,
+ source TEXT,title TEXT,auto_title TEXT,custom_title TEXT,layout TEXT,skipped INTEGER,
+ added_at REAL,updated_at REAL,slot INTEGER,UNIQUE(folder_id,relative_path),UNIQUE(folder_id,slot));
 CREATE TABLE IF NOT EXISTS documents(
  doc_id TEXT PRIMARY KEY,folder_id TEXT REFERENCES folders ON DELETE CASCADE,relative_path TEXT,
  title TEXT,format TEXT,added_at REAL,updated_at REAL,status TEXT,error TEXT,engine TEXT,pages INTEGER,
  deleted_at REAL,purge_at REAL,signature TEXT,changed INTEGER,content TEXT,cache TEXT,revision TEXT,
- slot INTEGER,ring TEXT,retries INTEGER DEFAULT 0,
+ slot INTEGER,ring TEXT,book_id TEXT REFERENCES books ON DELETE SET NULL,book_position INTEGER,
+ prefix TEXT,retries INTEGER DEFAULT 0,
  retry_at REAL DEFAULT 0, UNIQUE(folder_id,relative_path));
 CREATE TABLE IF NOT EXISTS sections(
  section_id TEXT PRIMARY KEY,doc_id TEXT REFERENCES documents ON DELETE CASCADE,position INTEGER,
@@ -83,16 +88,24 @@ class Catalog:
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         # CREATE TABLE IF NOT EXISTS leaves the tables of an earlier build as they were.
+        if not any(
+            row["name"] == "book_mode" for row in self.conn.execute("PRAGMA table_info(folders)")
+        ):
+            self.conn.execute("ALTER TABLE folders ADD COLUMN book_mode TEXT DEFAULT 'auto'")
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(documents)")}
         for name, kind in (
             ("changed", "INTEGER"),
             ("content", "TEXT"),
             ("slot", "INTEGER"),
             ("ring", "TEXT"),
+            ("book_id", "TEXT REFERENCES books ON DELETE SET NULL"),
+            ("book_position", "INTEGER"),
+            ("prefix", "TEXT"),
         ):
             if name not in columns:
                 self.conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {kind}")
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS places ON documents(folder_id,slot)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS chapters ON documents(book_id,book_position)")
         if not any(row["name"] == "size" for row in self.conn.execute("PRAGMA table_info(sections)")):
             self.conn.execute("ALTER TABLE sections ADD COLUMN size INTEGER")
         # NULL is also the restart marker if a migration is interrupted midway.

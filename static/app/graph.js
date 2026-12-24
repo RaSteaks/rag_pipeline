@@ -1,9 +1,10 @@
 // 首页的知识库沙盘：布局、镜头、文字与操作。
-// 每份文档是一摞玻璃切片，一层是一章；文件夹是底盘。归属画在地面，内容相近画成空中的弧线。
+// 每份文档是一摞玻璃切片，一层是一章；很多 Markdown 组成的书只画成一本书，一章一片；文件夹是底盘。
+// 归属画在地面，内容相近画成空中的弧线。
 // 位置由后端给的固定编号算出，每次打开都一样。
 
 import { createScene, Lines, PAGE, Pile } from "./scene.js";
-import { rgb, shade, tints } from "./glass.js";
+import { cover, rgb, shade, tints } from "./glass.js";
 
 const STILL = matchMedia("(prefers-reduced-motion: reduce)");
 const clamp = (v, low, high) => Math.min(high, Math.max(low, v));
@@ -13,23 +14,27 @@ const FOOT = 28; // 切片的宽
 const TURN = -0.5; // 切片摆放的角度
 const DISH = 4; // 底盘厚度
 const CORE = 58; // 中心那一摞的宽
+const CASE = 2.6; // 封面和封底的厚度
+const OPEN = [0.42, 2.62]; // 指着时封面掀起的角度，打开时翻到左边的角度
+const LEAVES = 40; // 一本书最多画几片，再多就按目录的分组合并
 const [COS, SIN] = [Math.cos(TURN), Math.sin(TURN)];
 const REACH = 0.5 * Math.abs(COS) + (PAGE / 2) * Math.abs(SIN); // 切片在屏幕上的半宽
+const single = (n) => n?.kind === "doc" || n?.kind === "book"; // 可以打开来读的，区别于文件夹
 
-/* 底盘刚好围住里面的文档。圆心和大小都取整到格子上，多一两份文档不会让整张图挪动 */
+/* 底盘刚好围住里面的文档，points 是 [x, y, 自己占的半径]。圆心和大小都取整到格子上，多一两份文档不会让整张图挪动 */
 function enclose(points) {
   if (!points.length) return { x: 0, y: 0, reach: 48 };
   let [x, y] = [0, 1].map((i) => points.reduce((sum, p) => sum + p[i], 0) / points.length);
-  const far = () => points.reduce((best, p) => (Math.hypot(p[0] - x, p[1] - y) > Math.hypot(best[0] - x, best[1] - y) ? p : best));
+  const edge = (p) => Math.hypot(p[0] - x, p[1] - y) + p[2];
+  const far = () => points.reduce((best, p) => (edge(p) > edge(best) ? p : best));
   for (let i = 1; i <= 60; i++) { const p = far(); x += (p[0] - x) / (i + 1); y += (p[1] - y) / (i + 1); }
   [x, y] = [Math.round(x / 24) * 24, Math.round(y / 24) * 24];
-  const p = far();
-  return { x, y, reach: Math.max(56, Math.ceil((Math.hypot(p[0] - x, p[1] - y) + 27) / 16) * 16) };
+  return { x, y, reach: Math.max(56, Math.ceil(edge(far()) / 16) * 16) };
 }
 
 /* 各层的厚度比例，从第一章开始。章节长短可差上千倍，这里开平方，并保证每层看得见 */
-function cut(doc) {
-  const sizes = doc.ring.length > 1 ? doc.ring : Array(doc.sections > 24 ? 8 : 1).fill(1);
+const cut = (doc) => share(doc.ring.length > 1 ? doc.ring : Array(doc.sections > 24 ? 8 : 1).fill(1));
+function share(sizes) {
   const roots = sizes.map((n) => Math.sqrt(Math.max(1, n)));
   const sum = roots.reduce((a, b) => a + b, 0);
   const parts = roots.map((v) => Math.max(v / sum, 0.45 / sizes.length));
@@ -37,33 +42,72 @@ function cut(doc) {
   return parts.map((v) => v / total);
 }
 
+/* 把一本书的章节分到各片上，从前往后。一般一章一片；太多时按目录的顶层分组合并，再多就平均分 */
+function bind(pages) {
+  const all = pages.filter((p) => p.doc_id);
+  let leaves = all.map((p) => ({ name: p.title, pages: [p] }));
+  if (all.length > LEAVES) {
+    leaves = [];
+    for (const p of pages) {
+      if (!p.depth || !leaves.length) leaves.push({ name: p.title, pages: [] });
+      if (p.doc_id) leaves.at(-1).pages.push(p);
+    }
+    leaves = leaves.filter((l) => l.pages.length);
+    if (leaves.length < 4 || leaves.length > LEAVES) {
+      const step = Math.ceil(all.length / LEAVES);
+      leaves = Array.from({ length: Math.ceil(all.length / step) }, (_, i) => all.slice(i * step, (i + 1) * step))
+        .map((part) => ({ name: part.length > 1 ? `${part[0].title} 等 ${part.length} 章` : part[0].title, pages: part }));
+    }
+  }
+  if (!leaves.length) leaves = [{ name: "", pages: [] }];
+  return {
+    parts: share(leaves.map((l) => l.pages.reduce((sum, p) => sum + (p.size || 0), 0))),
+    names: leaves.map((l) => l.name),
+    heads: leaves.map((l) => l.pages[0]?.doc_id),
+    states: leaves.map((l) => (l.pages.every((p) => p.status === "failed") ? "failed" : l.pages.some((p) => p.status === "processing") ? "processing" : "ready")),
+    leafOf: new Map(leaves.flatMap((l, i) => l.pages.map((p) => [p.doc_id, i]))),
+  };
+}
+
 function build(data, wide) {
   const colour = tints(data.folders);
-  const folders = data.folders.map((f) => ({ kind: "folder", id: f.id, label: f.name, count: f.documents, tint: colour.get(f.id), docs: [], tx: 0, ty: 0 }));
+  const folders = data.folders.map((f) => ({ kind: "folder", id: f.id, label: f.book?.title || f.name, count: f.book ? f.book.chapters : f.documents + (f.books || 0), tint: colour.get(f.id), docs: [], tx: 0, ty: 0 }));
   const byFolder = new Map(folders.map((f) => [f.id, f]));
   for (const d of data.documents) {
     const folder = byFolder.get(d.folder_id);
     if (!folder) continue;
     folder.docs.push({
-      kind: "doc", id: d.doc_id, label: d.title, doc: d, folder, near: [], parts: cut(d), chapters: d.ring.length > 1,
-      h: clamp(6 + 4.6 * Math.log2(1 + d.sections), 10, 38),
+      kind: "doc", id: d.doc_id, label: d.title, doc: d, status: d.status, sections: d.sections, slot: d.slot, folder, near: [], parts: cut(d), chapters: d.ring.length > 1,
+      size: FOOT, h: clamp(6 + 4.6 * Math.log2(1 + d.sections), 10, 38),
     });
   }
+  for (const b of data.books || []) {
+    const folder = byFolder.get(b.folder.id);
+    if (!folder) continue;
+    const node = {
+      kind: "book", id: b.book_id, label: b.title, book: b, status: b.status, sections: 1e6, slot: b.slot, folder, near: [], chapters: true, ...bind(b.pages),
+      size: b.whole_folder ? 66 : 42, h: clamp(12 + 1.35 * b.pages.length, 16, 46),
+    };
+    if (b.whole_folder) folder.book = node; // 整个文件夹就是这本书，指着底盘等于指着书
+    folder.docs.push(node);
+  }
   for (const f of folders) {
-    let next = Math.max(-1, ...f.docs.map((n) => n.doc.slot ?? -1)) + 1;
-    for (const n of f.docs) n.slot = n.doc.slot ?? next++; // 还没分配位置的先放在外圈
+    let next = Math.max(-1, ...f.docs.map((n) => n.slot ?? -1)) + 1;
+    // 书比单份文档大，有书的文件夹摆得疏一些
+    const gap = f.docs.some((n) => n.kind === "book") ? 34 : GAP;
+    for (const n of f.docs) n.slot ??= next++; // 还没分配位置的先放在外圈
     for (const n of f.docs) {
-      const radius = GAP * Math.sqrt(n.slot + 4) - 12;
-      n.at = [Math.cos(n.slot * 2.399963) * radius, Math.sin(n.slot * 2.399963) * radius];
+      const radius = gap * Math.sqrt(n.slot + 4) - 12;
+      n.at = n === f.book ? [0, 0] : [Math.cos(n.slot * 2.399963) * radius, Math.sin(n.slot * 2.399963) * radius];
     }
-    const ring = enclose(f.docs.map((n) => n.at));
+    const ring = enclose(f.docs.map((n) => [...n.at, n.kind === "book" ? n.size * 0.85 : 27]));
     f.reach = ring.reach;
     for (const n of f.docs) n.at = [n.at[0] - ring.x, n.at[1] - ring.y];
   }
-  const single = folders.length === 1;
+  const alone = folders.length === 1;
   const sum = folders.reduce((n, f) => n + Math.sqrt(f.count + 1), 0);
-  const root = { kind: "library", label: "知识库", count: data.total, tx: 0, ty: 0, h: 46, parts: folders.map((f) => Math.sqrt(f.count + 1) / sum) };
-  if (!single) {
+  const root = { kind: "library", label: "知识库", count: data.total + (data.books?.length || 0), tx: 0, ty: 0, h: 46, parts: folders.map((f) => Math.sqrt(f.count + 1) / sum) };
+  if (!alone) {
     const total = folders.reduce((n, f) => n + f.reach, 0);
     let turn = folders.length === 2 ? (wide ? Math.PI : -Math.PI / 2) : wide ? -Math.PI * 0.8 : -Math.PI / 2;
     folders.forEach((f, i) => {
@@ -106,7 +150,7 @@ function build(data, wide) {
   }
   const docs = folders.flatMap((f) => f.docs);
   for (const n of docs) [n.tx, n.ty] = [n.folder.tx + n.at[0], n.folder.ty + n.at[1]];
-  return { root: single ? null : root, folders, docs, byId: new Map(docs.map((n) => [n.id, n])), byFolder, pairs: [] };
+  return { root: alone ? null : root, folders, docs, byId: new Map(docs.map((n) => [n.id, n])), byFolder, pairs: [] };
 }
 
 /* 常驻的相近关系只留最强的几条，优先跨文件夹，每份文档最多出现一次 */
@@ -142,7 +186,8 @@ export function createGraph(glass, marks, first, on, inset) {
   let model = null;
   const view = { x: 0, y: 0, k: 1 };
   let minZoom = 0.05;
-  const scope = { folder: null, doc: null, part: -1, names: [] };
+  // node 是凑近看的那一份；reading 表示正文已经弹出，书也可以只翻开、还没读
+  const scope = { folder: null, node: null, reading: false, part: -1, names: [] };
   let hot = null; // 鼠标、键盘或左侧目录指着的节点
   let finger = -1; // 指着正在读的文档的哪一层
   let peeked = -1; // 目录预览里指着的那一章
@@ -156,7 +201,7 @@ export function createGraph(glass, marks, first, on, inset) {
   let before = 0;
   const kept = new Map(); // 用户调整过的视野，退回上一层时还原
   const colors = {};
-  const batch = { tracks: new Lines(), floor: new Pile(), plates: new Pile(), shadows: new Pile(), slabs: new Pile(), ghosts: new Pile(), arcs: new Lines() };
+  const batch = { tracks: new Lines(), floor: new Pile(), plates: new Pile(), shadows: new Pile(), slabs: new Pile(), boards: new Pile(), spines: new Pile(), ghosts: new Pile(), arcs: new Lines() };
 
   const wake = () => { frame ||= requestAnimationFrame(tick); };
   const all = () => [...(model.root ? [model.root] : []), ...model.folders, ...model.docs];
@@ -165,9 +210,14 @@ export function createGraph(glass, marks, first, on, inset) {
   const toScreen = (n, z = 0) => { const [se, ce] = tilt(); return [n.x * view.k + view.x, (n.y * se - z * ce) * view.k + view.y]; };
   // 缩小时切片略大一些，放大时让出位置给名称
   const grow = (k = view.k) => (k < 1 ? Math.min(1.12, k ** -0.2) : k ** -0.22);
-  const foot = (n) => (n.kind === "library" ? CORE : FOOT) * grow();
-  const lift = (n) => (n.parts.length > 1 ? Math.min(7, 34 / n.parts.length) : 0) * Math.max(n.open, n.pulse || 0);
-  const tall = (n) => (n.h + lift(n) * (n.parts.length - 1)) * grow() * (n.rise ?? 1) + (n.kind === "doc" ? DISH : 0);
+  const foot = (n) => (n.size || CORE) * grow();
+  const paper = (n) => foot(n) * (n.kind === "book" ? 0.965 : 1); // 书页比封面小一圈
+  // 展开时每两层之间的空隙。书页夹在封面里，只松开一点
+  const loose = (n) => (n.parts.length < 2 ? 0 : n.kind === "book" ? Math.min(2, 9 / n.parts.length) : Math.min(7, 34 / n.parts.length));
+  const cased = (n) => (n.kind === "book" ? CASE * 2 : 0);
+  const full = (n) => n.h + cased(n) + loose(n) * (n.parts.length - 1); // 完全展开的高度
+  const lift = (n) => loose(n) * Math.max(n.open, n.pulse || 0);
+  const tall = (n) => (n.h + cased(n) + lift(n) * (n.parts.length - 1)) * grow() * (n.rise ?? 1) + (single(n) ? DISH : 0);
 
   function palette() {
     const css = getComputedStyle(document.documentElement);
@@ -203,15 +253,15 @@ export function createGraph(glass, marks, first, on, inset) {
     source = data;
     model = build(data, wide);
     for (const n of all()) {
-      const was = n.kind === "doc" ? old?.byId.get(n.id) : n.kind === "folder" ? old?.byFolder.get(n.id) : old?.root;
-      const from = was || (n.kind === "doc" ? n.folder : { x: 0, y: 0 });
+      const was = single(n) ? old?.byId.get(n.id) : n.kind === "folder" ? old?.byFolder.get(n.id) : old?.root;
+      const from = was || (single(n) ? n.folder : { x: 0, y: 0 });
       n.fx = old ? from.x ?? n.tx : 0;
       n.fy = old ? from.y ?? n.ty : 0;
       n.x = n.fx; n.y = n.fy;
-      Object.assign(n, { open: was?.open || 0, lit: was?.lit || 0, level: was?.level ?? 1, slide: [], fresh: !was, rise: was ? 1 : 0 });
+      Object.assign(n, { open: was?.open || 0, lit: was?.lit || 0, level: was?.level ?? 1, hinge: was?.hinge || 0, slide: [], fresh: !was, rise: was ? 1 : 0 });
     }
     scope.folder = model.byFolder.get(scope.folder?.id) || null;
-    scope.doc = model.byId.get(scope.doc?.id) || null;
+    scope.node = model.byId.get(scope.node?.id) || null;
     setHot(null);
     setFinger(-1);
     drop = null;
@@ -226,9 +276,9 @@ export function createGraph(glass, marks, first, on, inset) {
     const [se, ce] = tilt();
     let [x1, y1, x2, y2] = [Infinity, Infinity, -Infinity, -Infinity];
     for (const n of nodes) {
-      const pad = n.kind === "folder" ? n.reach : n.kind === "library" ? CORE * 0.7 : FOOT;
+      const pad = n.kind === "folder" ? n.reach : n.kind === "library" ? CORE * 0.7 : n.size;
       x1 = Math.min(x1, n.tx - pad); x2 = Math.max(x2, n.tx + pad);
-      y1 = Math.min(y1, (n.ty - pad) * se - (n.kind === "folder" ? 14 : n.h) * ce); y2 = Math.max(y2, (n.ty + pad) * se);
+      y1 = Math.min(y1, (n.ty - pad) * se - (n.kind === "folder" ? (n.book ? 40 : 14) : n.h) * ce); y2 = Math.max(y2, (n.ty + pad) * se);
     }
     if (!Number.isFinite(x1)) [x1, y1, x2, y2] = [-60, -60, 60, 60];
     const box = inset();
@@ -240,20 +290,42 @@ export function createGraph(glass, marks, first, on, inset) {
     return { k, x: box.left + w / 2 - ((x1 + x2) / 2) * k, y: box.top + h / 2 - ((y1 + y2) / 2) * k };
   }
 
+  /* 翻开的书在屏幕上占的范围，封面在左，抽出的章节在右，都要放得下 */
+  function frameBook(n) {
+    const [se, ce] = tilt();
+    const high = full(n) / n.size;
+    const cover = [1.045 * Math.cos(OPEN[1]) - 0.5, high + 1.045 * Math.sin(OPEN[1])];
+    const points = [[-0.575, 0], [-0.575, high], [0.545, 0], [0.86, high], cover]
+      .flatMap(([x, z]) => [-0.7, 0.7].map((y) => [(COS * x - SIN * y) * n.size, ((SIN * x + COS * y) * se - z * ce) * n.size]));
+    const [x1, x2] = [Math.min(...points.map((p) => p[0])), Math.max(...points.map((p) => p[0]))];
+    const [y1, y2] = [Math.min(...points.map((p) => p[1])), Math.max(...points.map((p) => p[1]))];
+    const box = inset();
+    const label = size.w > 720 ? 190 : 0; // 右边写章节名
+    const w = Math.max(80, size.w - box.left - box.right - label - 40);
+    const h = Math.max(60, size.h - box.top - box.bottom - 36);
+    let k = 1;
+    for (let i = 0; i < 12; i++) k = clamp(Math.min(w / (x2 - x1), h / (y2 - y1)) / grow(k), 0.4, 7);
+    return {
+      k,
+      x: box.left + 20 + w / 2 - (n.tx + ((x1 + x2) / 2) * grow(k)) * k + (scope.reading ? label / 2 : 0),
+      y: box.top + 18 + h / 2 - (n.ty * se + ((y1 + y2) / 2) * grow(k) - DISH * ce) * k,
+    };
+  }
+
   function target() {
     const [se, ce] = tilt();
-    if (scope.doc) {
-      const n = scope.doc;
+    if (scope.node?.kind === "book") return frameBook(scope.node);
+    if (scope.node) {
+      const n = scope.node;
       const box = inset();
       const h = Math.max(60, size.h - box.top - box.bottom);
-      const full = n.h + Math.min(7, 34 / n.parts.length) * (n.parts.length - 1);
       const deep = FOOT * (0.5 * Math.abs(SIN) + (PAGE / 2) * COS) * se * 2;
-      const k = clamp((h - 34) / ((full * ce + deep) * 0.8), 0.8, 4.2);
-      const z = (DISH + full * grow(k) / 2) * ce;
+      const k = clamp((h - 34) / ((full(n) * ce + deep) * 0.8), 0.8, 4.2);
+      const z = (DISH + full(n) * grow(k) / 2) * ce;
       return { k, x: size.w / 2 - n.tx * k, y: box.top + h / 2 - (n.ty * se - z) * k };
     }
     if (scope.folder) return frameOf([scope.folder], 3);
-    return frameOf(model.folders.length > 1 ? [model.root, ...model.folders] : model.folders, 1.7);
+    return frameOf(model.folders.length > 1 ? [model.root, ...model.folders] : model.folders, model.folders[0]?.book ? 3 : 1.7);
   }
 
   function moveTo(to, time = 520) {
@@ -315,14 +387,14 @@ export function createGraph(glass, marks, first, on, inset) {
       n[key] = (n[key] || 0) + left * step;
       moving = true;
     };
-    const focus = scope.doc || (hot?.kind === "doc" ? hot : null);
+    const focus = scope.node || (single(hot) ? hot : null);
     const kin = focus && new Set(focus.near.flatMap((l) => [l.a, l.b]));
     for (const n of all()) {
       let level = 1;
-      if (n.kind === "library") level = scope.folder || scope.doc ? 0.4 : 1;
+      if (n.kind === "library") level = scope.folder || scope.node ? 0.4 : 1;
       else {
         const folder = n.kind === "folder" ? n : n.folder;
-        if (scope.doc) level = n === scope.doc || n === scope.doc.folder ? 1 : 0.3;
+        if (scope.node) level = n === scope.node || n === scope.node.folder ? 1 : 0.3;
         else if (drop) level = folder === drop ? 1 : 0.45;
         else if (focus) level = n === focus || kin.has(n) || n.kind === "folder" ? 1 : folder === focus.folder ? 0.62 : 0.5;
         else if (scope.folder) level = folder === scope.folder ? 1 : 0.3;
@@ -331,9 +403,10 @@ export function createGraph(glass, marks, first, on, inset) {
       near(n, "level", level);
       near(n, "open", n === focus || (n.kind === "library" && hot === n) ? 1 : 0);
       near(n, "lit", n === hot || n === drop || n === focus ? 1 : 0);
+      if (n.kind === "book") near(n, "hinge", n === scope.node ? OPEN[1] : n === hot ? OPEN[0] : 0);
       if (n === focus || n.slide.some((v) => v > 0)) {
         for (let i = 0; i < n.parts.length; i++) {
-          const on = n === scope.doc ? (hasChapters(n) && i === scope.part ? 1 : i === finger ? 0.3 : 0) : n === hot && i === peeked ? 1 : 0;
+          const on = n === scope.node ? (hasChapters(n) && i === scope.part ? 1 : i === finger ? (scope.reading ? 0.3 : 1) : 0) : n === hot && i === peeked ? 1 : 0;
           near(n.slide, i, on);
         }
       }
@@ -349,7 +422,7 @@ export function createGraph(glass, marks, first, on, inset) {
     const s = grow() * (n.rise ?? 1);
     const step = lift(n) * s;
     const seam = Math.min(2, (n.h / n.parts.length) * 0.3) * s;
-    let z = tall(n);
+    let z = tall(n) - (cased(n) / 2) * s;
     for (let i = 0; i < n.parts.length; i++) {
       const full = n.parts[i] * n.h * s;
       const th = Math.max(0.4, full - (i < n.parts.length - 1 ? seam : 0));
@@ -385,7 +458,7 @@ export function createGraph(glass, marks, first, on, inset) {
       const [x, y] = toScreen(n);
       return x + pad > 0 && y + pad > 0 && x - pad < size.w && y - pad < size.h;
     };
-    const focus = scope.doc || (hot?.kind === "doc" ? hot : null);
+    const focus = scope.node || (single(hot) ? hot : null);
 
     // 地面：中心到各文件夹的归属
     if (model.root) {
@@ -406,31 +479,50 @@ export function createGraph(glass, marks, first, on, inset) {
     }
 
     const stack = (n, at, colour, solid) => {
-      const s = foot(n);
+      const s = paper(n);
       const list = solid ? batch.slabs : batch.ghosts;
       for (const { i, z, th, slide } of slabs(n)) {
         // 被指着或正在读的那一片向右前方抽出来
         const out = slide * s * 0.36;
         list.add(at.x + COS * out, at.y + SIN * out, z, th, s, TURN, slide, n.level, ...colour(i), i === 0 ? 1 : 0);
-        if (slide > 0.05 && n.kind === "doc") lamps.push({ at: [at.x + COS * out, at.y + SIN * out, z + th / 2, s * 0.95], power: slide * 0.95 });
+        if (slide > 0.05 && single(n)) lamps.push({ at: [at.x + COS * out, at.y + SIN * out, z + th / 2, s * 0.95], power: slide * 0.95 });
       }
     };
     const last = (n) => Math.max(1, n.parts.length - 1);
+    const grey = mixed(colors.shade, colors.plate, 0.45);
+    // 封底、书脊和封面。封面绕着书脊翻开，里面的章节才看得见
+    const bindery = (n) => {
+      const s = foot(n);
+      const th = CASE * grow() * n.rise;
+      const top = tall(n);
+      const c = n.status === "failed" ? grey : cover(n.folder.tint, n.book);
+      batch.boards.add(n.x, n.y, DISH, th, s, TURN, 0, n.level, ...c, 3);
+      batch.spines.add(n.x, n.y, DISH, top - DISH, s, TURN, 0, n.level, ...c, 4);
+      batch.boards.add(n.x, n.y, top - th, th, s, TURN, n.hinge, n.level, ...c, 3);
+      // 翻到左边的封面也有影子
+      const wide = Math.max(0, -Math.cos(n.hinge)) * s;
+      if (wide > 1) batch.shadows.add(n.x - COS * (s * 0.5 + wide * 0.5), n.y - SIN * (s * 0.5 + wide * 0.5), DISH + 0.06, s * 0.9, TURN, 5 + top * 0.8, 9, (colors.dark ? 0.4 : 0.22) * n.level * (wide / s), ...c, 0);
+    };
     for (const n of model.docs) {
       const s = foot(n);
       if (n.rise <= 0 || !seen(n, (s + tall(n)) * k)) continue;
-      const state = n.doc.status;
+      const state = n.status;
       const h = tall(n) - DISH;
       const base = shade(n.folder.tint, 0.3);
       if (state !== "deleted") batch.shadows.add(n.x, n.y, DISH + 0.06, s, TURN, 5 + h * 0.62, 3.4, (colors.dark ? 0.55 : 0.42) * n.level * n.rise, ...base, 0);
-      const grey = mixed(colors.shade, colors.plate, 0.45);
-      if (state === "processing") {
+      const beat = STILL.matches ? 0.5 : 0.5 + 0.5 * Math.sin(now / 340 + n.slot);
+      const pale = (at) => mixed(shade(n.folder.tint, at), colors.plate, 0.62 - beat * 0.2);
+      if (n.kind === "book") {
+        // 每一章各有状态，没处理好的那几片单独变淡或变灰
+        busy ||= n.states.includes("processing");
+        stack(n, n, (i) => (n.states[i] === "failed" ? grey : n.states[i] === "processing" ? pale(i / last(n)) : shade(n.folder.tint, 0.9 * i / last(n))), true);
+        bindery(n);
+      } else if (state === "processing") {
         // 处理中：切片轻轻起伏，还没有颜色
         busy = true;
-        const beat = STILL.matches ? 0.5 : 0.5 + 0.5 * Math.sin(now / 340 + n.slot);
         // 起伏不能回写交互动画的目标值，否则减少动态效果时也会不停重绘。
         n.pulse = beat * 0.6;
-        stack(n, n, (i) => mixed(shade(n.folder.tint, i / last(n)), colors.plate, 0.62 - beat * 0.2), true);
+        stack(n, n, (i) => pale(i / last(n)), true);
       } else if (state === "failed") stack(n, n, () => grey, true);
       else stack(n, n, (i) => shade(n.folder.tint, n.parts.length > 1 ? i / last(n) : 0.15), state !== "deleted");
       if (n === focus && n.lit > 0.05) lamps.push({ at: [n.x + s * 0.5, n.y + s * 0.7, DISH + 2, s * 1.5], power: n.lit * 0.4 });
@@ -444,7 +536,7 @@ export function createGraph(glass, marks, first, on, inset) {
     }
 
     // 空中：内容相近的文档
-    if (!spread && !scope.doc) {
+    if (!spread && !scope.node) {
       const glow = colors.glow;
       if (focus) for (const l of focus.near) {
         const e = clamp(focus.lit * 1.15, 0, 1);
@@ -479,6 +571,23 @@ export function createGraph(glass, marks, first, on, inset) {
     return n.cut;
   }
 
+  // 不截断，按宽度折行。拉丁单词尽量不拆开
+  function wrap(n, font, width) {
+    if (n.rows?.font === font && n.rows.limit === width) return n.rows;
+    g.font = font;
+    const text = [];
+    let line = "";
+    for (const word of n.label.match(/[\u0000-\u024f\u2010-\u2027]+?(?:\s+|(?=[^\u0000-\u024f\u2010-\u2027])|$)|[^][，。、：；！？）》」』”]*/gu) || []) {
+      if (!line || g.measureText((line + word).trimEnd()).width <= width) { line += word; continue; }
+      text.push(line.trimEnd());
+      line = word;
+    }
+    if (line.trim()) text.push(line.trimEnd());
+    const wide = text.map((v) => g.measureText(v).width);
+    n.rows = { font, limit: width, text, width: Math.max(...wide), last: wide.at(-1) };
+    return n.rows;
+  }
+
   // 一摞切片最靠前的边在屏幕上的位置，名称写在它下面
   const front = (n) => foot(n) * (0.5 * Math.abs(SIN) + (PAGE / 2) * COS) * tilt()[0] * view.k;
 
@@ -493,71 +602,100 @@ export function createGraph(glass, marks, first, on, inset) {
     g.textBaseline = "top";
     g.lineJoin = "round";
     const seen = (n, pad) => { const [x, y] = toScreen(n); return x + pad > 0 && y + pad > 0 && x - pad < size.w && y - pad < size.h; };
-    const focus = scope.doc || (hot?.kind === "doc" ? hot : null);
+    const focus = scope.node || (single(hot) ? hot : null);
     const kin = focus && new Set(focus.near.flatMap((l) => [l.a, l.b]));
     const named = k * GAP >= 27;
-    const visible = named ? model.docs.filter((n) => seen(n, 80)).sort((a, b) => b.doc.sections - a.doc.sections) : [];
+    // 书和文档放在一起的文件夹。缩小时文档不写名称，书名仍然要写，得绕开旁边的文档
+    const books = model.docs.filter((n) => n.kind === "book" && n !== n.folder.book);
+    const shared = new Set(books.map((n) => n.folder));
+    const visible = named ? model.docs.filter((n) => seen(n, 80)).sort((a, b) => b.sections - a.sections) : model.docs.filter((n) => shared.has(n.folder) && seen(n, 80));
     const taken = [];
     for (const n of visible) { // 名称不能压住切片
       const [x, y] = toScreen(n, DISH);
       const r = foot(n) * REACH * k * 0.8;
       taken.push([x - r, y - (tall(n) - DISH) * tilt()[1] * k - front(n) * 0.5, x + r, y + front(n) * 0.7]);
     }
-    const write = (text, width, x, top, font, color, alpha, must, halo) => {
-      const box = [x - width / 2 - 5, top - 1, x + width / 2 + 5, top + 17];
-      if (!must && taken.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) return false;
+    const free = (box) => !taken.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1]);
+    const write = (rows, width, x, top, font, color, alpha, must, halo) => {
+      const lines = [rows].flat();
+      const box = [x - width / 2 - 5, top - 1, x + width / 2 + 5, top + 17 * lines.length];
+      if (!must && !free(box)) return false;
       taken.push(box);
       g.globalAlpha = alpha;
       g.font = font;
       g.textAlign = "center";
-      if (halo) { g.strokeStyle = halo; g.lineWidth = 4; g.strokeText(text, x, top); }
-      g.fillStyle = color;
-      g.fillText(text, x, top);
+      lines.forEach((text, i) => {
+        if (halo) { g.strokeStyle = halo; g.lineWidth = 4; g.strokeText(text, x, top + 17 * i); }
+        g.fillStyle = color;
+        g.fillText(text, x, top + 17 * i);
+      });
       return true;
     };
-    const fonts = { root: `700 15px ${colors.font}`, folder: `650 14px ${colors.font}`, doc: `520 12.5px ${colors.font}`, small: `450 12.5px ${colors.font}`, part: `650 13.5px ${colors.font}` };
-    // 文件夹的名牌：名称和数量写在一行，垫一层底色，连线从下面穿过
+    const fonts = { root: `700 15px ${colors.font}`, folder: `650 14px ${colors.font}`, doc: `520 12.5px ${colors.font}`, book: `650 13px ${colors.font}`, small: `450 12.5px ${colors.font}`, part: `650 13.5px ${colors.font}` };
+    // 文件夹的名牌：名称和数量写在一行，垫一层底色，连线从下面穿过。书名写全，写不下就换行
     const plaque = (n, font, x, top, limit) => {
-      const cut = short(n, font, limit);
-      const count = `${n.count}`;
+      const cut = n.book ? wrap(n, font, limit) : short(n, font, limit);
+      const rows = [cut.text].flat();
+      const count = n.book ? `${n.count} 章` : `${n.count}`;
       g.font = fonts.small;
       const extra = g.measureText(count).width;
-      const all = cut.width + extra + 7;
+      const tail = rows.length > 1 ? cut.last : cut.width; // 数量跟在最后一行后面
+      const all = Math.max(cut.width, tail + extra + 7);
+      if (x > 0 && x < size.w) x = clamp(x, Math.min(all / 2 + 14, size.w / 2), Math.max(size.w - all / 2 - 14, size.w / 2)); // 靠边时往里让
       const left = x - all / 2;
-      if (n.kind === "folder" && n !== hot && n !== scope.folder && taken.some((b) =>
-        left - 9 < b[2] && left + all + 9 > b[0] && top - 4 < b[3] && top + 20 > b[1])) return;
-      const alpha = 0.25 + 0.75 * n.level;
+      const down = 17 * (rows.length - 1);
+      if (n.kind === "folder" && n !== hot && n.book !== hot && n !== scope.folder && !free([left - 9, top - 4, left + all + 9, top + 20 + down])) return false;
+      const alpha = 0.25 + 0.75 * (n.book || n).level;
       g.globalAlpha = 0.88;
       g.fillStyle = colors["scene-fog"];
-      g.beginPath(); g.roundRect(left - 9, top - 4, all + 18, 24, 8); g.fill();
-      write(cut.text, cut.width, left + cut.width / 2, top, font, colors.ink, alpha, true);
+      g.beginPath(); g.roundRect(left - 9, top - 4, all + 18, 24 + down, 8); g.fill();
+      const middle = rows.length > 1 ? x : left + cut.width / 2;
+      if (rows.length > 1) {
+        write(rows.slice(0, -1), cut.width, middle, top, font, colors.ink, alpha, true);
+        const start = x - (tail + extra + 7) / 2;
+        write(rows.at(-1), tail, start + tail / 2, top + down, font, colors.ink, alpha, true);
+        write(count, extra, start + tail + 7 + extra / 2, top + down + 1.5, fonts.small, colors["ink-2"], alpha, true);
+        return true;
+      }
+      write(rows, cut.width, middle, top, font, colors.ink, alpha, true);
       write(count, extra, left + cut.width + 7 + extra / 2, top + 1.5, fonts.small, colors["ink-2"], alpha, true);
+      return true;
     };
-    const reading = !!scope.doc;
+    const reading = !!scope.node;
     if (model.root && !reading && !scope.folder && seen(model.root, 90)) {
       const [x, y] = toScreen(model.root);
       plaque(model.root, fonts.root, x, y + front(model.root) + 10, 90);
     }
-    if (!reading) for (const f of model.folders) {
-      if (!seen(f, f.reach * k + 30)) continue;
-      const [x, y] = toScreen(f);
-      plaque(f, fonts.folder, x, y + f.reach * se * k + 11, clamp(f.reach * k * 1.7, 90, 260));
-    }
     const name = (n, must) => {
       if (!seen(n, 80)) return;
-      const cut = short(n, fonts.doc, must ? 240 : Math.round(clamp(GAP * 3 * k, 112, 190) / 8) * 8);
+      const limit = must ? 240 : n.kind === "book" ? 200 : Math.round(clamp(GAP * 3 * k, 112, 190) / 8) * 8;
+      const cut = n.kind === "book" ? wrap(n, fonts.book, limit) : short(n, fonts.doc, limit);
       const [x, y] = toScreen(n, DISH);
       const middle = clamp(x, cut.width / 2 + 6, Math.max(size.w - cut.width / 2 - 6, cut.width / 2 + 6));
-      write(cut.text, cut.width, middle, y + front(n) + 3, fonts.doc, n.doc.status === "failed" ? colors.bad : colors.ink, 0.15 + 0.85 * n.level, must, colors["scene-plate"]);
+      const put = (top, sure) => write(cut.text, cut.width, middle, top, n.kind === "book" ? fonts.book : fonts.doc, n.status === "failed" ? colors.bad : colors.ink, 0.15 + 0.85 * n.level, sure, colors["scene-plate"]);
+      if (put(y + front(n) + 3, must) || n.kind !== "book") return;
+      // 书名写在书的下面，放不下时写到上面
+      put(y - (tall(n) - DISH) * tilt()[1] * k - front(n) - 17 * cut.text.length - 2);
+    };
+    // 整个文件夹是一本书时，底盘的名牌就是书名。其余的书名先写，文件夹的名牌再往下让
+    const label = (f) => {
+      if (!seen(f, f.reach * k + 30)) return;
+      const [x, y] = toScreen(f);
+      const top = y + f.reach * se * k + 11;
+      const limit = f.book ? clamp(f.reach * k * 2.4, 160, 260) : clamp(f.reach * k * 1.7, 90, 260);
+      for (const down of shared.has(f) ? [0, 17, 34] : [0]) if (plaque(f, fonts.folder, x, top + down, limit)) return;
     };
     if (reading) {
       chapter(fonts.part);
       return;
     }
-    if (focus) name(focus, true);
+    for (const f of model.folders) if (f.book) label(f);
+    if (k * GAP >= 14) for (const n of books) if (n !== focus && n.level > 0.45) name(n); // 再小就会写到别的文件夹上
+    for (const f of model.folders) if (!f.book) label(f);
+    if (focus && focus !== focus.folder.book) name(focus, true);
     if (named) {
-      if (kin) for (const n of visible) if (kin.has(n) && n !== focus) name(n);
-      for (const n of visible) if (n !== focus && !kin?.has(n) && n.level > 0.45) name(n);
+      if (kin) for (const n of visible) if (kin.has(n) && n !== focus && n.kind === "doc") name(n);
+      for (const n of visible) if (n !== focus && n.kind === "doc" && !kin?.has(n) && n.level > 0.45) name(n);
     }
     g.globalAlpha = 1;
   }
@@ -567,13 +705,13 @@ export function createGraph(glass, marks, first, on, inset) {
 
   // 阅读时在抽出的那一片旁边写出章节名
   function chapter(font) {
-    const n = scope.doc;
+    const n = scope.node;
     if (!hasChapters(n)) return;
     const i = finger >= 0 ? finger : scope.part;
     const text = scope.names[i];
     if (!text) return;
     const slab = [...slabs(n)][i];
-    const s = foot(n);
+    const s = paper(n);
     const out = (slab.slide * 0.36 + REACH) * s;
     const [x, y] = toScreen({ x: n.x + out * 0.98, y: n.y + SIN * slab.slide * s * 0.36 }, slab.z + slab.th / 2);
     const left = x + 34;
@@ -599,7 +737,7 @@ export function createGraph(glass, marks, first, on, inset) {
   /* 操作 */
   // 到一摞切片中轴线的距离，在里面时为负
   function away(n, px, py) {
-    const [x, y] = toScreen(n, n.kind === "doc" ? DISH : 0);
+    const [x, y] = toScreen(n, single(n) ? DISH : 0);
     const [, up] = toScreen(n, tall(n));
     return Math.hypot(px - x, py - clamp(py, up, y)) - foot(n) * REACH * view.k * 0.86;
   }
@@ -620,9 +758,9 @@ export function createGraph(glass, marks, first, on, inset) {
 
   // 指着正在读的文档的哪一层
   function partAt(px, py) {
-    const n = scope.doc;
+    const n = scope.node;
     if (!n || !hasChapters(n)) return -1;
-    const s = foot(n);
+    const s = paper(n);
     const [x] = toScreen(n);
     // 逐层按与顶点着色器相同的旋转和抽出量投影。最靠前的是左下角，靠后的层不能抢走点击。
     const [se, ce] = tilt();
@@ -634,19 +772,22 @@ export function createGraph(glass, marks, first, on, inset) {
       const [p, q] = u < tip[0] ? [left, tip] : [tip, right];
       return p[1] + (q[1] - p[1]) * (u - p[0]) / (q[0] - p[0]);
     };
-    for (const slab of slabs(n)) {
-      const out = slab.slide * s * 0.36;
+    const hit = (slab, out) => {
       const u = (px - x) / view.k - COS * out;
-      if (u < left[0] || u > right[0]) continue;
+      if (u < left[0] || u > right[0]) return false;
       const v = (py - view.y) / view.k - (n.y + SIN * out) * se;
-      if (v >= -front(-u) * se - (slab.z + slab.th) * ce && v <= front(u) * se - slab.z * ce) return slab.i;
-    }
+      return v >= -front(-u) * se - (slab.z + slab.th) * ce && v <= front(u) * se - slab.z * ce;
+    };
+    // 先按没抽出时的位置找，鼠标停着不动时，抽出的动画不会让目标跳到下一片；再看抽出来露在外面的部分
+    const all = [...slabs(n)];
+    const found = all.find((slab) => hit(slab, 0)) || all.find((slab) => slab.slide > 0.05 && hit(slab, slab.slide * s * 0.36));
+    if (found) return found.i;
     return -1;
   }
 
   // 文档在屏幕上占的范围，按展开后的高度算，预览要放在它旁边
   const at = (n) => {
-    const height = (n.h + Math.min(7, 34 / n.parts.length) * (n.parts.length - 1)) * grow() + DISH;
+    const height = (full(n) + (n.kind === "book" ? n.size * Math.sin(OPEN[0]) * 0.5 : 0)) * grow() + DISH;
     const [x, y] = toScreen(n, height / 2);
     return { x, y, r: (height / 2) * tilt()[1] * view.k + front(n), side: foot(n) * (REACH + 0.36) * view.k };
   };
@@ -657,28 +798,32 @@ export function createGraph(glass, marks, first, on, inset) {
     hot = n;
     peeked = -1;
     marks.style.cursor = n ? "pointer" : "";
-    on.hover(n, n?.kind === "doc" && at(n), quiet);
+    on.hover(n, single(n) && at(n), quiet);
     wake();
   }
 
-  function setFinger(i) {
+  function setFinger(i, quiet) {
     if (finger === i) return;
     finger = i;
+    if (!quiet && scope.node?.kind === "book") on.finger(scope.node.heads[i]);
     marks.style.cursor = i >= 0 ? "pointer" : "";
     wake();
   }
 
   function activate(n) {
     if (n.kind === "doc") on.open(n.id);
+    else if (n.kind === "book") on.enter(n.folder.id, n.id);
     else on.enter(n.kind === "library" || n === scope.folder ? null : n.id);
   }
+  const turnTo = (i) => on.part(i, scope.node.heads?.[i]);
 
   const pointers = new Map();
   let drag = null;
   const where = (e) => { const box = marks.getBoundingClientRect(); return [e.clientX - box.left, e.clientY - box.top]; };
   const under = (p, slack) => {
-    const n = hits(...p, slack)[0] || (model.root && away(model.root, ...p) < slack ? model.root : null) || folderAt(...p);
-    return n === scope.folder ? null : n; // 已经在这个文件夹里，空白处不再响应
+    const found = hits(...p, slack)[0] || (model.root && away(model.root, ...p) < slack ? model.root : null) || folderAt(...p);
+    const n = found?.book?.kind === "book" ? found.book : found;
+    return n === scope.folder || n === scope.node ? null : n; // 已经在这个文件夹或这本书里，空白处不再响应
   };
   const events = {
     pointerdown(e) {
@@ -728,7 +873,7 @@ export function createGraph(glass, marks, first, on, inset) {
       if (!done) return;
       if (done.moved) { marks.style.cursor = ""; return; }
       const part = partAt(...done.last);
-      if (part >= 0) { on.part(part); return; }
+      if (part >= 0) { turnTo(part); return; }
       const found = hits(...done.last, done.slack);
       // 点到好几份挨在一起的文档时，列出名称让用户选，不替他猜
       const tight = GAP * 1.75 * view.k < (done.slack > 4 ? 34 : 15);
@@ -747,7 +892,12 @@ export function createGraph(glass, marks, first, on, inset) {
     keydown(e) {
       if (e.altKey || e.metaKey || e.ctrlKey) return;
       const turn = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
-      if (turn) {
+      if (turn && scope.node?.kind === "book") { // 翻开的书里，方向键一章一章地走
+        const count = scope.node.heads.length;
+        const from = finger >= 0 ? finger : scope.part;
+        setFinger(from < 0 ? (turn > 0 ? 0 : count - 1) : (from + turn + count) % count);
+      } else if (e.key === "Enter" && finger >= 0) turnTo(finger);
+      else if (turn) {
         const order = (scope.folder ? [scope.folder] : model.folders).flatMap((f) => [...f.docs].sort((a, b) => a.label.localeCompare(b.label, "zh-CN")));
         if (!order.length) return;
         const from = order.indexOf(hot);
@@ -776,7 +926,7 @@ export function createGraph(glass, marks, first, on, inset) {
     }
     if (wide !== size.w >= size.h) { wide = !wide; load(source); touched = false; }
     choose();
-    if (scope.doc || !touched) { tween = null; Object.assign(view, target()); }
+    if (scope.node || !touched) { tween = null; Object.assign(view, target()); }
     draw(performance.now()); // 改变画布大小会清空内容，立即重画以免闪烁
   });
   const themes = new MutationObserver(palette);
@@ -784,18 +934,18 @@ export function createGraph(glass, marks, first, on, inset) {
 
   const api = {
     links(pairs) { source.links = pairs; links(pairs); wake(); },
-    load(data) { load(data); if (!touched || scope.doc) moveTo(target()); },
-    // 当前浏览的范围：全库、某个文件夹，或正在阅读的文档
-    scope(folder, doc) {
+    load(data) { load(data); if (!touched || scope.node) moveTo(target()); },
+    // 当前浏览的范围：全库、某个文件夹，或凑近看的一份文档、一本书。reading 表示正文已经弹出
+    scope(folder, id, reading) {
       clearTimeout(visitTimer);
       const f = model.byFolder.get(folder) || null;
-      const d = model.byId.get(doc) || null;
-      const same = f === scope.folder && d === scope.doc;
+      const d = model.byId.get(id) || null;
+      const same = f === scope.folder && d === scope.node && reading === scope.reading;
       const place = (x) => x?.id || "";
-      if (!same && !scope.doc) kept.set(place(scope.folder), touched && { ...view });
-      const back = !same && !d && (scope.doc || !f) && kept.get(place(f));
-      if (d !== scope.doc) Object.assign(scope, { part: -1, names: [] });
-      Object.assign(scope, { folder: f, doc: d });
+      if (!same && !scope.node) kept.set(place(scope.folder), touched && { ...view });
+      const back = !same && !d && (scope.node || !f) && kept.get(place(f));
+      if (d !== scope.node || !reading) Object.assign(scope, { part: -1, names: d?.names || [] });
+      Object.assign(scope, { folder: f, node: d, reading: !!reading });
       setHot(null);
       setFinger(-1);
       choose();
@@ -803,8 +953,19 @@ export function createGraph(glass, marks, first, on, inset) {
       wake();
     },
     part(i, names) { Object.assign(scope, { part: i, names }); wake(); }, // 正在读第几章
-    peek(i) { peeked = i; wake(); }, // 预览里指着第几章
-    point(id) { setHot(id ? model.byId.get(id) || model.byFolder.get(id) || null : null, true); },
+    page(id, title) { // 正在读书里的哪一章。几章合成一片时写上这一章自己的名称
+      const n = scope.node;
+      const i = n?.leafOf?.get(id) ?? -1;
+      Object.assign(scope, { part: i, names: (n?.names || []).map((name, j) => (j === i ? title : name)) });
+      wake();
+    },
+    // 预览里指着第几章。书按章节的文档编号找
+    peek(i) { peeked = typeof i === "string" ? hot?.leafOf?.get(i) ?? -1 : i; wake(); },
+    point(id) {
+      const leaf = id ? scope.node?.leafOf?.get(id) : undefined;
+      setFinger(leaf ?? -1, true);
+      setHot(id && leaf === undefined ? model.byId.get(id) || model.byFolder.get(id) || null : null, true);
+    },
     visit(id) { // 移到新上传的文档，不改变浏览范围
       const n = model.byId.get(id);
       if (!n) return;

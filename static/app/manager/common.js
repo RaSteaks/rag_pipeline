@@ -40,6 +40,16 @@ export const confirm = (title, text, submitText, submit, danger = true) =>
 export const passwordField = (hint) => field("管理员密码",
   h("input", { name: "password", type: "password", required: true, autocomplete: "current-password" }), hint);
 
+/* 改书名。清空后恢复成目录文件里写的名字 */
+export async function renameBook(book) {
+  const title = h("input", { name: "title", value: book.title, maxlength: "200" });
+  return dialog({
+    title: "修改书名", submitText: "保存",
+    body: [field("书名", title, "留空则用目录文件里的书名。书名会参与搜索，保存后要重新处理这本书的切片。")],
+    submit: (d) => api(`/manager/books/${encodeURIComponent(book.book_id)}`, { method: "PATCH", body: { title: d.get("title").trim() || null } }),
+  });
+}
+
 const JOB_STATE = { queued: "排队中", running: "进行中", succeeded: "已完成", failed: "失败", cancelled: "已取消" };
 export const jobActive = (job) => job.state === "queued" || job.state === "running";
 

@@ -10,6 +10,7 @@ from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
+from .. import book_views, markdown_links
 from ..config import Problem
 from ..indexing import change_time, signature
 from ..parsing import content_hash
@@ -37,26 +38,52 @@ class Search(BaseModel):
 
 
 def documents(
-    db, folder=None, q="", sort="recent", limit=50, offset=0, doc_id=None, manager=False, status=None
+    db,
+    folder=None,
+    q="",
+    sort="recent",
+    limit=50,
+    offset=0,
+    doc_id=None,
+    manager=False,
+    status=None,
+    book=None,
+    books=None,
 ):
-    where = """ FROM documents d JOIN folders f ON d.folder_id=f.id WHERE (? OR f.enabled=1)
+    grouped = doc_id is None and status is None and book is None
+    if books is None:
+        books = book_views.summaries(db, folder, manager=manager, entries=True, q=q) if grouped else []
+    where = """ FROM documents d JOIN folders f ON d.folder_id=f.id LEFT JOIN books b ON b.book_id=d.book_id
+        WHERE (? OR f.enabled=1) AND (? IS NULL OR d.book_id=?)
         AND (? IS NULL OR f.id=?) AND (? IS NULL OR d.doc_id=?) AND (? IS NULL OR d.status=?)
         AND (instr(lower(d.relative_path),lower(?)) OR instr(lower(d.title),lower(?)))"""
-    args = (manager, folder, folder, doc_id, doc_id, status, status, q, q)
-    sql = """SELECT d.doc_id,d.title,d.format,d.relative_path,d.pages,d.added_at,d.updated_at,d.status,
+    if grouped:
+        where += " AND d.book_id IS NULL"
+    args = (manager, book, book, folder, folder, doc_id, doc_id, status, status, q, q)
+    sql = """SELECT d.doc_id,d.title,d.format,d.relative_path,d.pages,d.added_at,d.updated_at,d.status,d.book_id,b.title book_title,
         d.deleted_at,d.purge_at,f.name,f.id,(SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id) sections"""
     if manager:
         sql += ",d.engine,d.error,(SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id AND c.version=?) chunks"
     order = "d.title COLLATE NOCASE" if sort == "title" else "d.updated_at DESC"
+    if book:
+        order = "d.book_position"
+    # Only the first offset+limit standalone entries can make this mixed page.
+    bounds = (offset + limit, 0) if books else (limit, offset)
     rows = db.rows(
         sql + where + f" ORDER BY {order},d.doc_id LIMIT ? OFFSET ?",
-        ([db.version()] if manager else []) + [*args, limit, offset],
+        ([db.version()] if manager else []) + [*args, *bounds],
     )
     for row in rows:
         row["folder"] = {"id": row.pop("id"), "name": row.pop("name")}
+        row.update(kind="document", book=book_views.reference(row))
+        del row["book_id"], row["book_title"]
         if not manager and row["status"] not in ("ready", "deleted", "failed"):
             row["status"] = "processing"
-    return {"items": rows, "total": db.one("SELECT count(*) n" + where, args)["n"]}
+    if books:
+        rows.extend(books)
+        rows.sort(key=lambda r: r["title"].lower() if sort == "title" else -r["updated_at"])
+        rows = rows[offset : offset + limit]
+    return {"items": rows, "total": len(books) + db.one("SELECT count(*) n" + where, args)["n"]}
 
 
 def display(text, kind, fmt):
@@ -111,28 +138,31 @@ def router(s):
     @api.get("/api/v1/library/home")
     def home():
         today = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        folders = db.rows(
-            """SELECT f.id,f.name,count(d.doc_id) documents,coalesce(sum(d.added_at>=?),0) added_today,
-                      max(d.updated_at) updated_at FROM folders f LEFT JOIN documents d ON d.folder_id=f.id
-                      WHERE f.enabled=1 GROUP BY f.id ORDER BY f.name""",
-            (today,),
-        )
+        with db.lock:
+            books = book_views.summaries(db, entries=True)
+            folders = book_views.folders(db, books, today)
+            recent = documents(db, limit=8, books=books)["items"]
         totals = db.one(
-            """SELECT count(*) documents,coalesce(sum((SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id)),0) sections,
+            """SELECT count(*) FILTER(WHERE d.book_id IS NULL) documents,
+          coalesce(sum((SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id)),0) sections,
           coalesce(sum((SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id AND version=?)),0) chunks
           FROM documents d JOIN folders f ON f.id=d.folder_id WHERE f.enabled=1""",
             (db.version(),),
         )
         return {
             "folders": folders,
-            "recent": documents(db, limit=8)["items"],
-            "totals": totals,
+            "recent": recent,
+            "totals": totals | {"books": len(books)},
             "index_ready": bool(db.active()),
         }
 
     @api.get("/api/v1/library/graph")
     def graph():
         return JSONResponse(s.graph.snapshot())
+
+    @api.get("/api/v1/library/books/{book_id}")
+    def book(book_id: str):
+        return book_views.detail(db, book_id)
 
     @api.get(DOC)
     def listing(
@@ -195,14 +225,25 @@ def router(s):
                 if row_pages and row_pages[0] != row_pages[-1]:
                     b.update(row_pages=row_pages, chunk_pages=pages)
             b["markdown"] = display(b["markdown"], b["type"], doc["format"])
-            if b["type"] == "image":
+            if b["type"] == "image" and doc["format"] != "md":
                 b["markdown"] = b["markdown"].replace("](assets/", f"]({DOC}/{doc_id}/assets/")
+        if doc["format"] == "md":
+            markdown_links.rewrite(db, doc, blocks)
         row["blocks"] = blocks
         for name, delta in (("prev", -1), ("next", 1)):
             row[name] = db.one(
-                "SELECT section_id,title FROM sections WHERE doc_id=? AND position=?",
+                """SELECT s.section_id,s.title,d.doc_id,d.title doc_title FROM sections s
+                   JOIN documents d ON d.doc_id=s.doc_id WHERE d.doc_id=? AND s.position=?""",
                 (doc_id, position + delta),
             )
+            if not row[name] and doc["book_id"]:
+                op, order = ("<", "DESC") if delta < 0 else (">", "ASC")
+                row[name] = db.one(
+                    f"""SELECT s.section_id,s.title,d.doc_id,d.title doc_title FROM documents d
+                        JOIN sections s ON d.doc_id=s.doc_id WHERE d.book_id=? AND d.book_position {op} ?
+                        ORDER BY d.book_position {order},s.position {order} LIMIT 1""",
+                    (doc["book_id"], doc["book_position"]),
+                )
         return row
 
     @api.get(SECTION + "/related")
@@ -220,7 +261,17 @@ def router(s):
                 if r["section_id"] != section_id:
                     items.setdefault(
                         r["section_id"],
-                        {k: r[k] for k in ("doc_id", "doc_title", "section_id", "title", "page_start")},
+                        {
+                            k: r[k]
+                            for k in (
+                                "doc_id",
+                                "doc_title",
+                                "section_id",
+                                "title",
+                                "page_start",
+                                "book",
+                            )
+                        },
                     )
         return {"items": list(items.values())[:limit]}
 
@@ -253,6 +304,18 @@ def router(s):
         if not path.is_file() or path.resolve() != path:
             raise Problem("图片不存在。", 404)
         return FileResponse(path)
+
+    @api.get(DETAIL + "/media/{name}")
+    def media(doc_id: str, name: str):
+        path, mime = markdown_links.media(db, get(doc_id), name)
+        # Direct navigation to an SVG must not give it the application's origin.
+        return FileResponse(
+            path,
+            media_type=mime,
+            headers={
+                "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+            },
+        )
 
     @api.get(DETAIL + "/original")
     def download(doc_id: str):

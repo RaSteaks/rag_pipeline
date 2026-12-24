@@ -8,6 +8,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+from . import book_views, books
 from .catalog import encode, uid
 from .config import TYPES, Folder, Problem, real
 from .indexing import change_time, signature
@@ -63,10 +64,10 @@ class Watcher:
                     self.db.write("UPDATE OR IGNORE folders SET path=? WHERE id=?", (path, row["id"]))
             for source in sources:
                 self.db.write(
-                    """INSERT INTO folders(id,path,name,enabled,recursive,auto_index,weight,file_types)
-                  VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
+                    """INSERT INTO folders(id,path,name,enabled,recursive,auto_index,weight,file_types,book_mode)
+                  VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
                   recursive=excluded.recursive,auto_index=excluded.auto_index,weight=excluded.weight,
-                  file_types=excluded.file_types""",
+                  file_types=excluded.file_types,book_mode=excluded.book_mode""",
                     (
                         uid(),
                         source.path,
@@ -76,6 +77,7 @@ class Watcher:
                         source.auto_index,
                         source.weight,
                         encode(source.file_types),
+                        source.book_mode,
                     ),
                 )
             for row in self.db.rows("SELECT id,path FROM folders"):
@@ -118,7 +120,26 @@ class Watcher:
              WHERE (? IS NULL OR f.id=?) GROUP BY f.id ORDER BY f.name""",
             (id, id),
         )
-        return [folder_dict(row) for row in rows]
+        by_id = {row["id"]: folder_dict(row) | {"books": []} for row in rows}
+        for book in book_views.summaries(self.db, id, manager=True):
+            folder = by_id.get(book["folder"]["id"])
+            if folder:
+                folder["books"].append(
+                    {
+                        k: book[k]
+                        for k in (
+                            "book_id",
+                            "title",
+                            "whole_folder",
+                            "relative_path",
+                            "source",
+                            "chapters",
+                            "failed",
+                            "skipped",
+                        )
+                    }
+                )
+        return list(by_id.values())
 
     def change(self, id, changes):
         with self.edit, self.settings.lock:
@@ -141,7 +162,8 @@ class Watcher:
 
     def document(self, id):
         return self.db.one(
-            """SELECT d.*,f.path root FROM documents d JOIN folders f ON d.folder_id=f.id
+            """SELECT d.*,f.path root,b.title book_title FROM documents d JOIN folders f ON d.folder_id=f.id
+                     LEFT JOIN books b ON d.book_id=b.book_id
                      WHERE d.doc_id=?""",
             (id,),
             True,
@@ -151,12 +173,13 @@ class Watcher:
         root = Path(folder["path"])
         cfg = self.settings.cfg
         if excluded_directory(root, cfg.exclude.dirs):
-            return {}
+            return {}, set()
         if root.is_relative_to(self.settings.data):
             raise OSError
         if not root.is_dir() or root.resolve() != root:
             raise OSError
         found = {}
+        paths = set()
 
         def fail(error):
             raise error
@@ -181,13 +204,18 @@ class Watcher:
                     nfc = unicodedata.normalize("NFC", rel)
                     if nfc != rel and (root / nfc).is_file() and p.samefile(root / nfc):
                         rel = nfc
-                if not self.wanted(folder, rel) or p.is_symlink() or p.resolve() != p:
+                wanted = self.wanted(folder, rel)
+                if not wanted and folder["book_mode"] == "files":
+                    continue
+                if p.is_symlink() or p.resolve() != p:
                     continue
                 if p.is_file():
-                    found[rel] = signature(p)
+                    paths.add(Path(rel))
+                    if wanted:
+                        found[rel] = signature(p)
         if not root.is_dir():
             raise OSError
-        return found
+        return found, paths
 
     def scan(self, job, folder_id=None, source_name=None, rebuild=False, automatic=False):
         with self.lock:
@@ -323,7 +351,28 @@ class Watcher:
 
     def scan_folder(self, job, folder, result, rebuild, automatic):
         id = folder["id"]
-        files = self.snapshot(folder)
+        exclude = self.settings.cfg.exclude
+        files, paths = self.snapshot(folder)
+        previous = {
+            Path(b["relative_path"]): b
+            for b in self.db.rows(
+                """SELECT b.*, (SELECT count(*) FROM documents WHERE book_id=b.book_id) members
+                   FROM books b WHERE folder_id=?""",
+                (id,),
+            )
+        }
+
+        def info(path):
+            marker = change_time(path)
+            return books.page_info(
+                path, signature(path), marker if marker is not None else content_hash(path)
+            )
+
+        found, omitted = books.discover(folder, paths, files, previous, info, self.db.log)
+        for base, book in previous.items():
+            if folder["book_mode"] != "files" and not (Path(folder["path"]) / base).exists():
+                found[base] = book
+        removed = {rel: files.pop(rel) for rel in omitted & files.keys()}
         # A save can finish during the walk. Its job owns the row until it has
         # passed the scan lock, even when the snapshot predates the new file.
         with self.db.lock:
@@ -343,7 +392,42 @@ class Watcher:
                 files.pop(rel, None)
                 del known[rel]
                 result["skipped_files"] += 1
+        # An out-of-scope file is still on disk and cannot be the source of a move.
+        excluded = {rel: known.pop(rel) for rel in omitted & known.keys()}
+        # An editor may truncate an existing chapter before writing its new
+        # contents. Apply the quiet period before treating it as an empty page.
+        blank = [rel for rel in excluded if rel in removed and excluded[rel]["book_id"]]
+        if blank:
+            if self.stop.wait(self.settings.cfg.watchdog.debounce_seconds):
+                return
+            job.check()
+            if any(signature(Path(folder["path"]) / rel) != removed[rel] for rel in blank):
+                self.wake.set()
+                return
         self.follow_moves(folder, files, known)
+        if found or previous:
+            with self.edit:
+                current = self.current_folder(id)
+                if (
+                    not current
+                    or self.settings.cfg.exclude != exclude
+                    or any(current[k] != folder[k] for k in ("book_mode", "recursive", "file_types"))
+                ):
+                    return
+                for doc in excluded.values():
+                    self.index.purge(doc["doc_id"])
+                with self.db.transaction() as db:
+                    books.publish(db, id, found, known, files, time.time())
+                known = {
+                    r["relative_path"]: r
+                    for r in self.db.rows(
+                        """SELECT d.*,b.title book_title FROM documents d LEFT JOIN books b ON d.book_id=b.book_id
+                           WHERE d.folder_id=?""",
+                        (id,),
+                    )
+                    if r["doc_id"] not in claimed
+                    and (r["relative_path"] in files or r["relative_path"] in known)
+                }
         pending = {}
         for rel, sig in files.items():
             row = known.get(rel)
@@ -351,6 +435,8 @@ class Watcher:
                 job.check()
                 if (
                     row["status"] == "ready"
+                    and row["prefix"]
+                    == (encode([row["book_title"], row["title"]]) if row["book_id"] else None)
                     and sig == row["signature"]
                     and self.unchanged(folder, rel, row)
                 ):
@@ -361,7 +447,7 @@ class Watcher:
                     continue
             pending[rel] = sig
         # One shared quiet period per scan, not a sleep per file. Re-check after parsing too.
-        if pending:
+        if pending and not blank:
             if self.stop.wait(self.settings.cfg.watchdog.debounce_seconds):
                 return
             job.check()
@@ -397,7 +483,7 @@ class Watcher:
                 current = self.current_folder(id)
                 if not current:
                     return
-                if not self.wanted(current, rel):
+                if current["book_mode"] != folder["book_mode"] or not self.wanted(current, rel):
                     result["skipped_files"] += 1
                     continue
                 # A save during the quiet period can claim this path even when
@@ -425,6 +511,35 @@ class Watcher:
                 result["indexed_files"] += 1
             except Problem:
                 result["failed_files"] += 1
+
+    def process_book(self, job, book_id, force, upload=None):
+        with self.lock:
+            docs = self.db.rows(
+                """SELECT d.*,f.path root,b.title book_title FROM documents d
+                   JOIN folders f ON f.id=d.folder_id JOIN books b ON b.book_id=d.book_id
+                   WHERE d.book_id=? AND d.deleted_at IS NULL ORDER BY d.book_position""",
+                (book_id,),
+            )
+            chunks = failed = 0
+            for i, doc in enumerate(docs):
+                if (
+                    not force
+                    and doc["doc_id"] != upload
+                    and (
+                        doc["prefix"] == encode([doc["book_title"], doc["title"]])
+                        or upload
+                        and doc["status"] != "ready"
+                    )
+                ):
+                    continue
+                job("处理书的章节", i, len(docs), doc["relative_path"])
+                try:
+                    chunks += self.index.ingest(doc, job, force)
+                except Problem:
+                    failed += 1
+            if failed:
+                raise Problem(f"有 {failed} 个页面处理失败，请检查文件或模型。")
+            return {"chunks": chunks}
 
     def loop(self):
         while not self.stop.is_set():

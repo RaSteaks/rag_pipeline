@@ -48,6 +48,10 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .doc-row strong { display: block; font-weight: 600; overflow-wrap: anywhere; }
 .doc-row time { flex: none; color: var(--ink-2); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
 
+.matches { display: flex; flex-wrap: wrap; gap: 0.1rem 0.9rem; padding: 0 0.75rem 0.6rem 3.75rem; color: var(--ink-2); font-size: 0.875rem; }
+.doc-row .matches a { display: inline; padding: 0; color: var(--link); text-decoration: underline; }
+.doc-row .matches a:hover { background: none; }
+
 /* 全部文档：左边选文件夹，右边是列表 */
 .library { width: min(74rem, 100%); padding-top: 2rem; display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 0 3rem; align-items: start; }
 .rail { position: sticky; top: calc(var(--topbar) + 1.5rem); max-height: calc(100vh - var(--topbar) - 3rem); overflow: auto; }
@@ -56,7 +60,23 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .rail a[aria-current] { background: var(--sheet); font-weight: 650; box-shadow: var(--lift-1); }
 .rail .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rail .count { color: var(--ink-2); font-size: 0.8125rem; font-weight: 400; font-variant-numeric: tabular-nums; }
+.rail .book .name { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
 .library h1 { overflow-wrap: anywhere; }
+/* 一本书的目录页 */
+.book-head { display: flex; align-items: flex-start; gap: 1.5rem; padding-bottom: 1.75rem; }
+.book-head > .pile { width: 7.5rem; height: 7.5rem; margin: -0.75rem 0 0 -0.5rem; }
+.book-head > div { flex: 1; min-width: 0; display: grid; gap: 0.6rem; }
+.book-tools { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.4rem; }
+.book-tools .btn { max-width: 100%; white-space: normal; text-align: left; }
+.book-pages { margin-inline: -0.75rem; }
+.book-pages a { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 0.75rem; border-radius: var(--round); color: var(--ink); text-decoration: none; transition: background var(--quick); }
+.book-pages a:hover { background: color-mix(in oklab, var(--ink) 7%, transparent); }
+.book-pages .name { flex: 1; min-width: 0; font-weight: 550; overflow-wrap: anywhere; }
+.book-pages .count { flex: none; color: var(--ink-2); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
+.book-pages .part { padding: 1.1rem 0.75rem 0.35rem; font-weight: 650; }
+.book-pages .d1 { margin-left: 1.5rem; }
+.book-pages .d2 { margin-left: 3rem; }
+.book-pages .d3 { margin-left: 4.5rem; }
 .library-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 1rem; }
 .filters { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; margin: 1rem 0 0.75rem; }
 .filters input { flex: 1 1 12rem; }
@@ -77,6 +97,7 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .net-panel { position: absolute; z-index: 1; top: var(--topbar); bottom: 1.25rem; left: 1.25rem; width: 21.5rem; display: flex; flex-direction: column; pointer-events: none; }
 .net-ask { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.85rem; padding-block: 0.75rem 1rem; }
 .net-ask h1 { font-size: 2.125rem; line-height: 1.2; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.net-ask h1.long { overflow: visible; white-space: normal; text-overflow: clip; overflow-wrap: anywhere; font-size: 1.75rem; }
 .net-ask .meta { display: flex; flex-wrap: wrap; gap: 0.1rem 1rem; }
 .net-ask :is(.big-search, a) { pointer-events: auto; }
 .net-ask .back { display: inline-flex; align-items: center; gap: 0.2rem; margin-left: -0.2rem; font-weight: 550; text-decoration: none; }
@@ -90,6 +111,16 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .net-index li a:is(:hover, .on) { background: var(--lit-fill); }
 .net-index .name { flex: 1; min-width: 0; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .net-index .count { flex: none; color: var(--ink-2); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
+/* 书名总是写全；书在文件夹里时缩进一级 */
+.net-index :is(.book, .pages) .name { white-space: normal; overflow: visible; overflow-wrap: anywhere; line-height: 1.4; }
+.net-index .book .name { font-weight: 650; }
+.net-index .inner a { padding-left: 2.35rem; }
+.net-index .pages .pile { width: 1.4rem; height: 1.4rem; }
+.net-index .pages .name { font-weight: 500; }
+.net-index .part { padding: 0.7rem 0.6rem 0.25rem; font-size: 0.8125rem; font-weight: 650; color: var(--ink-2); }
+.net-index .d1 { padding-left: 1.1rem; }
+.net-index .d2 { padding-left: 2.2rem; }
+.net-index .d3 { padding-left: 3.3rem; }
 .net-recent .name { display: grid; line-height: 1.4; white-space: normal; }
 .net-recent .name > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .net-recent .name strong { font-weight: 600; }
@@ -136,6 +167,7 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .sheet-title { flex: 1; min-width: 0; }
 .sheet-title .meta span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .sheet-title .doc-title { font-size: 1.0625rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet-title .doc-title.long { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
 .sheet-actions { display: flex; align-items: center; gap: 0.4rem; min-width: 0; }
 .to-outline { display: none; }
 .sheet-main { flex: 1; min-height: 0; display: flex; }
@@ -203,6 +235,8 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .toc a { flex: 1; min-width: 0; padding: 0.3rem 0.6rem; border-radius: 6px; color: var(--ink-2); text-decoration: none; overflow-wrap: anywhere; line-height: 1.45; }
 .toc a:hover { color: var(--ink); background: var(--fill); }
 .toc a[aria-current] { color: var(--ink); font-weight: 650; background: var(--lit-fill); }
+.toc-group { flex: 1; min-width: 0; padding: 0.3rem 0.6rem; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.toc-row .tag { flex: none; margin: 0.3rem 0.4rem 0 0; font-size: 0.75rem; }
 .synthetic { font-style: normal; color: var(--ink-2); }
 .toggle, .toggle-space { width: 1.4rem; flex: none; height: 1.8rem; }
 .toggle { border: 0; background: none; padding: 0; cursor: pointer; color: var(--ink-2); }
@@ -232,15 +266,18 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .prose > * + * { margin-top: 0.9em; }
 .prose ul { list-style: disc; padding-left: 1.5em; }
 .prose ol { list-style: decimal; padding-left: 1.8em; }
+.prose a:not([href]) { color: inherit; text-decoration: none; }
 .prose li::marker { color: var(--accent); }
 .prose h1, .prose h2, .prose h3, .prose h4 { font-size: 1.1em; }
 .prose blockquote { margin: 0; padding: 0.6rem 1.1rem; border-radius: var(--round); background: var(--ground); color: var(--ink-2); }
 .prose pre { margin: 0; padding: 0.9rem 1.1rem; overflow: auto; background: var(--ground); border-radius: var(--round); line-height: 1.55; font-size: 0.875em; }
 .prose pre code { background: none; padding: 0; font-size: 1em; }
-.prose img { max-width: 100%; max-height: min(26rem, 70vh); width: auto; height: auto; background: #fff; border-radius: 6px; }
+.prose img { max-width: 100%; max-height: min(26rem, 70vh); height: auto; background: #fff; border-radius: 6px; }
+.prose img:not([width]) { width: auto; }
+.prose img[width] { max-height: none; } /* 作者指定了宽度，高度按比例 */
 .img-missing, .math-raw { color: var(--ink-2); font-size: 0.9em; }
 .math-raw { font-family: var(--mono); white-space: pre-wrap; }
-.math-display { overflow-x: auto; overflow-y: hidden; padding: 0.3rem 0; }
+.math-display { display: block; overflow-x: auto; overflow-y: hidden; padding: 0.3rem 0; }
 .table-scroll { overflow-x: auto; }
 .prose table { border-collapse: collapse; font-size: 0.9em; line-height: 1.55; min-width: 60%; font-variant-numeric: tabular-nums; }
 .prose th, .prose td { border-bottom: 1px solid var(--rule); padding: 0.5rem 0.9rem 0.5rem 0; text-align: left; vertical-align: top; min-width: 4rem; overflow-wrap: normal; word-break: normal; }
@@ -317,6 +354,10 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
   .net-index .more { flex: none; }
   .net-index ul { display: flex; gap: 0.5rem; }
   .net-index li { flex: none; max-width: 14rem; }
+  .net-index :is(.d1, .d2, .d3, .inner a) { padding-left: 0; }
+  .net-index .inner a { padding-left: 0.5rem; }
+  .net-index .part { align-self: center; padding: 0 0.25rem; }
+  .net-index .book { max-width: 18rem; }
   .net-index li a { min-height: 2.75rem; padding: 0.25rem 0.85rem 0.25rem 0.5rem; background: var(--sheet); box-shadow: var(--lift-1); }
 }
 @media (max-width: 40rem) {
@@ -333,6 +374,8 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
   .hit-item { grid-template-columns: minmax(0, 1fr); padding: 1rem 1.4rem 1rem 1rem; }
   .hit-item > .pile { display: none; }
   .doc-row time { display: none; }
+  .book-head { gap: 0.75rem; }
+  .book-head > .pile { width: 4.5rem; height: 4.5rem; margin: -0.25rem 0 0 -0.25rem; }
   .net-tools { left: 1rem; right: 1rem; bottom: 1rem; justify-content: space-between; }
   .sheet { height: 80%; }
   .sheet-head { flex-wrap: wrap; gap: 0.5rem; padding-inline: 1.1rem; }

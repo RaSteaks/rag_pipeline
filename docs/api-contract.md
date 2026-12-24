@@ -98,7 +98,7 @@ POST /api/v1/search {query, top_k=10(1–50), folder_id?}
 
 - `outline` 是先序扁平列表。没有标题的文档按内容生成 `synthetic:true` 章节，如"第 1–10 页"，不编造标题。
 - 文档第一个标题之前的内容归入 `synthetic` 章节"开头"。
-- `markdown` 中图片使用 `assets/{name}` 绝对站内地址；公式使用 `$...$` / `$$...$$`；复杂表格允许受限 HTML（table/thead/tbody/tr/th/td/colspan/rowspan/br/sup/sub），前端会再次过滤。
+- `markdown` 中图片使用 `assets/{name}` 绝对站内地址；公式使用 `$...$` / `$$...$$`（Markdown 文件保留作者的写法，前端还识别 `\(...\)`、`\[...\]` 和写在 HTML 标签里的公式；章节 `title` 也可能带行内公式和加粗，由前端排版）；复杂表格允许受限 HTML（table/thead/tbody/tr/th/td/colspan/rowspan/br/sup/sub），前端会再次过滤。
 - `highlights` 是 `snippet` 的 Unicode 码点偏移，不返回 HTML。`snippet` 为纯文本，不超过 240 字符，不带 Markdown 标记和标题前缀。
 - `title` 是命中章节标题。向量模型不可用时降级为 `mode:"keyword"`，`notice` 说明原因。
 - 源文件已删除时，解析内容仍可读，页面图片返回 404（已有缓存则正常返回）。
@@ -114,6 +114,63 @@ POST /api/v1/search {query, top_k=10(1–50), folder_id?}
   - 首次安排时让相近的文档挨在一起，结果由内容决定，与请求顺序无关。
   - 新文档处理完并读到向量之前，`slot` 为 null，前端临时放在外圈。已经分配过的位置始终返回，更新文档时也不例外。没有启用中的索引，或者文档没有可比较的正文时，直接按编号最小的空位分配。
 - `POST /api/v1/manager/graph/arrange -> {documents}` 按当前内容重新安排全部位置，仅由管理员手动触发。
+
+### 书：带外置目录的 Markdown 文本群
+
+一本书是一个目录，里面有很多 Markdown 文件，章节顺序和名称写在单独的目录文件里（例如 `mkdocs.yml`）。在界面上它始终是**一个**条目，显示书名；章节只在打开这本书之后出现。每一章仍是一份独立的文档，有自己的 `doc_id`、解析缓存和切片，书只是它们之上的一层。
+
+```
+Book = {book_id, title, folder:{id,name}, whole_folder, relative_path, source|null,
+        status:"ready"|"processing"|"failed", chapters, failed, sections,
+        added_at, updated_at}
+Page = {doc_id|null, title, kind:"index"|"chapter"|"extra", depth, status|null, sections, size}
+
+GET /api/v1/library/books/{book_id}  -> Book + {pages:[Page]}
+```
+
+- `whole_folder` 为 true 表示这个文件夹本身就是这本书，界面用书名代替文件夹名。书也可以是文件夹里的一个子目录，一个文件夹可以有多本书，但一个文件只属于一本书。
+- `title` 依次取：管理员改的名字、目录文件里的书名（`site_name`、`book.toml` 的 `title`、`book.json` 的 `title`）、首页的一级标题、目录名。始终返回全名，不截断。
+- `source` 是目录文件名，按文件名排序得到的书为 null。`chapters` 只数 `kind:"chapter"`。`failed` 是失败的章数。只要有一章可读，`status` 就不是 `failed`。
+- `pages` 是先序扁平列表，顺序和层级与目录文件一致，`depth` 从 0 开始。只有标题、没有文件的分组 `doc_id` 和 `status` 为 null。`index` 是书的首页，`extra` 是正文目录里有、但目录文件没列出的 Markdown，排在最后。`size` 是正文字符数。
+- 章节标题取目录文件里写的名称，没写时取一级标题，再没有时取文件名。它同时是这份文档的 `title`。
+- `book_id` 由所在位置决定，目录文件改动、章节增减、改书名都不变。
+
+已有接口随之变化（只列出不同的地方）：
+
+```
+DocSummary += {book:{book_id,title}|null}
+GET /library/home       folders:[{id,name,documents,books,book|null,added_today,updated_at|null}]
+                        recent:[Entry]  totals += {books}
+GET /library/graph      folders 同上（不含 added_today、updated_at）
+                        documents 只含不属于任何书的文档
+                        books:[Book + {slot|null, pages}]
+                        links 的两端可以是 doc_id 或 book_id
+GET /library/documents  items:[Entry]
+GET /library/documents/{doc_id}/sections/{section_id}
+                        prev、next += {doc_id, doc_title}，到一章的头尾时指向相邻章节
+GET .../related         items += {book:{book_id,title}|null}
+POST /search            items += {book:{book_id,title}|null}
+Entry = DocSummary + {kind:"document"} | Book + {kind:"book", matches:[{doc_id,title}]}
+```
+
+- `folders[].documents` 只数不属于书的文档，`books` 是书的数量，`book` 在 `whole_folder` 时为 `{book_id,title,chapters}`，否则为 null。`totals.documents` 和 graph 的 `total` 同样只数不属于书的文档。
+- `GET /library/documents` 把一本书合成一条，`total` 按条目计数。`q` 命中书名或任意一章的标题、路径时返回这本书，`matches` 给出命中的章节（最多 3 个），书名命中时可以为空。
+- 书在图中占所在文件夹的一个 `slot`，章节不占。书与其他文档的 `links` 由各章向量的平均值计算，书内各章之间不返回 `links`。
+- 切片前缀为“书名 / 章名 / 节的路径”，与章名相同的一级标题不重复。只改目录文件的顺序时不重新计算向量，只有前缀变了的章节需要重做。
+
+识别规则：
+
+- 支持 `mkdocs.yml` / `mkdocs.yaml`（`docs_dir`、`nav`，没有 `nav` 时按 MkDocs 的默认顺序）、`SUMMARY.md`（GitBook 与 mdBook，后者读取 `book.toml` 的 `src`）和 docsify 的 `_sidebar.md`。目录中至少能找到 2 个 Markdown 文件才算一本书。
+- 书的目录里只收录正文目录下的 `.md`。README、构建脚本、导出的 PDF、插图等其他文件不进入知识库，数量在管理页显示。
+- 文件夹的 `book_mode`：`auto`（默认，按上面的规则识别）、`book`（没有目录文件也把整个文件夹当作一本书，按自然顺序排列，`2-` 在 `10-` 前面）、`files`（不识别，逐个文件收录）。
+- 书里没有正文的页面不算失败，也不出现在 `pages` 里。
+
+### Markdown 里的图片和链接
+
+对所有 `.md` 文档生效，不限于书：
+
+- 引用本地图片时（`![]()` 和 `<img src>`），接口返回的 `markdown` 中地址改为 `/api/v1/library/documents/{doc_id}/media/{name}`。先相对文件所在目录查找，找不到再按 MkDocs 发布后的网址（`/章节名/` 下的相对路径）查找。只提供该文档实际引用、且位于所在文件夹内的图片。
+- 指向知识库内其他 `.md` 的链接改为 `/read/{doc_id}`，有锚点且能对应到章节时加上 `?section={section_id}`。找不到目标时保持原样，由前端显示为普通文字。
 
 ## 6. 管理接口（前缀 `/api/v1/manager`）
 
@@ -176,8 +233,9 @@ POST /indexes/{version}/activate -> job      DELETE /indexes/{version}
 
 ### 文件夹
 ```
-Folder = {id,name,path,enabled,recursive,auto_index,weight,file_types:[],
-          status:"ok"|"offline"|"scanning",documents,failed,deleted,last_scan_at|null}
+Folder = {id,name,path,enabled,recursive,auto_index,weight,file_types:[],book_mode:"auto"|"book"|"files",
+          status:"ok"|"offline"|"scanning",documents,failed,deleted,last_scan_at|null,
+          books:[{book_id,title,whole_folder,relative_path,source|null,chapters,failed,skipped}]}
 GET /folders   POST /folders {name?,path,recursive=true,auto_index=true,weight=1,file_types?} -> Folder（立即扫描）
 POST /scan -> job（检查全部已启用的文件夹）
 PATCH /folders/{id}   DELETE /folders/{id}（同时移除索引，不动源文件）   POST /folders/{id}/scan -> job
@@ -187,7 +245,12 @@ GET /files?folder=&status=&q=&limit=&offset=
      "embedding"|"ready"|"failed"|"deleted",error|null（ready 时为提示，例如部分页没有文字层）,engine|null,pages|null,chunks,
      updated_at,deleted_at|null,purge_at|null}]
 POST /files/{doc_id}/retry -> job     POST /files/{doc_id}/reparse -> job     DELETE /files/{doc_id}（仅 deleted 状态，立即清理）
+PATCH /books/{book_id} {title|null} -> Book        POST /books/{book_id}/reparse -> job
 ```
+- `Folder.documents` 仍然数全部文件，包含书的章节。`books[].skipped` 是书的目录里没有收录的文件数。
+- `GET /files` 不带 `status` 时把一本书合成一条：`{kind:"book",book_id,title,folder,relative_path,status,chapters,failed,chunks,updated_at}`，其余条目为 `kind:"document"`。带 `?book={book_id}` 时按目录顺序返回这本书的全部文件。带 `status` 时始终逐个文件返回。逐个返回的文件都带 `book:{book_id,title}|null`。
+- `PATCH /books/{book_id}` 修改书名，`null` 恢复为自动识别的名字。书名属于切片前缀，修改后重新处理这本书。
+- 整个文件夹是一本有目录文件的书时，`GET /uploads` 中它的 `writable` 为 false，`reason` 说明要把文件直接放进书的目录；也不作为推荐的文件夹。
 - 不允许重复添加同一目录，也不允许互相嵌套（409，说明冲突的文件夹）。
 - `auto_index=false` 的文件夹只在手动扫描时更新。
 - 省略 `file_types` 时默认收录 `.md`、`.pdf`、`.docx`、`.html` 和 `.txt`。目录排除项可包含连续多级目录，支持两种路径分隔符和末尾的斜杠。

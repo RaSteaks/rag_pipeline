@@ -115,7 +115,7 @@ def table_pieces(item, prefix, count, limit):
                 yield repeated + part, page
 
 
-def chunk(outline, count, limit):
+def chunk(outline, count, limit, book_context=None):
     chunks = []
 
     def fits(text):
@@ -137,11 +137,27 @@ def chunk(outline, count, limit):
             }
         )
 
+    duplicate = False
     for section in outline:
+        if book_context:
+            # Only the searchable copy gets the book context. Keep the reader's
+            # original heading tree, including H1s that also name a chapter.
+            if not section["parent_id"]:
+                duplicate = (
+                    section["level"] == 1
+                    and not section["synthetic"]
+                    and section["title"] == book_context[1]
+                )
+            path = section["path"][1:] if duplicate else section["path"]
+            section = section | {"path": [*book_context, *path]}
         prefix = " / ".join(section["path"]) + "\n\n"
-        if len(prefix) > limit * 16 or count(prefix) > limit // 2:
-            # The original heading is a block and will itself be split losslessly.
-            prefix = ""
+        budget = limit - 8 if book_context else limit // 2
+        if len(prefix) > limit * 16 or count(prefix) > budget:
+            # Long headings remain in the body. Prefer keeping the book and
+            # chapter, which may exist only in the external table of contents.
+            prefix = " / ".join(book_context) + "\n\n" if book_context else ""
+            if prefix and (len(prefix) > limit * 16 or count(prefix) > budget):
+                prefix = ""
         body = ""
         ids = []
         page = None

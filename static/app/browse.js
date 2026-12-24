@@ -1,10 +1,19 @@
 import { api, query } from "./api.js";
 import { h, $, put, icon, num, ago, pages, purgeText, empty, pager } from "./dom.js";
-import { layers, pile, tints } from "./glass.js";
+import { spots, STATE } from "./books.js";
+import { heading } from "./markdown.js";
+import { book as bookIcon, layers, pile, slice, tints } from "./glass.js";
 import { store } from "./prefs.js";
 
 export const readUrl = (doc, section, chunk) =>
   `/read/${encodeURIComponent(doc)}${query({ section, chunk })}`;
+
+const bookUrl = (id) => `/library${query({ book: id })}`;
+
+// 整个文件夹就是一本书时，各处都用书名代替文件夹名
+export const folderName = (f) => f.book?.title || f.name;
+const folderIcon = (f, colour) => (f.book ? bookIcon(colour.get(f.id)) : pile(colour.get(f.id), 3));
+const amount = (books, docs, unit = "份") => [books > 0 && `${num(books)} 本书`, (docs > 0 || !books) && `${num(docs)} ${unit}`].filter(Boolean).join("，");
 
 export function searchBox(ctx, value = "", folder = () => "") {
   const input = h("input", {
@@ -19,7 +28,21 @@ export function searchBox(ctx, value = "", folder = () => "") {
 const deletedTag = (item) => (item.deleted || item.status === "deleted")
   && h("span", { class: "tag warn" }, `源文件已删除，${purgeText(item.purge_at)}`);
 
+/* 一本书在列表里只占一条。筛选命中章节时，下面列出是哪几章 */
+function bookRow(book, colour) {
+  return h("li", { class: "doc-row" },
+    h("a", { href: bookUrl(book.book_id) }, bookIcon(colour.get(book.folder.id) ?? 0, book),
+      h("span", { class: "text" }, h("strong", {}, book.title),
+        h("span", { class: "meta" }, [!book.whole_folder && book.folder.name, `共 ${num(book.chapters)} 章`, book.sections > 1 && `${num(book.sections)} 节`]
+          .filter(Boolean).map((t) => h("span", {}, t)),
+        STATE[book.status] && h("span", { class: `tag${book.status === "failed" ? " bad" : ""}` }, STATE[book.status]),
+        book.status !== "failed" && book.failed > 0 && h("span", { class: "tag bad" }, `${num(book.failed)} 章失败`))),
+      h("time", {}, ago(book.updated_at))),
+    book.matches?.length > 0 && h("p", { class: "matches" }, "符合的章节：", book.matches.map((m) => h("a", { href: readUrl(m.doc_id) }, m.title))));
+}
+
 function docRow(doc, colour) {
+  if (doc.kind === "book") return bookRow(doc, colour);
   const state = { processing: "正在处理", failed: "处理失败" }[doc.status];
   return h("li", { class: "doc-row" },
     h("a", { href: readUrl(doc.doc_id) }, pile(colour.get(doc.folder?.id) ?? 0, layers(doc.sections)),
@@ -37,14 +60,14 @@ export async function home(ctx, notice) {
   const data = await api("/library/home");
   if (!ctx.current()) return;
   const history = (store("kb.recent") || []).slice(0, 4);
-  const hasDocs = data.totals.documents > 0;
+  const hasDocs = data.totals.documents + data.totals.books > 0;
   const colour = tints(data.folders);
   put(ctx.main, h("div", { class: "home" },
     h("section", { class: "hero" },
       h("h1", {}, "想查点什么？"),
       searchBox(ctx),
       hasDocs && h("div", { class: "hero-foot" },
-        h("p", { class: "meta" }, `可以搜索 ${num(data.totals.documents)} 份文档里的 ${num(data.totals.sections)} 个章节`),
+        h("p", { class: "meta" }, `可以搜索 ${amount(data.totals.books, data.totals.documents, "份文档")}，共 ${num(data.totals.sections)} 个章节`),
         !notice && h("button", { class: "btn", onclick: () => { store("kb.home", "graph"); ctx.go("/"); } }, icon("net"), "网状图")),
       notice && h("p", { class: "notice" }, notice),
       hasDocs && !data.index_ready && h("p", { class: "notice" }, "语义索引还没有建好，现在只按关键词搜索。")),
@@ -55,12 +78,13 @@ export async function home(ctx, notice) {
         h("a", { class: "btn primary", href: "/manager/folders" }, "添加文件夹"))),
     history.length > 0 && h("section", {}, h("h2", {}, "继续阅读"),
       h("ul", { class: "continue" }, history.map((r, i) => h("li", {},
-        h("a", { class: "cut", href: readUrl(r.doc, r.section) }, pile(i, 3), h("span", {}, h("strong", {}, r.heading), h("span", {}, r.title))))))),
+        h("a", { class: "cut", href: readUrl(r.doc, r.section) }, r.book ? bookIcon(i) : pile(i, 3),
+          h("span", {}, h("strong", {}, r.heading), h("span", {}, [r.book?.title, r.title !== r.heading && r.title].filter(Boolean).join("，")))))))),
     data.folders.length > 0 && h("section", {}, h("h2", {}, "文件夹"),
       h("ul", { class: "folders" }, data.folders.map((f) => h("li", {},
-        h("a", { href: `/library${query({ folder: f.id })}` }, pile(colour.get(f.id), 3), h("strong", {}, f.name),
+        h("a", { href: f.book ? bookUrl(f.book.book_id) : `/library${query({ folder: f.id })}` }, folderIcon(f, colour), h("strong", {}, folderName(f)),
           f.added_today > 0 && h("span", { class: "tag" }, `今天 +${num(f.added_today)}`),
-          h("span", { class: "count" }, `${num(f.documents)} 份`)))))),
+          h("span", { class: "count" }, f.book ? `${num(f.book.chapters)} 章` : amount(f.books, f.documents))))))),
     data.recent.length > 0 && h("section", {}, h("h2", {}, "最近更新"),
       h("ul", { class: "doc-list" }, data.recent.map((d) => docRow(d, colour))))));
   if (matchMedia("(hover: hover)").matches) $("input", ctx.main).focus();
@@ -94,7 +118,7 @@ export async function results(ctx) {
   ctx.onCleanup(() => abort.abort());
   // 文件夹名单只用来筛选和上色，读不到也不影响结果
   const colours = api("/library/home", { signal: abort.signal }).then((data) => {
-    select.append(...data.folders.map((f) => h("option", { value: f.id }, f.name)));
+    select.append(...data.folders.map((f) => h("option", { value: f.id }, folderName(f))));
     select.value = folder;
     select.disabled = false;
     return tints(data.folders);
@@ -112,19 +136,21 @@ export async function results(ctx) {
     return;
   }
   // 先显示命中项，文件夹数据返回后只替换图标，保留键盘焦点。
-  const icons = data.items.map(() => pile(0));
+  const glyph = (item, tint) => (item.book ? bookIcon(tint) : pile(tint));
+  const icons = data.items.map((item) => glyph(item, 0));
+  const trail = (item) => (item.book ? [item.title !== item.doc_title && item.doc_title, ...(item.path || []).slice(1, -1)] : (item.path || []).slice(0, -1)).filter(Boolean).flatMap((t, i) => (i ? [" › ", heading(t)] : [heading(t)]));
   summary.textContent = `最相关的 ${num(data.count)} 个知识点`;
   put(list, data.notice && h("p", { class: "notice" }, data.notice),
     h("ol", { class: "hits" }, data.items.map((item, i) => h("li", { class: "hit-item cut" },
       icons[i],
       h("div", {},
-        h("h2", {}, h("a", { href: readUrl(item.doc_id, item.section_id, item.chunk_id) }, item.title || item.doc_title)),
+        h("h2", {}, h("a", { href: readUrl(item.doc_id, item.section_id, item.chunk_id) }, heading(item.title || item.doc_title))),
         snippet(item),
-        h("div", { class: "meta" }, h("span", { class: "source" }, item.doc_title),
-          item.path?.length > 1 && h("span", {}, item.path.slice(0, -1).join(" › ")),
+        h("div", { class: "meta" }, h("span", { class: "source" }, item.book?.title || item.doc_title),
+          trail(item).length > 0 && h("span", {}, trail(item)),
           item.page_start && h("span", {}, pages(item.page_start)), deletedTag(item)))))));
   const colour = await colours;
-  if (ctx.current() && colour) icons.forEach((icon, i) => icon.replaceWith(pile(colour.get(data.items[i].folder.id) ?? 0)));
+  if (ctx.current() && colour) icons.forEach((icon, i) => icon.replaceWith(glyph(data.items[i], colour.get(data.items[i].folder.id) ?? 0)));
 }
 
 export async function library(ctx) {
@@ -136,25 +162,34 @@ export async function library(ctx) {
     const next = { ...state, offset: 0, ...changes };
     ctx.go(`/library${query({ folder: next.folder, filter: next.q, sort: next.sort === "recent" ? "" : next.sort, offset: next.offset || "" })}`);
   };
-  const [homeData, data] = await Promise.all([api("/library/home"), api(`/library/documents${query({ ...state, limit })}`)]);
+  const [homeData, data] = await Promise.all([api("/library/home"),
+    get("book") ? api(`/library/books/${encodeURIComponent(get("book"))}`) : api(`/library/documents${query({ ...state, limit })}`)]);
   if (!ctx.current()) return;
-  const folder = homeData.folders.find((f) => f.id === state.folder);
+  const open = get("book") ? data : null;
+  const folder = homeData.folders.find((f) => f.id === (open ? open.folder.id : state.folder));
   const colour = tints(homeData.folders);
   const filter = h("input", { type: "search", name: "filter", value: state.q, placeholder: "按标题筛选", "aria-label": "按标题筛选" });
-  const link = (id, glyph, name, count) => h("li", {}, h("a", {
-    href: `/library${query({ folder: id, filter: state.q, sort: state.sort === "recent" ? "" : state.sort })}`, "aria-current": id === state.folder ? "page" : null,
-  }, glyph, h("span", { class: "name" }, name), h("span", { class: "count" }, num(count))));
-  put(ctx.main, h("div", { class: "library" },
-    h("nav", { class: "rail", "aria-label": "文件夹" }, h("ul", {},
-      link("", icon("list"), "全部文档", homeData.totals.documents),
-      homeData.folders.map((f) => link(f.id, pile(colour.get(f.id), 3), f.name, f.documents)))),
+  const link = (f, glyph, name, count) => h("li", {}, h("a", {
+    href: f?.book && !state.q ? bookUrl(f.book.book_id) : `/library${query({ folder: f?.id, filter: state.q, sort: state.sort === "recent" ? "" : state.sort })}`,
+    "aria-current": f?.id === folder?.id ? "page" : null, class: f?.book ? "book" : null,
+  }, glyph, h("span", { class: "name" }, name), h("span", { class: "count" }, count)));
+  const rail = h("nav", { class: "rail", "aria-label": "文件夹" }, h("ul", {},
+    link(null, icon("list"), "全部文档", num(homeData.totals.documents + homeData.totals.books)),
+    homeData.folders.map((f) => link(f, folderIcon(f, colour), folderName(f), f.book ? `${num(f.book.chapters)} 章` : num(f.documents + f.books)))));
+  if (open) {
+    document.title = `${open.title} - 知识库`;
+    put(ctx.main, h("div", { class: "library" }, rail, bookPage(open, colour.get(open.folder.id) ?? 0)));
+    return;
+  }
+  const size = data.items.some((d) => d.kind === "book") ? `${num(data.total)} 项` : `${num(data.total)} 份`; // 书和文档混在一起时不能都叫“份”
+  put(ctx.main, h("div", { class: "library" }, rail,
     h("div", {},
-      h("div", { class: "library-head" }, h("h1", {}, folder ? folder.name : "全部文档"),
-        h("span", { class: "meta" }, state.q ? `找到 ${num(data.total)} 份` : `${num(data.total)} 份`)),
+      h("div", { class: "library-head" }, h("h1", {}, folder ? folderName(folder) : "全部文档"),
+        h("span", { class: "meta" }, state.q ? `找到 ${size}` : size)),
       h("form", { class: "filters", onsubmit: (e) => { e.preventDefault(); update({ q: filter.value.trim() }); } },
         h("select", { class: "rail-select", "aria-label": "文件夹", onchange: (e) => update({ folder: e.target.value }) },
           h("option", { value: "" }, "全部文件夹"),
-          homeData.folders.map((f) => h("option", { value: f.id, selected: f.id === state.folder }, f.name))),
+          homeData.folders.map((f) => h("option", { value: f.id, selected: f.id === state.folder }, folderName(f)))),
         filter,
         h("select", { "aria-label": "排序", onchange: (e) => update({ sort: e.target.value }) },
           h("option", { value: "recent", selected: state.sort === "recent" }, "最近更新在前"),
@@ -162,4 +197,25 @@ export async function library(ctx) {
       data.items.length ? h("ul", { class: "doc-list" }, data.items.map((d) => docRow(d, colour)))
         : empty("没有符合条件的文档", state.q ? "换个标题关键词试试。" : "这里还没有文档。"),
       pager({ total: data.total, limit, offset: state.offset, go: (offset) => { scrollTo(0, 0); update({ offset }); } }))));
+}
+
+/* 一本书的目录页：书名、章节和上次读到的位置 */
+function bookPage(book, tint) {
+  const spot = spots(book);
+  const first = book.pages.find((p) => p.doc_id && p.status !== "failed");
+  const last = (store("kb.recent") || []).find((r) => book.pages.some((p) => p.doc_id === r.doc));
+  return h("div", {},
+    h("div", { class: "book-head" }, bookIcon(tint, book), h("div", {},
+      h("h1", {}, book.title),
+      h("div", { class: "meta" }, h("span", {}, `共 ${num(book.chapters)} 章`), h("span", {}, `${num(book.sections)} 节`),
+        !book.whole_folder && h("a", { href: `/library${query({ folder: book.folder.id })}` }, book.folder.name),
+        h("span", {}, `${ago(book.updated_at)}更新`),
+        book.failed > 0 && h("span", { class: "tag bad" }, `${num(book.failed)} 章没有处理成功`)),
+      first && h("div", { class: "book-tools" },
+        h("a", { class: "btn primary", href: last ? readUrl(last.doc, last.section) : readUrl(first.doc_id) }, last ? `继续读：${last.heading}` : "从头开始读"),
+        h("a", { class: "btn", href: `/${query({ folder: book.folder.id, book: book.whole_folder ? "" : book.book_id })}` }, icon("net"), "在网状图里看")))),
+    h("ol", { class: "book-pages" }, book.pages.map((p) => (p.doc_id
+      ? h("li", { class: `d${Math.min(3, p.depth)}` }, h("a", { href: readUrl(p.doc_id) }, slice(tint, spot.get(p.doc_id)), h("span", { class: "name" }, p.title),
+        STATE[p.status] ? h("span", { class: `tag${p.status === "failed" ? " bad" : ""}` }, STATE[p.status]) : p.sections > 1 && h("span", { class: "count" }, `${num(p.sections)} 节`)))
+      : h("li", { class: `part d${Math.min(3, p.depth)}` }, p.title)))));
 }

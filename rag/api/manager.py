@@ -1,6 +1,7 @@
 import os
 import platform
 import string
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -8,7 +9,7 @@ import pymupdf
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .. import __version__, dependencies, mineru
+from .. import __version__, book_views, dependencies, mineru
 from ..config import Folder, Problem, validate_endpoint
 from ..jobs import present
 from ..models import external
@@ -68,6 +69,12 @@ class PatchFolder(BaseModel):
     auto_index: bool | None = None
     weight: float | None = None
     file_types: list[str] | None = None
+    book_mode: Literal["auto", "book", "files"] | None = None
+
+
+class BookTitle(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    title: str | None = Field(min_length=1)
 
 
 class SaveUpload(BaseModel):
@@ -316,7 +323,15 @@ def router(s):
 
     @api.patch("/folders/{id}")
     def patch(id: str, body: PatchFolder):
-        return s.watch.change(id, body.model_dump(exclude_none=True))
+        folder = s.watch.change(id, body.model_dump(exclude_none=True))
+        if (
+            body.book_mode
+            and folder["auto_index"]
+            and folder["enabled"]
+            and not settings.cfg.watchdog.enabled
+        ):
+            submit("scan", "更新书的目录", folder_id=id)
+        return folder
 
     @api.delete("/folders/{id}")
     def remove(id: str):
@@ -338,11 +353,34 @@ def router(s):
     def files(
         folder: str | None = None,
         status: str | None = None,
+        book: str | None = None,
         q: str = "",
         limit: Limit = 50,
         offset: Offset = 0,
     ):
-        return documents(db, folder, q, limit=limit, offset=offset, manager=True, status=status)
+        return documents(
+            db, folder, q, limit=limit, offset=offset, manager=True, status=status, book=book
+        )
+
+    @api.patch("/books/{book_id}")
+    def rename_book(book_id: str, body: BookTitle):
+        def rename(conn):
+            conn.execute(
+                """UPDATE books SET title=coalesce(?,auto_title),custom_title=?,updated_at=?
+                   WHERE book_id=?""",
+                (body.title, body.title, time.time(), book_id),
+            )
+
+        with s.watch.edit:
+            current = db.one("SELECT * FROM books WHERE book_id=?", (book_id,), True)
+            if current["custom_title"] != body.title:
+                submit("book", "更新书名", prepare=rename, book_id=book_id, force=False)
+            return book_views.detail(db, book_id, manager=True)
+
+    @api.post("/books/{book_id}/reparse", status_code=202)
+    def reparse_book(book_id: str):
+        db.one("SELECT 1 FROM books WHERE book_id=?", (book_id,), True)
+        return submit("book", "重新解析整本书", book_id=book_id, force=True)
 
     @api.post("/files/{doc_id}/{action}", status_code=202)
     def ingest(doc_id: str, action: Literal["retry", "reparse"]):

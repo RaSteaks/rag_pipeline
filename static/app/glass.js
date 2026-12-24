@@ -67,26 +67,74 @@ const WHITE = [1, 1, 1];
 
 const GOLD = rgb("#ffc845");
 
-/* 一摞切片的小图，和网状图里的画法一致。layers 是层数，lit 是抽出并点亮的那一层 */
-export function pile(tint, layers = 3, lit = -1) {
-  const n = Math.max(1, Math.min(5, layers));
+function canvas() {
   const svg = document.createElementNS(SVG, "svg");
   svg.setAttribute("viewBox", "0 0 28 28");
   svg.setAttribute("class", "pile");
   svg.setAttribute("aria-hidden", "true");
+  return svg;
+}
+
+/* 一片玻璃：两个侧面和切掉一角的顶面。y 是底边的位置 */
+function slab(svg, y, thick, out, c) {
+  const [left, front, right, back] = [[3 + out, y - 1], [13 + out, y + 5], [25 + out, y - 1.5], [15 + out, y - 7.5]];
+  const up = ([x, v]) => [x, v - thick];
+  svg.append(
+    shape([left, front, up(front), up(left)], hex(mix(c, WHITE, 0.16))),
+    shape([front, right, up(right), up(front)], hex(c)),
+    shape([up(left), up(front), up(right), up([21 + out, y - 4.5]), up([17.5 + out, y - 6.2]), up(back)], hex(mix(c, WHITE, 0.45))));
+}
+
+/* 一摞切片的小图，和网状图里的画法一致。layers 是层数，lit 是抽出并点亮的那一层 */
+export function pile(tint, layers = 3, lit = -1) {
+  const n = Math.max(1, Math.min(5, layers));
+  const svg = canvas();
   const [thick, step] = [[7, 0], [4.4, 6], [3, 4.4], [2.3, 3.5], [1.8, 2.8]][n - 1];
   const base = 14 + ((n - 1) * step + thick) / 2 - 0.5;
   for (let i = n - 1; i >= 0; i--) {
     const c = i === lit ? GOLD : shade(tint, n === 1 ? 0.15 : i / (n - 1));
     const y = base - (n - 1 - i) * step + (i === lit ? 1.6 : 0);
-    const out = i === lit ? 3 : 0;
-    const [left, front, right, back] = [[3 + out, y - 1], [13 + out, y + 5], [25 + out, y - 1.5], [15 + out, y - 7.5]];
-    const up = ([x, v]) => [x, v - thick];
-    svg.append(
-      shape([left, front, up(front), up(left)], hex(mix(c, WHITE, 0.16))),
-      shape([front, right, up(right), up(front)], hex(c)),
-      shape([up(left), up(front), up(right), up([21 + out, y - 4.5]), up([17.5 + out, y - 6.2]), up(back)], hex(mix(c, WHITE, 0.45))));
+    slab(svg, y, thick, i === lit ? 3 : 0, c);
   }
+  return svg;
+}
+
+/* 一本书里的某一章，at（0 到 1）是它在书中的位置，颜色和网状图里那一片相同 */
+export function slice(tint, at) {
+  const svg = canvas();
+  slab(svg, 17, 4.6, 0, shade(tint, 0.9 * at));
+  return svg;
+}
+
+/* 书的封面颜色。同一个文件夹里有很多本书时，在这个文件夹的色带上各取一处，便于区分 */
+export function cover(tint, item) {
+  if (!item || item.whole_folder) return shade(tint, 1);
+  let n = 0;
+  for (const c of item.book_id) n = (n * 31 + c.charCodeAt(0)) >>> 0;
+  return shade(tint, [1, 0.72, 0.42, 0.1][n % 4]);
+}
+
+/* 一本书的小图：左边是鼓起的书脊，封面和封底之间夹着各章。不传 item 时用于图例 */
+export function book(tint, item) {
+  const svg = canvas();
+  const c = cover(tint, item);
+  // u 沿书的宽，v 沿书脊朝向观看者，z 向上，都是 0 到 1
+  const at = (u, v, z) => [2.6 + 13.4 * u + 10.4 * v, 17.2 - 7.6 * u + 5.6 * v - 8.6 * z];
+  const face = (points, fill) => svg.append(shape(points.map((p) => at(...p)), hex(fill)));
+  const tail = (z0, z1, fill, u0, u1, v) => face([[u0, v, z0], [u1, v, z0], [u1, v, z1], [u0, v, z1]], fill);
+  face([[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]], c);
+  tail(0, 0.16, c, 0, 1, 1);
+  for (let i = 0; i < 4; i++) tail(0.17 + i * 0.17, 0.31 + i * 0.17, mix(shade(tint, 0.9 * (1 - i / 3)), WHITE, 0.14), 0.02, 0.94, 0.95);
+  tail(0.84, 1, c, 0, 1, 1);
+  // 书脊的横截面是半个椭圆
+  const arc = Array.from({ length: 9 }, (_, i) => { const a = (i / 8 - 0.5) * Math.PI; return [-0.13 * Math.cos(a), 0.5 + 0.5 * Math.sin(a)]; });
+  face([...arc.map(([u, z]) => [u, 0, z]).slice(4), ...arc.map(([u, z]) => [u, 1, z]).reverse()], mix(c, WHITE, 0.08));
+  face([...arc.map(([u, z]) => [u, 1, z]), [0.05, 1, 1], [0.05, 1, 0]], mix(c, [0, 0, 0], 0.22));
+  face([[-0.13, 0.2, 0.42], [-0.13, 0.62, 0.42], [-0.1, 0.62, 0.8], [-0.1, 0.2, 0.8]], mix(c, WHITE, 0.72));
+  face([[0, 0, 1], [0, 1, 1], [1, 1, 1], [1, 0, 1]], mix(c, WHITE, 0.24));
+  face([[0.1, 0, 1], [0.1, 1, 1], [0.13, 1, 1], [0.13, 0, 1]], c);
+  face([[0.28, 0.16, 1], [0.28, 0.6, 1], [0.86, 0.6, 1], [0.86, 0.16, 1]], mix(c, WHITE, 0.86));
+  face([[0.38, 0.27, 1], [0.38, 0.33, 1], [0.76, 0.33, 1], [0.76, 0.27, 1]], mix(c, WHITE, 0.25));
   return svg;
 }
 

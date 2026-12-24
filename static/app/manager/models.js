@@ -180,10 +180,10 @@ export default async function models(ctx) {
   }
 
   async function preview(tokens) {
-    const docs = await ctx.get("/library/documents?limit=200&sort=title");
+    const docs = await ctx.get("/manager/files?status=ready&limit=200");
     if (!docs.items.length) { toast("还没有可以预览的文档"); return null; }
     const out = h("div", { class: "chunk-list", "aria-live": "polite" });
-    const select = h("select", { onchange: load }, docs.items.map((d) => h("option", { value: d.doc_id }, d.title)));
+    const select = h("select", { onchange: load }, docs.items.map((d) => h("option", { value: d.doc_id }, d.book ? `${d.book.title}，${d.title}` : d.title)));
     async function load() {
       put(out, h("p", { class: "meta" }, "正在切片"));
       try {

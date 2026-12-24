@@ -6,6 +6,7 @@ import threading
 import time
 from collections import defaultdict
 
+from . import book_views
 from .config import Problem
 
 DOCUMENTS = 2000
@@ -112,7 +113,7 @@ class Graph:
     def nodes(self, all_folders=False):
         return self.db.rows(
             """SELECT d.doc_id,d.title,d.format,d.pages,d.status,d.purge_at,d.folder_id,
-            d.revision,d.content,d.relative_path,d.slot,d.ring,
+            d.revision,d.content,d.relative_path,d.slot,d.ring,d.book_id,
             EXISTS(SELECT 1 FROM chunks c WHERE c.doc_id=d.doc_id AND
                    c.version=(SELECT version FROM versions WHERE state='active')) has_chunks,
             (SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id) sections
@@ -186,6 +187,43 @@ class Graph:
             return True
         return True
 
+    def group(self, rows, books, version):
+        """Average normalized document vectors so long chapters carry no extra weight."""
+        nodes = []
+        chapters = defaultdict(list)
+        for doc in rows:
+            key = doc.pop("book_id")
+            if key:
+                chapters[key].append(doc)
+            else:
+                nodes.append(doc)
+        for book in books:
+            key = book["book_id"]
+            members = sorted(chapters[key], key=lambda d: d["doc_id"])
+            ids = [d["doc_id"] for d in members if d["revision"] or d["status"] == "ready"]
+            if version and all(i in self.vectors for i in ids):
+                vectors = [self.vectors[i][1] for i in ids if self.vectors[i][1] is not None]
+                mean = None
+                if vectors:
+                    import numpy as np
+
+                    mean = np.mean(vectors, axis=0)
+                    mean /= max(float(np.linalg.norm(mean)), 1e-9)
+                self.vectors[key] = (tuple((i, self.vectors[i][0]) for i in ids), mean)
+            nodes.append(
+                {
+                    "doc_id": key,
+                    "folder_id": book["folder"]["id"],
+                    "book": book,
+                    "status": book["status"],
+                    "slot": book["slot"],
+                    "relative_path": book["relative_path"],
+                    "revision": bool(ids),
+                    "content": min((d["content"] or "" for d in members), default=""),
+                }
+            )
+        return nodes
+
     def positions(self, rows, version, complete, reset=False):
         groups = defaultdict(list)
         for row in rows:
@@ -218,51 +256,61 @@ class Graph:
             for d in eligible:
                 if d["doc_id"] in new:
                     d["slot"] = new[d["doc_id"]]
+                    if "book" in d:
+                        d["book"]["slot"] = d["slot"]
                     changes.append(d)
         if changes:
             with self.db.transaction() as db:
-                if reset:
-                    # Keep occupied slots of documents still being processed.
-                    db.executemany("UPDATE documents SET slot=NULL WHERE doc_id=:doc_id", changes)
-                db.executemany(
-                    """UPDATE documents SET slot=:slot WHERE doc_id=:doc_id AND folder_id=:folder_id
-                       AND slot IS NULL""",
-                    changes,
-                )
+                for table, key in (("documents", "doc_id"), ("books", "book_id")):
+                    items = [d for d in changes if ("book" in d) == (table == "books")]
+                    if reset:
+                        # Keep occupied slots of documents still being processed.
+                        db.executemany(f"UPDATE {table} SET slot=NULL WHERE {key}=:doc_id", items)
+                    standalone = " AND book_id IS NULL" if table == "documents" else ""
+                    db.executemany(
+                        f"""UPDATE {table} SET slot=:slot WHERE {key}=:doc_id AND folder_id=:folder_id
+                           AND slot IS NULL"""
+                        + standalone,
+                        items,
+                    )
         return len(changes)
 
     def arrange(self):
         with self.lock:
             with self.db.lock:
                 rows = self.nodes(all_folders=True)
+                books = book_views.summaries(self.db, manager=True, pages=True)
                 active = self.db.active()
             version = active and active["version"]
             if version:
                 self.load(rows, version, math.inf)
                 if any(d["revision"] and d["doc_id"] not in self.vectors for d in rows):
                     raise Problem("文档向量尚不可用，请稍后再重新安排。", 503)
-            return {"documents": self.positions(rows, version, True, reset=True)}
+            nodes = self.group(rows, books, version)
+            return {"documents": self.positions(nodes, version, True, reset=True)}
 
     def snapshot(self, budget=1.0):
         with self.lock:
             with self.db.lock:
                 rows = self.nodes()
-                folders = self.db.rows(
-                    """SELECT f.id,f.name,count(d.doc_id) documents FROM folders f
-                       LEFT JOIN documents d ON d.folder_id=f.id WHERE f.enabled=1 GROUP BY f.id ORDER BY f.name"""
-                )
+                books = book_views.summaries(self.db, pages=True)
+                folders = book_views.folders(self.db, books)
                 active = self.db.active()
             version = active and active["version"]
             complete = not version or self.load(rows, version, budget)
+            rows = self.group(rows, books, version)
             self.positions(rows, version, complete)
-            nodes = rows[:DOCUMENTS]
+            total = len(rows) - len(books)
+            nodes = rows[: min(DOCUMENTS, total)]
             usable = []
-            for row in nodes:
+            for row in nodes + rows[total:]:
                 key = row["doc_id"]
-                if row["status"] not in ("ready", "deleted", "failed"):
-                    row["status"] = "processing"
                 if version and self.vectors.get(key, (0, None))[1] is not None:
                     usable.append(key)
+                if "book" in row:
+                    continue
+                if row["status"] not in ("ready", "deleted", "failed"):
+                    row["status"] = "processing"
                 row["ring"] = json.loads(row["ring"] or "[]")
                 for field in ("revision", "content", "relative_path", "has_chunks"):
                     del row[field]
@@ -274,7 +322,8 @@ class Graph:
             return {
                 "folders": folders,
                 "documents": nodes,
-                "total": len(rows),
+                "books": books,
+                "total": total,
                 "links": self.pairs,
                 "links_complete": complete,
             }

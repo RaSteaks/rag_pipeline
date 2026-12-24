@@ -102,6 +102,8 @@ tbody tr + tr td { border-top: 1px solid var(--rule); }
 tbody tr { transition: background var(--quick); }
 tbody tr:hover { background: color-mix(in oklab, var(--ground) 60%, transparent); }
 td strong, td > a { font-weight: 600; overflow-wrap: anywhere; }
+.shelf { margin-top: 0.35rem; max-width: 30rem; }
+.shelf a { margin-right: 0.6rem; font-weight: 600; overflow-wrap: anywhere; }
 td .actions { flex-wrap: nowrap; gap: 0.35rem; }
 td .btn { min-height: 1.9rem; padding: 0.15rem 0.65rem; font-size: 0.875rem; }
 td a.hint { font-weight: 400; }

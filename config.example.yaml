@@ -42,6 +42,7 @@ knowledge_sources: []
 #     enabled: true
 #     recursive: true
 #     auto_index: true
+#     book_mode: auto     # auto 自动识别书，book 整个文件夹作为一本书，files 逐个文件收录
 #     weight: 1.0
 #     file_types: [.pdf, .md, .docx, .html, .txt]
 exclude:

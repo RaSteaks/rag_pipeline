@@ -184,6 +184,7 @@ class Retrieval(Options):
 class Folder(Options):
     name: str = ""
     path: str = Field(min_length=1)
+    book_mode: Literal["auto", "book", "files"] = "auto"
     enabled: bool = True
     recursive: bool = True
     auto_index: bool = True

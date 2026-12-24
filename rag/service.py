@@ -92,10 +92,14 @@ class Service:
             return self.index.build(job, **kwargs)
         if kind == "engine_install":
             return mineru.install(self.settings.data, job)
+        if kind == "book":
+            return self.watch.process_book(job, **kwargs)
         if kind == "ingest":
             with self.watch.lock:
                 job.check()
                 doc = self.watch.document(kwargs["id"])
+                if kwargs.get("book") and doc["book_id"]:
+                    return self.watch.process_book(job, doc["book_id"], False, doc["doc_id"])
                 return {"chunks": self.index.ingest(doc, job, kwargs["force"])}
         return self.watch.scan(job, **kwargs)
 

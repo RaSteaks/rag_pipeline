@@ -206,7 +206,8 @@ class Index:
             self.check_embedding(doc["folder_id"])
             return model.count(text)
 
-        return chunking.chunk(outline, count, target)
+        context = json.loads(doc["prefix"]) if doc.get("prefix") else None
+        return chunking.chunk(outline, count, target, context)
 
     def stage(self, doc, outline, model, version, target, job):
         job.check()
@@ -321,7 +322,8 @@ class Index:
             for s in outline:
                 s["size"] = sum(len(b["markdown"]) for b in s["blocks"] if b["type"] != "heading")
             ring = section_ring(outline)
-            doc = doc | {"revision": uid()}
+            prefix = encode([doc["book_title"], doc["title"]]) if doc.get("book_id") else None
+            doc = doc | {"revision": uid(), "prefix": prefix}
             while True:
                 self.db.write("UPDATE documents SET status='chunking' WHERE doc_id=?", (id,))
                 active = self.db.active()
@@ -398,11 +400,13 @@ class Index:
                         old = self.store(db, published, version, chunks)
                         db.execute(
                             """UPDATE documents SET status='ready',title=?,content=?,changed=?,cache=?,
-                            engine=?,pages=?,signature=?,ring=?,
+                            engine=?,pages=?,signature=?,ring=?,prefix=?,
                             revision=?,updated_at=?,retries=0,retry_at=0,error=?,deleted_at=NULL,purge_at=NULL
                             WHERE doc_id=?""",
                             (
-                                outline[0]["blocks"][0].get("document_title", path.stem),
+                                doc["title"]
+                                if prefix
+                                else outline[0]["blocks"][0].get("document_title", path.stem),
                                 content,
                                 changed,
                                 cache,
@@ -410,6 +414,7 @@ class Index:
                                 pages,
                                 before,
                                 encode(ring),
+                                prefix,
                                 doc["revision"],
                                 time.time(),
                                 notes(self.settings.data, cache),
@@ -433,13 +438,20 @@ class Index:
     def purge(self, doc_id):
         with self.publish:
             versions = self.db.rows("SELECT DISTINCT version FROM chunks WHERE doc_id=?", (doc_id,))
-            doc = self.db.one("SELECT cache FROM documents WHERE doc_id=?", (doc_id,))
+            doc = self.db.one("SELECT cache,book_id FROM documents WHERE doc_id=?", (doc_id,))
             for row in versions:
                 ids = self.db.rows(
                     "SELECT chunk_id FROM chunks WHERE version=? AND doc_id=?", (row["version"], doc_id)
                 )
                 self.discard(row["version"], [r["chunk_id"] for r in ids])
-            self.db.write("DELETE FROM documents WHERE doc_id=?", (doc_id,))
+            with self.db.transaction() as db:
+                db.execute("DELETE FROM documents WHERE doc_id=?", (doc_id,))
+                if doc and doc["book_id"]:
+                    db.execute(
+                        """DELETE FROM books WHERE book_id=? AND NOT EXISTS
+                           (SELECT 1 FROM documents WHERE book_id=books.book_id)""",
+                        (doc["book_id"],),
+                    )
             if doc:
                 self.forget(doc["cache"])
 

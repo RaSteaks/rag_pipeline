@@ -12,6 +12,7 @@ from pathlib import Path
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
+from . import books
 from .catalog import uid
 from .config import TYPES, Problem
 from .upload_files import (
@@ -29,6 +30,11 @@ from .upload_files import (
 LIFETIME = 3600
 MAX_FILES = 32
 ID = re.compile("[0-9a-f]{48}")
+BOOK_NOTICE = "请把文件直接放进书的正文目录，再更新目录文件并扫描。"
+
+
+def has_contents(folder):
+    return any(b["whole_folder"] and b["source"] for b in folder["books"])
 
 
 class Uploads:
@@ -92,6 +98,8 @@ class Uploads:
             root = Path(f["path"])
             try:
                 with storage_errors():
+                    if has_contents(f):
+                        raise Problem(BOOK_NOTICE)
                     directory(root)
                     if root.is_relative_to(self.service.settings.data):
                         raise Problem("不能写入服务数据目录。")
@@ -101,7 +109,11 @@ class Uploads:
                 {
                     "id": f["id"],
                     "name": f["name"],
-                    "file_types": [t for t in f["file_types"] if t in TYPES],
+                    "file_types": [
+                        t
+                        for t in f["file_types"]
+                        if t in TYPES and (f["book_mode"] != "book" or t == ".md")
+                    ],
                     "writable": reason is None,
                     "reason": reason,
                 }
@@ -259,6 +271,10 @@ class Uploads:
         if not folders or not folders[0]["enabled"]:
             raise Problem("文件夹不存在或已停用，请重新选择。", 409)
         folder = folders[0]
+        if has_contents(folder):
+            raise Problem(BOOK_NOTICE, 409)
+        if folder["book_mode"] == "book" and Path(name).suffix.lower() != ".md":
+            raise Problem("这本书只收录 Markdown 文件。")
         if Path(name).suffix.lower() not in folder["file_types"]:
             raise Problem("该文件夹不收录此文件类型，请选择其他文件夹。")
         if not self.service.watch.wanted(folder, name):
@@ -278,7 +294,7 @@ class Uploads:
             elif name_key(rel) == name.casefold() and (not retained or rel == name):
                 retained = doc["doc_id"]
         conflict(name, names)
-        return root, retained
+        return root, retained, folder["book_mode"]
 
     def save(self, key, folder_id, name):
         s = self.service
@@ -287,7 +303,11 @@ class Uploads:
             path = Path(name)
             if path.suffix.lower() != Path(row["name"]).suffix.lower():
                 raise Problem("重命名时请保留原文件的扩展名。")
-            root, _ = self.target(folder_id, name)
+            root, _, mode = self.target(folder_id, name)
+            if mode == "book":
+                heading, readable = books.page_info(source, row["size"], row["content"])
+                if not readable or name in books.CONTENTS:
+                    raise Problem("请上传带有正文的 Markdown 章节。")
             with prepared(source, root, row, s.stop) as publish:
 
                 def prepare(db):
@@ -309,6 +329,8 @@ class Uploads:
                                VALUES(?,?,?,?,?,?,?,'queued')""",
                             (doc_id, folder_id, name, path.stem, path.suffix.lower()[1:], now, now),
                         )
+                    if mode == "book":
+                        books.add_upload(db, folder_id, root, name, heading, now)
                     db.execute("DELETE FROM uploads WHERE upload_id=?", (key,))
                     publish(name)
 
@@ -317,12 +339,17 @@ class Uploads:
                 with s.watch.edit, s.control_lock:
                     if s.stopping or s.stop.is_set():
                         raise Problem("服务正在停止，请稍后重试。", 503)
-                    current, retained = self.target(folder_id, name)
-                    if current != root:
+                    current, retained, current_mode = self.target(folder_id, name)
+                    if current != root or current_mode != mode:
                         raise Problem("文件夹已改变，请重新选择。", 409)
                     doc_id = retained or uid()
                     job = s.jobs.submit(
-                        "ingest", "上传文件入库", prepare=prepare, id=doc_id, force=False
+                        "ingest",
+                        "上传文件入库",
+                        prepare=prepare,
+                        id=doc_id,
+                        force=False,
+                        book=mode == "book",
                     )
             try:
                 source.unlink(missing_ok=True)

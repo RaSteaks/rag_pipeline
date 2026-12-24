@@ -4,6 +4,7 @@
 const FLOATS = 12;
 export const PAGE = 1.3; // 切片的长宽比
 const CUT = 0.3; // 右上角切掉的大小，和图标一样
+const BULGE = "0.075"; // 书脊鼓出的多少
 export const SUN = [0.63, 0.777]; // 阳光从左后方照来，影子落向右前方
 
 const SPACE = `
@@ -18,17 +19,32 @@ precision highp float;
 layout(location=0) in vec4 aOut; layout(location=1) in vec2 aRing;
 layout(location=2) in vec4 iPos; layout(location=3) in vec4 iForm; layout(location=4) in vec4 iTint;
 ${SPACE}
-out vec3 vN; out vec3 vW; out vec3 vL; flat out vec4 vTint; flat out vec2 vState;
+out vec3 vN; out vec3 vW; out vec3 vL; out float vUp; flat out vec4 vTint; flat out vec2 vState;
 void main() {
   float s = iForm.x, th = iPos.w, b = min(th * .42, iTint.w > 1.5 ? 1.6 : s * .045);
   float c = cos(aRing.x), up = sin(aRing.x);
   vec2 flat2 = aOut.xy * s - aOut.zw * b * (1. - c);
   float z = aRing.y > .5 ? th - b + b * up : b + b * up;
+  vec3 at = vec3(flat2, z), n = vec3(aOut.zw * c, up);
+  vState = iForm.zw;
+  if (iTint.w > 3.5) {
+    // 书脊：高度方向是半个椭圆，朝左鼓出来
+    float out1 = step(aOut.x, -.499) * ${BULGE} * s;
+    at = vec3(aOut.xy * s - vec2(out1 * c, 0.), th * (.5 + .5 * up));
+    n = aOut.z < -.5 ? normalize(vec3(-c * th * .5, 0., up * ${BULGE} * s)) : vec3(aOut.zw, 0.);
+  } else if (iTint.w > 2.5) {
+    // 封面绕书脊翻开，iForm.z 是翻开的角度
+    float hc = cos(iForm.z), hs = sin(iForm.z);
+    at.x += .5 * s;
+    at = vec3(at.x * hc - at.z * hs - .5 * s, at.y, at.x * hs + at.z * hc);
+    n = vec3(n.x * hc - n.z * hs, n.y, n.x * hs + n.z * hc);
+  }
+  if (iTint.w > 2.5) vState.x = 0.;
   mat2 turn = mat2(cos(iForm.y), sin(iForm.y), -sin(iForm.y), cos(iForm.y));
-  vW = vec3(iPos.xy + turn * flat2, iPos.z + z);
-  vN = vec3(turn * (aOut.zw * c), up);
-  vL = vec3(aOut.xy, z / max(th, .001));
-  vTint = iTint; vState = iForm.zw;
+  vW = vec3(iPos.xy + turn * at.xy, iPos.z + at.z);
+  vN = vec3(turn * n.xy, n.z);
+  vL = vec3(aOut.xy, iTint.w > 3.5 ? .5 + .5 * up : z / max(th, .001));
+  vUp = up; vTint = iTint;
   gl_Position = project(vW);
 }`;
 
@@ -37,7 +53,7 @@ precision highp float;
 uniform vec2 uTilt; uniform float uDark, uAlpha;
 uniform vec3 uFog, uPlate, uShade;
 uniform vec4 uLamp[8]; uniform float uPower[8]; uniform int uLamps;
-in vec3 vN; in vec3 vW; in vec3 vL; flat in vec4 vTint; flat in vec2 vState;
+in vec3 vN; in vec3 vW; in vec3 vL; in float vUp; flat in vec4 vTint; flat in vec2 vState;
 out vec4 o;
 const vec3 GOLD = vec3(1., .76, .27), PALE = vec3(1., .955, .74), WHITE = vec3(1.);
 const vec2 SUN = vec2(${SUN.join(",")});
@@ -46,12 +62,41 @@ float bar(vec2 p, float y, float x0, float x1) {
   float r = length(max(d, 0.)) - .028, w = fwidth(p.y) + fwidth(p.x);
   return 1. - smoothstep(-w * .5, w * .5, r);
 }
+// 圆角矩形，边缘按像素大小柔化
+float plate(vec2 p, vec2 mid, vec2 half2, float r) {
+  vec2 d = abs(p - mid) - half2 + r;
+  float w = fwidth(p.x) + fwidth(p.y);
+  return 1. - smoothstep(-w * .5, w * .5, length(max(d, 0.)) + min(max(d.x, d.y), 0.) - r);
+}
 void main() {
   vec3 N = normalize(vN), V = vec3(0., uTilt.y, uTilt.x), c = vTint.rgb;
   float lift = mix(1., .55, uDark), top = smoothstep(.45, .95, N.z);
   float through = max(dot(N.xy, SUN), 0.), facing = max(-dot(N.xy, SUN), 0.);
   vec3 col;
-  if (vTint.w > 1.5) {
+  if (vTint.w > 2.5) {
+    // 封面、封底和书脊：颜色深一些的厚玻璃，书名贴在浅色的签条上
+    float sun = .5 + .5 * dot(N, normalize(vec3(-SUN * .7, 1.)));
+    vec3 paper = mix(c, WHITE, .84 * lift + .08);
+    col = mix(c * mix(vec3(.62), c, .3), c, .25 + .75 * sun);
+    if (vTint.w > 3.5) {
+      vec2 p = vL.yz;
+      float band = plate(p, vec2(-.47, .5), vec2(.012, 9.), 0.) + plate(p, vec2(.47, .5), vec2(.012, 9.), 0.);
+      col = mix(col, paper, step(vL.x, -.4995) * (.8 * plate(p, vec2(-.13, .5), vec2(.21, .27), .02) + .6 * band)); // 只印在外侧
+    } else {
+      float outer = smoothstep(.5, .95, vUp), inner = smoothstep(.5, .95, -vUp);
+      vec2 p = vL.xy;
+      vec3 face = mix(col, WHITE, .1 * lift * clamp(.6 - p.y * .7 - p.x * .3, 0., 1.));
+      face = mix(face, face * .7, .7 * plate(p, vec2(-.405, 0.), vec2(.011, 9.), 0.)); // 书槽
+      float label = plate(p, vec2(.06, -.2), vec2(.31, .2), .025);
+      float ink = max(max(bar(p, -.27, -.16, .28), bar(p, -.17, -.16, .1)), .0);
+      face = mix(face, mix(paper, c, .85 * ink), label);
+      face = mix(face, paper, .75 * bar(p, .47, -.05, .17));
+      col = mix(mix(col, WHITE, .16 * lift), face, outer);
+      col = mix(col, mix(c, WHITE, .62 * lift + .06), inner * plate(p, vec2(.02, 0.), vec2(.485, .66), .03)); // 衬纸
+    }
+    float shine = pow(max(dot(N, normalize(vec3(-SUN * .45, .9) + V)), 0.), 34.);
+    col = mix(col, WHITE, (shine * .4 * (1. - smoothstep(.9, 1., abs(vUp))) + pow(1. - max(dot(N, V), 0.), 4.) * .18) * lift);
+  } else if (vTint.w > 1.5) {
     // 文件夹的底盘：磨砂玻璃，颜色集中在边缘
     float rim = smoothstep(.72, 1., length(vL.xy));
     vec3 face = mix(uPlate, c, (.035 + .13 * rim) * mix(1., 1.5, uDark) + .10 * vState.x);
@@ -167,9 +212,10 @@ function rounded(corners, steps) {
   return out;
 }
 
-/* 沿轮廓立起侧面，上沿带倒角，顶面用扇形封住。底面看不到，不画 */
-function solid(outline, bevel) {
-  const rings = [[-0.7, 0], [0, 0], [0, 1], ...Array.from({ length: bevel }, (_, i) => [((i + 1) / bevel) * (Math.PI / 2), 1])];
+const bevelled = (n, side = 1) => Array.from({ length: n }, (_, i) => [((i + 1) / n) * (Math.PI / 2) * side, side > 0 ? 1 : 0]);
+/* 沿轮廓立起侧面，上沿带倒角，顶面用扇形封住。底面一般看不到，只有会翻过来的封面才画（under）。书脊两头都不封 */
+function solid(outline, bevel, { under = false, caps = true } = {}) {
+  const rings = [...(under ? bevelled(bevel, -1).reverse() : [[-0.7, 0]]), [0, 0], [0, 1], ...bevelled(bevel)];
   const verts = [];
   const faces = [];
   for (const [angle, top] of rings) for (const p of outline) verts.push(...p, angle, top);
@@ -180,19 +226,29 @@ function solid(outline, bevel) {
       faces.push(a, b, a + n, b, b + n, a + n);
     }
   }
+  if (!caps) return { verts: new Float32Array(verts), faces: new Uint16Array(faces) };
   const centre = verts.length / 6;
   verts.push(0, 0, 0, 0, Math.PI / 2, 1);
   const last = (rings.length - 1) * n;
   for (let i = 0; i < n; i++) faces.push(last + i, last + ((i + 1) % n), centre);
+  if (under) {
+    verts.push(0, 0, 0, 0, -Math.PI / 2, 0);
+    for (let i = 0; i < n; i++) faces.push(i, (i + 1) % n, centre + 1);
+  }
   return { verts: new Float32Array(verts), faces: new Uint16Array(faces) };
 }
 
 const page = (r) => [[-0.5, -PAGE / 2, r], [0.5 - CUT, -PAGE / 2, 0.02], [0.5, CUT - PAGE / 2, 0.02], [0.5, PAGE / 2, r], [-0.5, PAGE / 2, r]];
 const ring = (n) => Array.from({ length: n }, (_, i) => { const a = (i / n) * Math.PI * 2; return [Math.cos(a), Math.sin(a), Math.cos(a), Math.sin(a)]; });
+const TALL = PAGE / 2 + 0.045; // 封面比书页大一圈
+const board = [[-0.5, -TALL, 0.03], [0.545, -TALL, 0.05], [0.545, TALL, 0.05], [-0.5, TALL, 0.03]];
+const spine = [[-0.5, -TALL, -1, 0], [-0.5, TALL, -1, 0], [-0.5, TALL, 0, 1], [-0.45, TALL, 0, 1], [-0.45, TALL, 1, 0], [-0.45, -TALL, 1, 0], [-0.45, -TALL, 0, -1], [-0.5, -TALL, 0, -1]];
 const SHAPES = {
   page: () => solid(rounded(page(0.1), 5), 3),
   far: () => solid(rounded(page(0.08), 1), 1), // 缩得很小时用的简化模型
   disc: () => solid(ring(112), 3),
+  board: () => solid(rounded(board, 4), 2, { under: true }),
+  spine: () => solid(spine, 9, { under: true, caps: false }),
   quad: () => ({ verts: new Float32Array([-1, -1, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, -1, 1, 0, 0, 0, 0]), faces: new Uint16Array([0, 1, 2, 0, 2, 3]) }),
 };
 
@@ -295,7 +351,7 @@ export function createScene(canvas, restored) {
 
   return {
     // look: 尺寸、镜头、主题色和灯；其余是这一帧要画的东西
-    render(look, { tracks, floor, plates, shadows, slabs, ghosts, arcs, near }) {
+    render(look, { tracks, floor, plates, shadows, slabs, boards, spines, ghosts, arcs, near }) {
       if (gl.isContextLost()) return;
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.depthMask(true);
@@ -346,6 +402,7 @@ export function createScene(canvas, restored) {
       use(programs.shadow); fill(meshes.quad, shadows);
       gl.depthMask(true);
       solidUp(1); fill(near ? meshes.page : meshes.far, slabs);
+      fill(meshes.board, boards); fill(meshes.spine, spines);
       if (ghosts.count) { solidUp(0.34); fill(near ? meshes.page : meshes.far, ghosts); }
       gl.depthMask(false);
       lines(arcs);
