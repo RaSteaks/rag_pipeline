@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from .proxy import ProxyMode
+
 ROOT = Path(__file__).resolve().parents[1]
 MASK = "********"
 SECRETS = {"api_key", "session_secret", "api_token", "password_hash", "password"}
@@ -249,6 +251,7 @@ class Config(Options):
     uploads: Uploads = Uploads()
     image_description: Vision = Vision()
     deleted_retention_days: int = Field(3, ge=1, le=3650)
+    download_proxy: ProxyMode = "auto"
     pdf_engine: Literal["auto", "pymupdf", "mineru"] = "auto"
     data_dir: str = "data"
 

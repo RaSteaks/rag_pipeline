@@ -4,6 +4,7 @@ from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
 from ..config import Problem, Retrieval, dump, parse, redact
+from ..proxy import ProxyMode
 from .library import Limit, Offset
 
 BASE = "/api/v1/manager"
@@ -17,6 +18,7 @@ class AccessPatch(BaseModel):
 
 class SettingsPatch(BaseModel):
     access: AccessPatch = AccessPatch()
+    download_proxy: ProxyMode | None = None
     port: int | None = Field(None, ge=1, le=65535)
     deleted_retention_days: int | None = Field(None, ge=1, le=3650)
     retrieval: Retrieval = Retrieval()
@@ -56,6 +58,7 @@ def router(s):
         return {
             "access": cfg.access.model_dump(include={"mode", "public_read", "trusted_proxies"}),
             "port": cfg.server.port,
+            "download_proxy": cfg.download_proxy,
             "deleted_retention_days": cfg.deleted_retention_days,
             "retrieval": cfg.retrieval.model_dump(
                 include={"vector_top_k", "bm25_top_k", "rrf_top_k", "final_top_k", "max_chunks_per_doc"}
@@ -80,6 +83,7 @@ def router(s):
             settings.save(
                 access=cfg.access.model_dump() | body.access.model_dump(exclude_none=True),
                 server=cfg.server.model_dump() | {"port": body.port or cfg.server.port},
+                download_proxy=body.download_proxy or cfg.download_proxy,
                 deleted_retention_days=body.deleted_retention_days or cfg.deleted_retention_days,
                 retrieval=cfg.retrieval.model_dump()
                 | {k: v for k, v in supplied.items() if k in Retrieval.model_fields},

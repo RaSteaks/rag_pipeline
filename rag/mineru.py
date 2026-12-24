@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .blocks import block, html
 from .config import Problem
+from .proxy import download_environment
 
 VERSION = "4.4.6"
 
@@ -33,8 +34,10 @@ def available(data):
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def environment(data):
-    return os.environ | {
+def environment(data, proxy_mode=None):
+    # Offline diagnostics use the same cache paths without looking up network settings.
+    env = download_environment(proxy_mode) if proxy_mode else os.environ
+    return env | {
         "MINERU_HOME": str(data / "mineru-home"),
         "HF_HOME": str(data / "hf"),
         "PYTHONUTF8": "1",
@@ -42,10 +45,14 @@ def environment(data):
     }
 
 
-def run(data, args, job):
+def run(data, args, job, proxy_mode=None):
     with (data / "mineru.log").open("ab") as log:
         child = subprocess.Popen(
-            args, env=environment(data), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL
+            args,
+            env=environment(data, proxy_mode),
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
         )
         try:
             while child.poll() is None:
@@ -68,7 +75,7 @@ def install_requirement():
         return "MinerU 需要 Python 3.11–3.14，请使用 Python 3.12 启动服务后重试。"
 
 
-def install(data, job):
+def install(data, job, proxy_mode="auto"):
     if requirement := install_requirement():
         raise Problem(requirement)
     job("创建独立环境")
@@ -77,12 +84,12 @@ def install(data, job):
     python = str(program(data, "python"))
     uv = shutil.which("uv")
     command = [uv, "pip", "install", "--python", python] if uv else [python, "-m", "pip", "install"]
-    run(data, [*command, f"mineru=={VERSION}"], job)
+    run(data, [*command, f"mineru=={VERSION}"], job, proxy_mode)
     run(data, [str(program(data)), "parse", "--help"], job)
     return {"version": VERSION}
 
 
-def convert(data, path, pages, assets, job):
+def convert(data, path, pages, assets, job, proxy_mode="auto"):
     blocks = []
     headers = {}
     for start in range(1, pages + 1, 32):
@@ -108,6 +115,7 @@ def convert(data, path, pages, assets, job):
                     str(out),
                 ],
                 job,
+                proxy_mode,
             )
             with zipfile.ZipFile(out) as archive:
                 content = json.loads(archive.read("structured_content.json"))

@@ -6,11 +6,14 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import pytest
 
-from rag import update
+from rag import mineru, proxy, update
 from rag.config import ROOT
 
 
@@ -40,22 +43,156 @@ def repo(tmp_path, monkeypatch):
     run(source, "commit", "-am", "second")
     status = update.inspect(checkout, True, True)
     assert status["can_update"] and status["behind"] == 1 and status["files_changed"] == 1
-    data = tmp_path / "data"
+    data = tmp_path / "supervisor-data"
     data.mkdir()
-    path = tmp_path / "config.yaml"
+    path = tmp_path / "supervisor-config.yaml"
     path.write_text("original")
     supervisor = update.Supervisor(checkout, path, data)
     request = {"from": status["commit"], "to": status["target_commit"], "models": {"embedding": "a"}}
     return supervisor, request, run
 
 
+@pytest.fixture
+def download_server(repo, monkeypatch):
+    """Serve a disposable dumb HTTP Git remote and record direct vs absolute proxy requests."""
+    supervisor, _, run = repo
+    source = supervisor.root.parent / "source"
+    run(source, "update-server-info")
+    for name in list(os.environ):
+        if name.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy", "pip_proxy"}:
+            monkeypatch.delenv(name)
+    requests = []
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *args):
+            super().__init__(*args, directory=str(source / ".git"))
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append(self.path)
+            self.path = urlsplit(self.path).path
+            super().do_GET()
+
+        def do_CONNECT(self):
+            requests.append(self.path)
+            self.send_error(407)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setattr(proxy, "system_proxies", lambda: {"http": url, "https": url})
+        try:
+            yield url, requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("mode", ["auto", "system", "tun"])
+def test_download_route_for_check_and_preflight(repo, download_server, monkeypatch, mode):
+    supervisor, request, run = repo
+    root = supervisor.root
+    url, seen = download_server
+    target = url if mode == "tun" else "http://repo.invalid"
+    run(root, "remote", "set-url", "origin", target)
+    monkeypatch.setenv("NO_PROXY", "internal.invalid")
+    if mode != "auto":
+        # A saved per-remote proxy normally takes precedence over HTTP_PROXY.
+        stale = "http://127.0.0.1:1"
+        run(root, "config", "remote.origin.proxy", stale)
+        run(root, "config", f"http.{target}/.proxy", stale)
+        monkeypatch.setenv("http_proxy", stale)
+    result = update.inspect(root, True, fetch=True, proxy_mode=mode)
+    assert result["can_update"], result["block_reason"]
+    prefix = "/info/refs" if mode == "tun" else "http://repo.invalid/info/refs"
+    assert seen[0].startswith(prefix)
+    seen.clear()
+    assert update.preflight(root, request["to"], proxy_mode=mode) == request["from"]
+    assert seen[0].startswith(prefix)
+    if mode != "auto":
+        assert update.git(root, "config", "--get", "remote.origin.proxy") == stale
+        assert os.environ["http_proxy"] == stale
+
+
+def test_https_proxy_error_is_safe_and_not_masked_by_supervisor(repo, download_server, monkeypatch):
+    supervisor, _, run = repo
+    url, seen = download_server
+    run(supervisor.root, "remote", "set-url", "origin", "https://repo.invalid/project.git")
+    secret = url.replace("://", "://login:secret@")
+    monkeypatch.setattr(proxy, "system_proxies", lambda: {"https": secret})
+    result = update.inspect(supervisor.root, False, fetch=True, proxy_mode="system")
+    assert seen and seen[0] == "repo.invalid:443"
+    assert not result["can_update"] and "代理" in result["block_reason"]
+    assert "secret" not in json.dumps(result)
+    monkeypatch.setattr(proxy, "system_proxies", dict)
+    result = update.inspect(supervisor.root, True, fetch=True, proxy_mode="system")
+    assert "没有检测到系统代理" in result["block_reason"]
+
+
+def test_proxy_settings_and_supervisor_handoff(admin, settings, repo, monkeypatch):
+    supervisor, request, _ = repo
+    base = "/api/v1/manager"
+    assert admin.get(base + "/settings").json()["download_proxy"] == "auto"
+    assert admin.patch(base + "/settings", json={"download_proxy": "unknown"}).status_code == 422
+    response = admin.patch(base + "/settings", json={"download_proxy": "tun"})
+    assert response.status_code == 200 and not response.json()["restart_required"]
+    assert settings.reload().download_proxy == "tun"
+    assert admin.get(base + "/update").json()["download_proxy"] == "tun"
+    service = admin.app.state.service
+    monkeypatch.setattr("rag.service.ROOT", supervisor.root)
+    monkeypatch.setenv("HTTPS_PROXY", "http://login:secret@localhost:1234")
+    service.nonce = "test"
+    service.request("apply", request["to"])
+    control = (settings.data / "control.json").read_text()
+    assert json.loads(control)["download_proxy"] == "tun" and "secret" not in control
+
+
+def test_download_environment_uses_live_proxy_and_preserves_exceptions(tmp_path, monkeypatch):
+    monkeypatch.setenv("no_proxy", "intranet.local")
+    monkeypatch.setenv("https_proxy", "http://env.invalid:9000")
+    monkeypatch.setenv("ALL_PROXY", "socks5h://env.invalid:9001")
+    monkeypatch.setenv("PIP_PROXY", "http://env.invalid:9002")
+    native = {"https": "http://localhost:8123", "http": "http://localhost:8124"}
+    monkeypatch.setattr(proxy, "system_proxies", lambda: native)
+    auto = proxy.download_environment("auto")
+    assert auto["HTTPS_PROXY"] == auto["https_proxy"] == "http://env.invalid:9000"
+    system = proxy.download_environment("system")
+    assert system["HTTPS_PROXY"] == system["https_proxy"] == native["https"]
+    assert system["HTTP_PROXY"] == system["http_proxy"] == native["http"]
+    assert {"intranet.local", "localhost", "127.0.0.1", "::1"} <= set(system["no_proxy"].split(","))
+    native["https"] = "http://localhost:8125"
+    env = mineru.environment(tmp_path, "system")
+    assert env["https_proxy"] == native["https"] and env["HF_HOME"] == str(tmp_path / "hf")
+    tun = mineru.environment(tmp_path, "tun")
+    assert tun["no_proxy"] == tun["NO_PROXY"] == "*"
+    assert not any(k.lower() in {"http_proxy", "https_proxy", "all_proxy", "pip_proxy"} for k in tun)
+    assert os.environ["https_proxy"] == "http://env.invalid:9000"
+
+
+@pytest.mark.parametrize("uv", [True, False])
+def test_installer_uses_download_network(tmp_path, monkeypatch, uv):
+    calls = []
+    monkeypatch.setenv("HTTPS_PROXY", "http://unused.invalid:1234")
+    monkeypatch.setattr(update.shutil, "which", lambda name: "uv" if uv else None)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: calls.append((cmd, kwargs["env"])))
+    update.install(tmp_path, "tun")
+    command, env = calls[0]
+    assert ("uv" in command) == uv
+    assert "HTTPS_PROXY" not in env and env["no_proxy"] == "*"
+
+
 @pytest.mark.parametrize("fail", [None, "model", "install"])
 def test_update_and_rollback(repo, monkeypatch, fail):
     supervisor, request, _ = repo
+    request["download_proxy"] = "tun"
     installs = []
     checked = []
 
-    def deps(root):
+    def deps(root, proxy_mode):
+        assert proxy_mode == "tun"
         installs.append((root / "item").read_text())
         if fail == "install" and len(installs) == 1:
             raise OSError
@@ -175,7 +312,7 @@ def test_commit_without_a_message(repo):
 def test_unusable_health_answer_leads_to_a_rollback(repo, monkeypatch, body):
     supervisor, request, _ = repo
     answers = [body, None]
-    monkeypatch.setattr(update, "install", lambda root: None)
+    monkeypatch.setattr(update, "install", lambda root, proxy_mode: None)
     launch = []
 
     class Child:
@@ -205,7 +342,8 @@ def test_unusable_health_answer_leads_to_a_rollback(repo, monkeypatch, body):
 def test_interrupted_update_is_undone_at_the_next_start(repo, monkeypatch):
     supervisor, request, _ = repo
 
-    def stopped(root):
+    def stopped(root, proxy_mode):
+        assert proxy_mode == "auto"  # Pending requests from older supervisors lack the mode.
         supervisor.path.write_text("half migrated")
         raise SystemExit
 
@@ -232,7 +370,7 @@ def test_interrupted_update_is_undone_at_the_next_start(repo, monkeypatch):
         checked.append(payload)
         again.nonce, again.child = "n", Child()
 
-    monkeypatch.setattr(update, "install", lambda root: None)
+    monkeypatch.setattr(update, "install", lambda root, proxy_mode: None)
     monkeypatch.setattr(again, "check", check)
     assert again.run() == 0
     assert checked == [request] and (again.root / "item").read_text() == "one"

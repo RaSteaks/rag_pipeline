@@ -1,13 +1,36 @@
-import { h, put, num, dateTime, ago, dialog } from "../dom.js";
+import { api } from "../api.js";
+import { h, put, num, dateTime, ago, dialog, toast } from "../dom.js";
 import { heading, panel, facts, action, post, confirm, passwordField } from "./common.js";
 
 const PHASES = [["fetching", "获取新代码"], ["stopping", "停止服务"], ["updating", "更新代码"], ["dependencies", "安装依赖"], ["restarting", "启动服务"], ["checking_models", "检查模型加载"]];
 const ACTIVE = PHASES.map((p) => p[0]);
+const MODES = {
+  auto: ["自动", "沿用已有的 Git 和环境变量设置，缺少代理时读取系统代理。"],
+  system: ["系统代理", "优先使用服务所在电脑的系统代理，覆盖 Git 中保存的代理。没有系统代理时使用代理环境变量。"],
+  tun: ["TUN / 系统路由", "忽略应用层代理，交给系统路由。请先在代理客户端开启 TUN，否则会直接连接。"],
+};
 
 export default async function update(ctx) {
   const box = h("div", { class: "stack" });
   let wasActive = false;
-  put(ctx.main, heading("代码更新", action("检查更新", async () => { await post("/update/check"); await refresh(); })), box);
+  const network = action("下载代理", async () => {
+    const settings = await ctx.get("/manager/settings");
+    if (!ctx.current()) return;
+    const saved = await dialog({
+      title: "下载代理", submitText: "保存", lockWhileSubmitting: true,
+      body: [
+        h("p", {}, "用于 GitHub 代码更新、依赖安装和 MinerU 下载。不会修改系统或 Git 的全局设置。"),
+        h("div", { class: "options" }, Object.entries(MODES).map(([value, [label, hint]]) =>
+          h("label", { class: "option" },
+            h("input", { type: "radio", name: "mode", value, checked: settings.download_proxy === value }),
+            h("span", {}, h("strong", {}, label), h("span", { class: "hint" }, hint))))),
+        h("p", { class: "hint" }, "Git 的代理设置适用于 HTTP / HTTPS 仓库。保存后可点“检查更新”验证连接。"),
+      ],
+      submit: (form) => api("/manager/settings", { method: "PATCH", body: { download_proxy: form.get("mode") } }),
+    });
+    if (saved && ctx.current()) { toast("下载代理已保存，下次连接时生效"); await refresh(); }
+  });
+  put(ctx.main, heading("代码更新", network, action("检查更新", async () => { await post("/update/check"); await refresh(); })), box);
 
   async function refresh() {
     const d = await ctx.get("/manager/update");
@@ -16,11 +39,17 @@ export default async function update(ctx) {
     const running = ACTIVE.includes(p.phase);
     // 更新完成后页面脚本也可能变了，重新载入一次
     if (wasActive && p.phase === "done") { location.reload(); return; }
-    wasActive = running;
+    // 单独检查远端也会经历 fetching → done，此时服务没有重启。
+    wasActive = running && p.phase !== "fetching";
+    // 连接超时时仍允许提前切换代理，当前检查沿用发起时的设置。
+    network.disabled = wasActive;
+    const checked = d.checked_at ? "已是最新" : "尚未检查";
+    const status = d.behind === null && d.checked_at ? "检查失败" : checked;
     const opened = box.querySelector("details.log")?.open;
     const log = p.log?.length > 0 && h("details", { class: "log", open: opened || p.phase === "failed" }, h("summary", {}, "更新记录"), h("pre", { tabindex: "0" }, p.log.join("\n")));
     put(box,
-      running && panel("正在更新", h("p", {}, "期间页面会短暂断开，请不要关闭运行服务的电脑。"),
+      p.phase === "fetching" && panel("正在检查更新", h("p", {}, "正在连接 Git 远端，请稍候。")),
+      wasActive && panel("正在更新", h("p", {}, "期间页面会短暂断开，请不要关闭运行服务的电脑。"),
         h("ol", { class: "phases" }, PHASES.map(([id, label], i) => h("li", {
           class: i < ACTIVE.indexOf(p.phase) ? "done" : id === p.phase ? "now" : null, "aria-current": id === p.phase ? "step" : null }, label))), log),
       p.phase === "rolled_back" && h("div", { class: "notice warn" }, h("strong", {}, "上次更新没有成功，已恢复到原来的版本"), h("p", {}, p.error), log),
@@ -28,10 +57,11 @@ export default async function update(ctx) {
       p.phase === "done" && p.to && h("div", { class: "notice" }, `${dateTime(p.finished_at)} 已更新到 ${p.to.slice(0, 7)}，服务和模型运行正常。`, log),
       panel("当前版本", facts([
         ["提交", h("code", {}, d.commit?.slice(0, 7) || "未知")], ["分支", d.branch || "未知"], ["跟踪", d.target],
-        ["状态", d.behind ? `有 ${num(d.behind)} 个新提交` : d.checked_at && d.behind === 0 ? "已是最新" : "尚未检查"],
+        ["下载代理", MODES[d.download_proxy][0]],
+        ["状态", d.behind ? `有 ${num(d.behind)} 个新提交` : status],
         d.checked_at && ["上次检查", ago(d.checked_at)],
       ])),
-      d.block_reason && d.behind !== 0 && h("p", { class: "notice warn" }, d.block_reason),
+      d.block_reason && d.block_reason !== p.error && d.behind !== 0 && h("p", { class: "notice warn" }, d.block_reason),
       d.behind > 0 && panel(`可以更新的内容`,
         d.files_changed != null && h("p", { class: "meta" }, `共改动 ${num(d.files_changed)} 个文件`),
         h("ul", { class: "commits" }, d.commits.map((c) => h("li", {}, h("code", {}, c.commit.slice(0, 7)), h("span", {}, c.subject),

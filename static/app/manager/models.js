@@ -8,10 +8,27 @@ const ROLE_NOTE = {
   reranker: "对找到的内容重新排序，让最相关的排在前面。可以停用。",
 };
 
+function placement(limit) {
+  if (limit === 0) return "仅系统内存（CPU）";
+  if (limit === -1) return "GPU 优先，自动分配";
+  return `GPU 最多 ${num(limit)} 层，其余使用系统内存`;
+}
+
+function expertPlacement(count) {
+  if (count === -1) return "全部留在系统内存";
+  return count ? `前 ${num(count)} 层的专家权重留在系统内存` : "跟随模型层";
+}
+
 function profile(p) {
   if (!p) return null;
   return [
+    p.gpu_layer_limit !== p.n_gpu_layers && h("p", { class: "notice warn" },
+      "显存不足，已降低 GPU 用量并通过检测。下次加载时会重新尝试。"),
     facts([
+      p.gpu_layer_limit != null && ["加载策略", placement(p.gpu_layer_limit)],
+      p.n_layer && ["模型层数", num(p.n_layer)],
+      p.is_moe && p.n_expert && ["MoE 专家", [`${num(p.n_expert)} 个`, p.n_expert_used && `，每次激活 ${num(p.n_expert_used)} 个`]],
+      p.is_moe && p.gpu_layer_limit !== 0 && ["专家权重", expertPlacement(p.n_cpu_moe)],
       p.n_embd && ["向量维度", num(p.n_embd)],
       ["单次最多输入", `${num(p.max_input_tokens)} tokens`],
       p.n_ctx && ["运行时上下文", `${num(p.n_ctx)} tokens`],
@@ -83,33 +100,97 @@ export default async function models(ctx) {
   async function choose(role, data) {
     const items = data.items.filter((i) => i.role === role);
     const others = data.items.filter((i) => i.role !== role);
+    const current = data[role];
+    const candidate = role === "embedding" && data.candidate?.model;
+    const initial = candidate?.runtime === "managed" ? candidate : current;
+    let selected = data.items.find((item) => item.model_id === initial.model_id);
     const option = (i) => h("label", { class: "option" },
-      h("input", { type: "radio", name: "model_id", value: i.model_id, checked: i.model_id === data[role].model_id }),
+      h("input", { type: "radio", name: "model_id", value: i.model_id, checked: i === selected, onchange: () => select(i) }),
       h("span", {}, h("strong", {}, i.name), h("span", { class: "hint" }, [
-        bytes(i.size_bytes), i.quantization, i.n_embd && role === "embedding" && `${num(i.n_embd)} 维`,
+        bytes(i.size_bytes), i.quantization, i.n_layer && `${num(i.n_layer)} 层`,
+        i.is_moe && (i.n_expert ? `MoE · ${num(i.n_expert)} 个专家` : "MoE"),
+        i.n_embd && role === "embedding" && `${num(i.n_embd)} 维`,
         i.n_ctx_train && `上下文 ${num(i.n_ctx_train)}`].filter(Boolean).join("，"))));
-    const number = (name, label, hint) => field(label, h("input", { name, type: "number", min: name === "n_gpu_layers" ? "-1" : "1" }), hint);
+    const integer = (name, min, max) => h("input", { name, type: "number", min, max, step: 1 });
+    const context = integer("n_ctx", 64, 131072);
+    const parallel = integer("parallel", 1, 32);
+    const gpu = h("select", { onchange: sync },
+      h("option", { value: "auto" }, "GPU 优先（自动）"),
+      h("option", { value: "manual" }, "手动分配 GPU 层数"),
+      h("option", { value: "cpu" }, "仅系统内存（CPU）"));
+    const gpuLayers = integer("n_gpu_layers", 1, 1000);
+    const gpuField = field("GPU 层数上限", gpuLayers, "其余权重留在系统内存。");
+    const experts = h("select", { onchange: sync },
+      h("option", { value: "default" }, "跟随模型层"),
+      h("option", { value: "partial" }, "前 N 层留在系统内存"),
+      h("option", { value: "all" }, "全部留在系统内存"));
+    const expertField = field("MoE 专家权重", experts, "仅调整专家权重的位置，不改变激活的专家数量。");
+    const cpuMoe = integer("n_cpu_moe", 1, 1000);
+    const cpuField = field("专家权重留在内存的层数", cpuMoe, "从第 1 层开始计数，只影响其中的专家权重。");
+    const expertSettings = h("div", { class: "stack" }, expertField, cpuField);
+    const hint = h("span");
+    const endpoint = h("input", { name: "endpoint", type: "url", placeholder: "http://127.0.0.1:8080", oninput: sync });
+
+    function sync() {
+      const external = !!endpoint.value.trim();
+      const showExperts = selected?.is_moe && gpu.value !== "cpu";
+      gpu.disabled = context.disabled = parallel.disabled = external || !selected;
+      gpuField.hidden = gpuLayers.disabled = external || gpu.value !== "manual";
+      expertSettings.hidden = experts.disabled = external || !showExperts;
+      cpuField.hidden = cpuMoe.disabled = experts.disabled || experts.value !== "partial";
+      hint.textContent = {
+        auto: "优先使用 GPU。显存不足时减少 GPU 层数，必要时改用 CPU。",
+        manual: "按指定上限加载。显存不足时可调低层数，或改用 GPU 优先。",
+        cpu: "全部权重使用系统内存，由 CPU 计算。",
+      }[gpu.value];
+    }
+
+    function select(item) {
+      selected = item;
+      // 只回填同一个文件的加载策略，避免把上一份模型的专家层数带到另一份模型。
+      const active = [candidate, current].find((m) => m?.model_id && m.model_id === item?.model_id);
+      const p = active?.profile;
+      context.value = p?.n_ctx ?? "";
+      parallel.value = p?.parallel ?? "";
+      gpu.value = p?.n_gpu_layers === 0 ? "cpu" : "auto";
+      if (p?.n_gpu_layers > 0) gpu.value = "manual";
+      gpuLayers.value = p?.n_gpu_layers > 0 ? p.n_gpu_layers : Math.max(1, Math.floor((item?.n_layer || 2) / 2));
+      experts.value = p?.n_cpu_moe === -1 ? "all" : "default";
+      if (p?.n_cpu_moe > 0) experts.value = "partial";
+      cpuMoe.max = Math.min(item?.n_layer || 1000, 1000);
+      cpuMoe.value = p?.n_cpu_moe > 0 ? p.n_cpu_moe : 1;
+      sync();
+    }
+    gpuLayers.required = cpuMoe.required = true;
+    select(selected);
     const result = await dialog({
       title: `选择 ${ROLE[role]}`, submitText: "加载并检测", wide: true,
       body: [
         items.length ? h("div", { class: "options" }, items.map(option))
           : h("p", { class: "notice" }, data.directories.length ? `模型文件夹里没有识别到 ${ROLE[role]}。` : "还没有设置模型文件夹。关闭后点“模型设置”添加。"),
-        others.length > 0 && h("details", {}, h("summary", {}, `其他模型文件（${others.length}）`),
+        others.length > 0 && h("details", { open: others.includes(selected) }, h("summary", {}, `其他模型文件（${others.length}）`),
           h("p", { class: "hint" }, "程序判断这些不是合适的类型。确定无误时仍可选择，加载后会检测。"), h("div", { class: "options" }, others.map(option))),
-        role === "embedding" && data.embedding.runtime === "managed" && data.embedding.state === "ready" &&
-          check("save_memory", "节省显存，加载前先停止旧模型", false, "适用于无法同时加载两个本地模型的设备。期间只能按关键词搜索，加载失败或放弃更换时会恢复旧模型。"),
-        h("details", {}, h("summary", {}, "运行参数"), h("div", { class: "grid-3" },
-          number("n_ctx", "上下文长度", "留空时自动选择"), number("n_gpu_layers", "GPU 层数", "留空时自动；0 为只用 CPU"), number("parallel", "并发数", "留空时自动"))),
+        h("div", { class: "memory-options" },
+          h("div", { class: "stack" }, field("内存分配", gpu, hint), gpuField), expertSettings),
+        current.runtime === "managed" && current.state === "ready" &&
+          check("save_memory", "节省显存，加载前先停止旧模型", false, role === "embedding"
+            ? "期间只能按关键词搜索，加载失败或放弃更换时会尝试恢复旧模型。"
+            : "期间搜索会跳过重排，加载失败时会尝试恢复旧模型。"),
+        h("details", {}, h("summary", {}, "运行参数"), h("div", { class: "grid-2" },
+          field("上下文长度", context, "留空时自动选择"), field("并发数", parallel, "留空时自动"))),
         h("details", {}, h("summary", {}, "改用外部服务"), h("p", { class: "hint" }, "已有兼容 OpenAI 接口的服务时使用。填写后不再加载上面的文件。"),
-          h("div", { class: "grid-2" }, field("服务地址", h("input", { name: "endpoint", type: "url", placeholder: "http://127.0.0.1:8080" })),
+          h("div", { class: "grid-2" }, field("服务地址", endpoint),
             field("模型名称", h("input", { name: "model" })))),
       ],
       submit: async (form) => {
         const endpoint = form.get("endpoint").trim();
         if (endpoint) return post("/models/external", { role, endpoint, model: form.get("model").trim() });
         if (!form.get("model_id")) throw new Error("请先选择一个模型。");
-        const options = {};
-        for (const key of ["n_ctx", "n_gpu_layers", "parallel"]) if (form.get(key) !== "") options[key] = Number(form.get(key));
+        const options = { n_gpu_layers: gpu.value === "cpu" ? 0 : -1 };
+        if (!experts.disabled && experts.value === "all") options.n_cpu_moe = -1;
+        for (const key of ["n_ctx", "n_gpu_layers", "n_cpu_moe", "parallel"]) {
+          if (form.has(key) && form.get(key) !== "") options[key] = Number(form.get(key));
+        }
         return post("/models/select", { role, model_id: form.get("model_id"), options,
           strategy: form.has("save_memory") ? "save_memory" : "keep_search" });
       },

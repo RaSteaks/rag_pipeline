@@ -191,14 +191,16 @@ ModelState = {state:"not_selected"|"loading"|"ready"|"failed"|"stopped"|"disable
 ```
 Profile = {name,runtime,architecture|null,n_ctx_train|null,n_ctx|null,max_input_tokens,n_embd|null,
            n_params|null,size_bytes|null,quantization|null,pooling|null,latency_ms,
+           n_layer?,is_moe?,n_expert?,n_expert_used?,parallel?,n_gpu_layers?,gpu_layer_limit?,n_cpu_moe?,
            checks:[{name,ok,detail}],detected_at}
 GET  /models -> {llama_server:{configured_path,found,path|null,version|null}, directories:[],
                  items:[{model_id,name,path,size_bytes,role:"embedding"|"reranker"|"other",
-                         architecture|null,quantization|null,n_ctx_train|null,n_embd|null}],
+                         architecture|null,quantization|null,n_ctx_train|null,n_embd|null,
+                         n_layer|null,is_moe,n_expert|null,n_expert_used|null}],
                  embedding:ModelState, reranker:ModelState,
                  candidate:{model:ModelState,job_id|null}|null}
 PUT  /models/settings {directories?:[], llama_server_path?:string}
-POST /models/select {role, model_id, options?:{n_ctx,n_gpu_layers,parallel},
+POST /models/select {role, model_id, options?:{n_ctx,n_gpu_layers,n_cpu_moe,parallel},
                      strategy?:"keep_search"|"save_memory"}                     -> job
 POST /models/external {role, endpoint, model}                                  -> job
 POST /models/reranker/disable
@@ -206,7 +208,10 @@ DELETE /models/candidate
 POST /models/{role}/restart                                                    -> job
 ```
 - `llama_server_path` 可填安装目录或程序文件，相对路径以配置文件所在目录为准。留空时从 PATH 查找。`configured_path` 保留配置原值，`path` 返回实际找到的可执行文件绝对路径。
-- 选择模型后：用空闲端口启动候选进程，等待就绪，运行检测。Reranker 通过即切换；Embedding 通过后成为 `candidate`，构建完索引才真正切换。失败时现有模型和索引不受影响。
+- 本地 Embedding 和 Reranker 分别保存参数。`n_gpu_layers` 省略或为 `-1` 时优先使用 GPU，`0` 为纯 CPU，`1–1000` 为手动 GPU 层数上限。自动模式遇到内存分配错误时依次降低上限至模型层数的一半、四分之一和 0，跳过未知或不足一层的档位。旧记录中未带 `n_cpu_moe` 的 99 层配置保留首次尝试，也支持回退。
+- `n_cpu_moe` 默认为 0，专家权重跟随模型层。`-1` 对应 `--cpu-moe`，正整数对应 `--n-cpu-moe N`，只将前 N 层中的专家权重放在 CPU。N 不超过 1000 和已知的模型层数。非 MoE 模型、纯 CPU 模式不能指定非零值。只改变分配策略不会改变模型 ID。
+- 本地检测结果中 `n_gpu_layers` 是请求值，`gpu_layer_limit` 是本次成功传给 llama-server 的策略值或上限，实际显存分布由运行时决定。自动重试不覆盖保存的参数。外部模型不接收本地加载参数。
+- 选择模型后用空闲端口启动候选进程并检测。Reranker 通过即切换，Embedding 通过后成为 `candidate`，构建完索引才真正切换。默认保留旧进程到新模型通过检测。Reranker 选择 `save_memory` 会先停止旧模型，期间跳过重排，失败或取消时尝试恢复旧模型。
 - 模型进程退出、外部模型连不上或启动时加载失败，都会自动重试，间隔从 1 秒逐步加到 5 分钟。
 - 配置文件里的 `embedding`、`reranker` 在选择模型之后又被改动时，重启后以配置文件为准；`enabled: false` 时不向该模型发送任何内容。
 - 选中的 Embedding 与当前索引所用模型完全相同则直接启用，不要求重建。
@@ -301,7 +306,7 @@ PUT  /pdf {engine}        POST /pdf/engines/mineru/install -> job
 
 ### 代码更新与服务
 ```
-GET  /update -> {branch,commit,target:"origin/main",target_commit|null,behind|null,
+GET  /update -> {branch,commit,target:"origin/main",target_commit|null,behind|null,download_proxy:"auto"|"system"|"tun",
                  commits:[{commit,subject,author,at|null}],files_changed|null,checked_at|null,
                  can_update,block_reason|null,
                  progress:{phase:"idle"|"fetching"|"stopping"|"updating"|"dependencies"|"restarting"|
@@ -310,10 +315,13 @@ GET  /update -> {branch,commit,target:"origin/main",target_commit|null,behind|nu
 POST /update/check        POST /update/apply {password,expected_commit} -> 202
 POST /service/restart     POST /service/shutdown {force=false}
 ```
+- `download_proxy` 通过 `PATCH /settings` 保存，下次连接时生效。检查更新和应用前复核对 HTTP(S) 远端使用所选模式。自动模式保留 Git 设置并优先读取环境变量，系统代理模式优先读取系统静态代理并临时覆盖 origin 的代理，TUN 模式清除下载进程的显式代理，依赖主机路由。
+- 更新请求和恢复记录只传递模式，安装及回滚时由 supervisor 重新读取代理。旧记录未包含此字段时使用 `auto`。接口不返回代理地址、认证信息或 Git 原始错误。
 
 ### 设置、账户、日志、历史
 ```
 GET/PATCH /settings -> {access:{mode,public_read,trusted_proxies:[]},port,deleted_retention_days,
+                        download_proxy:"auto"|"system"|"tun",
                         retrieval:{vector_top_k,bm25_top_k,rrf_top_k,final_top_k,max_chunks_per_doc},
                         restart_required}
                       启用 public 或 public_read 时 PATCH 需带 password

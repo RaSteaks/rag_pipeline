@@ -57,7 +57,9 @@ export default async function settings(ctx) {
 
   put(ctx.main, heading("设置"), restart, h("div", { class: "stack" },
     panel("访问", access),
-    panel("PDF 解析", h("a", { href: "/manager/dependencies" }, "检测 PDF 转 Markdown 和 OCR 依赖"), engine, installBox, mineru && !mineru.installed && h("div", { class: "actions" }, action("安装 MinerU", async () => {
+    panel("PDF 解析", h("div", { class: "actions" },
+      h("a", { href: "/manager/dependencies" }, "检测 PDF 转 Markdown 和 OCR 依赖"),
+      h("a", { href: "/manager/update" }, "设置下载代理")), engine, installBox, mineru && !mineru.installed && h("div", { class: "actions" }, action("安装 MinerU", async () => {
       const job = await confirm("安装 MinerU？", "它对复杂排版、表格、公式和扫描件的识别更好，但需要下载几个 GB 的程序和模型，处理也更慢。会装在独立环境里，不影响现有服务。", "安装", () => post("/pdf/engines/mineru/install"), false);
       if (job) follow(ctx, job.job_id, installBox, (j) => { if (j.state === "succeeded") reload(); });
     }))),

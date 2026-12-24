@@ -102,6 +102,14 @@ class Models:
     def select(self, role, model_id, options):
         for item in self.available():
             if item["model_id"] == model_id:
+                cpu_moe = options.get("n_cpu_moe", 0)
+                if cpu_moe:
+                    if not item["is_moe"]:
+                        raise Problem("只有 MoE 模型可以单独设置专家权重。")
+                    if options.get("n_gpu_layers") == 0:
+                        raise Problem("仅使用 CPU 时全部权重已在系统内存中，无需设置专家层数。")
+                    if item["n_layer"] and cpu_moe > item["n_layer"]:
+                        raise Problem(f"专家层数不能超过模型的 {item['n_layer']} 层。")
                 return (
                     item
                     | {
@@ -109,7 +117,8 @@ class Models:
                         "role": role,
                         "n_ctx": min(item["n_ctx_train"] or 2048, 2048),
                         "parallel": 1,
-                        "n_gpu_layers": 99,
+                        "n_gpu_layers": -1,
+                        "n_cpu_moe": 0,
                     }
                     | options
                 )
@@ -222,21 +231,27 @@ class Models:
             self.db.write("DELETE FROM profiles WHERE role=?", (slot,))
             self.replace(slot, None)
             if slot == "candidate" and self.paused:
-                self.resume_embedding()
+                self.resume("embedding")
 
-    def resume_embedding(self):
-        """Undo an abandoned low-memory switch using the still-published index."""
-        self.paused = False
-        if self.stop.is_set() or not self.settings.cfg.embedding.enabled:
+    def resume(self, role):
+        """A failed low-memory switch leaves the published index and reranker profile intact."""
+        if role == "embedding":
+            self.paused = False
+        if self.stop.is_set() or not getattr(self.settings.cfg, role).enabled or role in self.clients:
             return
-        active = self.db.active()
-        if not active or "embedding" in self.clients:
+        row = (
+            self.db.active()
+            if role == "embedding"
+            else self.db.one("SELECT spec FROM profiles WHERE role='reranker'")
+        )
+        if not row:
             return
-        spec = json.loads(active["spec"])
+        spec = json.loads(row["spec"])
+        spec.pop("config", None)
         try:
-            self.load(self.progress(), spec, "embedding")
+            self.load(self.progress(), spec, role)
         except Problem:
-            self.wanted["embedding"] = spec
+            self.wanted[role] = spec
             self.db.log("旧模型暂时无法恢复，稍后将自动重试。", "WARNING")
 
     def place(self, spec, slot=None):
@@ -268,12 +283,15 @@ class Models:
                 raise Problem("请先完成或放弃当前的模型更换。", 409)
             release = (
                 selected
-                and role == "embedding"
                 and strategy == "save_memory"
-                and active is not None
-                and "embedding" in self.clients
+                and (role == "reranker" or active is not None)
+                and role in self.clients
             )
-            if release and ("candidate" in self.clients or "candidate" in self.wanted):
+            if (
+                release
+                and role == "embedding"
+                and ("candidate" in self.clients or "candidate" in self.wanted)
+            ):
                 raise Problem("请先放弃当前候选模型再使用节省显存模式。", 409)
             self.pending[slot] = spec
             self.errors.pop(slot, None)
@@ -282,8 +300,9 @@ class Models:
                 job("加载模型")
                 if release:
                     # Wait for the old process to exit before allocating the new one.
-                    self.paused = True
-                    self.replace("embedding", None)
+                    if role == "embedding":
+                        self.paused = True
+                    self.replace(role, None)
                 candidate.launch(job)
                 job.check()
                 if (
@@ -316,8 +335,8 @@ class Models:
                 return self.state(slot)
             except Exception as exc:
                 candidate.close()
-                if release and self.paused:
-                    self.resume_embedding()
+                if release:
+                    self.resume(role)
                 if isinstance(exc, Cancelled) or job.stop.is_set():
                     raise Cancelled from exc
                 self.errors[slot] = (

@@ -124,7 +124,7 @@ def parse_file(path, settings, job, force=False):
             pages = len(doc)
         if engine == "mineru":
             try:
-                blocks = mineru.convert(data, path, pages, assets, job)
+                blocks = mineru.convert(data, path, pages, assets, job, cfg.download_proxy)
                 if not any(b["type"] != "image" and pdf.usable(b["markdown"]) for b in blocks):
                     raise Problem("无有效文字。")
             except Cancelled:

@@ -10,6 +10,9 @@ import sys
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlsplit
+
+from .proxy import download_environment
 
 
 class UpdateError(Exception):
@@ -30,16 +33,48 @@ def read(path):
     return value if isinstance(value, dict) else {}
 
 
-def git(root, *args):
+def git(root, *args, proxy_mode=None):
+    options = []
+    env = os.environ.copy()
+    if proxy_mode is not None:
+        try:
+            remote = urlsplit(git(root, "remote", "get-url", "origin"))
+        except ValueError as exc:
+            raise UpdateError("无法解析 origin 地址，请检查 Git 远端设置。") from exc
+        if remote.scheme in ("http", "https"):
+            env = download_environment(proxy_mode, host=remote.hostname)
+            # A remote-specific override wins over saved Git proxies, including URL-specific ones.
+            # Keep any proxy credentials in the child's environment, never on the command line.
+            if proxy_mode == "tun":
+                options = ["-c", "remote.origin.proxy="]
+            elif proxy_mode == "system":
+                key = remote.scheme + "_proxy"
+                if not env.get(key):
+                    raise UpdateError(
+                        "没有检测到系统代理，请开启系统代理，或在使用 TUN 时选择 TUN 模式。"
+                    )
+                options = ["--config-env=remote.origin.proxy=" + key]
+    env["GIT_TERMINAL_PROMPT"] = "0"
     result = subprocess.run(
-        ["git", *args],
+        ["git", *options, *args],
         cwd=root,
         capture_output=True,
         timeout=120,
         check=False,
-        env=os.environ | {"GIT_TERMINAL_PROMPT": "0"},
+        env=env,
     )
     if result.returncode:
+        if proxy_mode is not None:
+            # Git diagnostics can contain authenticated URLs. Only expose a classified error.
+            error = result.stderr.lower()
+            if b"proxy" in error or b"407" in error:
+                raise UpdateError(
+                    "无法通过代理连接远端，请检查代理地址、端口和认证，或切换下载代理模式。"
+                )
+            if b"ssl" in error or b"certificate" in error:
+                raise UpdateError("远端证书或 TLS 连接失败，请检查代理和系统证书。")
+            if any(s in error for s in (b"resolve host", b"connect", b"timed out", b"network")):
+                raise UpdateError("无法连接 Git 远端，请检查 DNS、网络和下载代理模式。")
         raise UpdateError("Git 操作失败，请检查仓库、网络和 origin/main 权限。")
     return result.stdout.decode("utf-8", "replace").strip()
 
@@ -51,7 +86,7 @@ def revision(root):
         return None, None
 
 
-def inspect(root, supervised, fetch=False):
+def inspect(root, supervised, fetch=False, proxy_mode="auto"):
     branch, commit = revision(root)
     result = {
         "branch": branch,
@@ -69,7 +104,14 @@ def inspect(root, supervised, fetch=False):
         if not commit:
             raise UpdateError("当前目录不是 Git 仓库，请使用完整克隆。")
         if fetch:
-            git(root, "fetch", "--no-tags", "origin", "main:refs/remotes/origin/main")
+            git(
+                root,
+                "fetch",
+                "--no-tags",
+                "origin",
+                "main:refs/remotes/origin/main",
+                proxy_mode=proxy_mode,
+            )
         target = git(root, "rev-parse", "refs/remotes/origin/main")
         result["target_commit"] = target
         result["behind"] = int(git(root, "rev-list", "--count", "HEAD.." + target))
@@ -96,11 +138,13 @@ def inspect(root, supervised, fetch=False):
         if target == commit:
             raise UpdateError("已是最新版本。")
         result["can_update"] = True
-    except (UpdateError, OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        result["block_reason"] = "Git 操作超时，请检查网络和下载代理模式后重试。"
+    except (UpdateError, OSError) as exc:
         result["block_reason"] = (
             str(exc) if isinstance(exc, UpdateError) else "检查失败，请确认 Git 已安装且网络可用。"
         )
-    if not supervised:
+    if not supervised and (not fetch or result["target_commit"]):
         result.update(can_update=False, block_reason="请使用 python supervisor.py 启动服务后再更新。")
     return result
 
@@ -142,8 +186,8 @@ def progress(data, phase, message, **changes):
     write(path, state)
 
 
-def preflight(root, expected, previous=None):
-    result = inspect(root, True, fetch=previous is None)
+def preflight(root, expected, previous=None, proxy_mode="auto"):
+    result = inspect(root, True, fetch=previous is None, proxy_mode=proxy_mode)
     if not result["can_update"]:
         raise UpdateError(result["block_reason"])
     if result["target_commit"] != expected or previous and result["commit"] != previous:
@@ -151,12 +195,18 @@ def preflight(root, expected, previous=None):
     return result["commit"]
 
 
-def install(root):
+def install(root, proxy_mode):
     command = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "."]
     if shutil.which("uv"):
         command = ["uv", "pip", "install", "--python", sys.executable, "."]
     subprocess.run(
-        command, cwd=root, check=True, timeout=900, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        command,
+        cwd=root,
+        env=download_environment(proxy_mode),
+        check=True,
+        timeout=900,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
 
@@ -267,7 +317,7 @@ class Supervisor:
             progress(self.data, "updating", "正在快进到已确认提交", **{"from": previous, "to": target})
             git(self.root, "merge", "--ff-only", target)
             progress(self.data, "dependencies", "正在安装依赖")
-            install(self.root)
+            install(self.root, request.get("download_proxy", "auto"))
             self.check(request)
             self.finish()
             progress(self.data, "done", "更新完成，服务和模型已就绪")
@@ -295,7 +345,7 @@ class Supervisor:
             backup = self.data / "config.before-update.yaml"
             if backup.is_file():
                 shutil.copy2(backup, self.path)
-            install(self.root)
+            install(self.root, request.get("download_proxy", "auto"))
             self.check(request)
             self.finish()
             progress(self.data, "rolled_back", "已恢复原提交、配置、依赖和服务。", error=error)

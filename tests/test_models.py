@@ -1,3 +1,4 @@
+import json
 import os
 import struct
 import sys
@@ -87,8 +88,49 @@ def test_server_permission_and_failed_version_probe(service, tmp_path):
     assert info["found"] and info["version"] is None
 
 
-@pytest.mark.skipif(os.name == "nt", reason="The fake binary uses a POSIX executable shebang.")
-def test_process_probe_restart_and_pid_guard(service, job, tmp_path):
+def model_file(path, *, moe=False):
+    def string(value):
+        return struct.pack("<Q", len(value)) + value.encode("ascii")
+
+    arch = "qwen3moe" if moe else "bert"
+    fields = {"block_count": 24, "context_length": 512}
+    if moe:
+        fields.update(expert_count=64, expert_used_count=8)
+    data = b"GGUF" + struct.pack("<IQQ", 3, 0, 1 + len(fields))
+    data += string("general.architecture") + struct.pack("<I", 8) + string(arch)
+    for name, value in fields.items():
+        data += string(arch + "." + name) + struct.pack("<II", 4, value)
+    path.write_bytes(data)
+    return gguf(path)["model_id"]
+
+
+def test_model_memory_options_validated_before_queue(admin, settings, tmp_path):
+    dense = model_file(tmp_path / "embedding-moe-in-name-only.gguf")
+    sparse = model_file(tmp_path / "reranker.gguf", moe=True)
+    settings.save(models={"directories": [str(tmp_path)], "llama_server_path": "missing"})
+    api = "/api/v1/manager/models"
+    items = {item["model_id"]: item for item in admin.get(api).json()["items"]}
+    assert not items[dense]["is_moe"] and items[sparse]["is_moe"]
+    assert items[sparse]["n_layer"] == 24
+    assert items[sparse]["n_expert"] == 64 and items[sparse]["n_expert_used"] == 8
+    for model_id, options in [
+        (dense, {"n_cpu_moe": 1}),
+        (sparse, {"n_cpu_moe": 25}),
+        (sparse, {"n_cpu_moe": -2}),
+        (sparse, {"n_cpu_moe": 3, "n_gpu_layers": 0}),
+        (sparse, {"n_gpu_layers": -2}),
+    ]:
+        result = admin.post(
+            api + "/select", json={"role": "reranker", "model_id": model_id, "options": options}
+        )
+        assert result.status_code == 422
+    assert admin.get("/api/v1/manager/jobs").json()["total"] == 0
+
+
+@pytest.fixture
+def local_server(settings, tmp_path):
+    if os.name == "nt":
+        pytest.skip("The fake binary uses a POSIX executable shebang.")
     install = tmp_path / "本地 llama.cpp"
     server = install / "build" / "bin" / "llama-server"
     server.parent.mkdir(parents=True)
@@ -106,6 +148,14 @@ if sys.argv[1:] == ["--version"]:
 args=sys.argv
 def get(flag):
     return args[args.index(flag)+1]
+with Path("launches.jsonl").open("a") as log:
+    print(json.dumps(args),file=log)
+if Path("broken").exists():
+    sys.exit("invalid GGUF")
+if Path("capacity").exists():
+    limit = int(get("--gpu-layers"))
+    if limit < 0 or limit > int(Path("capacity").read_text()):
+        sys.exit("CUDA error: out of memory")
 assert get("--host")=="127.0.0.1"
 assert int(get("--ubatch-size"))>=int(get("--ctx-size"))//int(get("--parallel"))
 class Handler(BaseHTTPRequestHandler):
@@ -119,6 +169,9 @@ class Handler(BaseHTTPRequestHandler):
         body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path=="/tokenize":
             self.reply({"tokens":[1]*len(body["content"].split())})
+        elif self.path=="/v1/rerank":
+            self.reply({"results":[dict(index=i,relevance_score=1-i)
+                                   for i,_ in enumerate(body["documents"])]})
         elif any(len(t.split())>95 for t in body["input"]):
             self.reply({},400)
         else:
@@ -128,10 +181,14 @@ HTTPServer((get("--host"),int(get("--port"))),Handler).serve_forever()
 """
     )
     server.chmod(0o700)
+    settings.save(models={"llama_server_path": str(install), "directories": [str(tmp_path)]})
+    return server.parent
+
+
+def test_process_probe_restart_and_pid_guard(service, job, tmp_path, local_server):
     path = tmp_path / "embedding name.gguf"
     path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
     settings = service.settings
-    settings.save(models={"llama_server_path": str(install), "directories": [str(tmp_path)]})
     assert service.models.describe()["llama_server"]["version"] == "test build"
     spec = service.models.select("embedding", gguf(path)["model_id"], {"parallel": 2, "n_ctx": 256})
     result = service.models.load(job, spec)
@@ -145,7 +202,7 @@ HTTPServer((get("--host"),int(get("--port"))),Handler).serve_forever()
                 "pid": child.pid,
                 "time": psutil.Process(child.pid).create_time(),
                 "parent": 2147483647,
-                "args": [str(server), "wrong"],
+                "args": [str(local_server / "llama-server"), "wrong"],
                 "alias": "rag-wrong",
             }
         )
@@ -169,6 +226,73 @@ HTTPServer((get("--host"),int(get("--port"))),Handler).serve_forever()
     finally:
         stop.set()
         monitor.join()
+
+
+@pytest.mark.parametrize("role,slot", [("embedding", "candidate"), ("reranker", "reranker")])
+def test_automatic_offload_retries_and_recovers_gpu(service, job, local_server, tmp_path, role, slot):
+    models = service.models
+    model_id = model_file(tmp_path / f"{role}.gguf", moe=True)
+    spec = models.select(role, model_id, {"n_cpu_moe": 10})
+    capacity = local_server / "capacity"
+    capacity.write_text("8")
+    profile = models.load(job, spec)["profile"]
+    assert profile["n_gpu_layers"] == -1 and profile["gpu_layer_limit"] == 6
+    assert profile["n_cpu_moe"] == 10 and profile["is_moe"]
+    attempts = [json.loads(line) for line in (local_server / "launches.jsonl").read_text().splitlines()]
+    assert [args[args.index("--gpu-layers") + 1] for args in attempts] == ["-1", "12", "6"]
+    for args in attempts:
+        assert args[args.index("--n-cpu-moe") + 1] == "10"
+        assert ("--embedding" if role == "embedding" else "--reranking") in args
+    assert len(list(service.settings.data.glob("llama-*.pid"))) == 1
+    capacity.write_text("0")
+    profile = models.load(job, slot=slot)["profile"]
+    assert profile["gpu_layer_limit"] == 0
+    args = models.clients[slot].process.args
+    assert args[args.index("--device") + 1] == "none" and "--n-cpu-moe" not in args
+    models.close()
+    models.clients.clear()
+    capacity.unlink()
+    models.restore()
+    restored = models.state(slot)["profile"]
+    assert restored["gpu_layer_limit"] == -1 and restored["n_cpu_moe"] == 10
+
+
+def test_manual_offload_and_unrelated_errors_do_not_retry(service, job, local_server, tmp_path):
+    models = service.models
+    model_id = model_file(tmp_path / "embedding.gguf", moe=True)
+    spec = models.select("embedding", model_id, {"n_cpu_moe": -1, "n_gpu_layers": 8})
+    models.load(job, spec)
+    client = models.clients["candidate"]
+    assert "--cpu-moe" in client.process.args and "--n-cpu-moe" not in client.process.args
+    (local_server / "capacity").write_text("0")
+    with pytest.raises(Problem, match="内存分配失败"):
+        models.load(job, spec)
+    # An OOM from the previous attempt is in the same log. It must not trigger CPU fallback.
+    (local_server / "broken").touch()
+    with pytest.raises(Problem, match="退出"):
+        models.load(job, models.select("embedding", model_id, {}))
+    assert len((local_server / "launches.jsonl").read_text().splitlines()) == 3
+    assert models.clients["candidate"] is client and client.process.poll() is None
+
+
+def test_legacy_profile_and_low_memory_reranker_restore(service, job, local_server, tmp_path):
+    models = service.models
+    model_id = model_file(tmp_path / "reranker.gguf", moe=True)
+    spec = models.select("reranker", model_id, {"n_gpu_layers": 99})
+    for key in ("n_cpu_moe", "n_layer", "is_moe", "n_expert", "n_expert_used"):
+        spec.pop(key)
+    (local_server / "capacity").write_text("12")
+    profile = models.load(job, spec)["profile"]
+    assert profile["gpu_layer_limit"] == 12 and profile["n_expert"] == 64
+    old = models.clients["reranker"].process
+    manual = models.select("reranker", model_id, {"n_gpu_layers": 20})
+    with pytest.raises(Problem, match="内存分配失败"):
+        models.load(job, manual, strategy="save_memory")
+    assert old.poll() is not None
+    assert models.use("reranker").profile["gpu_layer_limit"] == 12 and not models.paused
+    new = models.select("reranker", model_id, {"n_gpu_layers": 6, "n_cpu_moe": 21})
+    assert models.load(job, new, strategy="save_memory")["profile"]["n_cpu_moe"] == 21
+    assert len(list(service.settings.data.glob("llama-*.pid"))) == 1
 
 
 class Fake:
@@ -217,6 +341,20 @@ def fake(monkeypatch):
 def point(service, **changes):
     settings = service.settings
     settings.save(embedding=settings.cfg.embedding.model_dump() | changes)
+
+
+def test_embedding_memory_change_keeps_index_and_new_policy(service, job, fake, tmp_path):
+    models = service.models
+    model_id = model_file(tmp_path / "embedding.gguf", moe=True)
+    service.settings.save(models={"directories": [str(tmp_path)]})
+    models.load(job, models.select("embedding", model_id, {}))
+    version = service.index.build(job, 100)["version"]
+    changed = models.select("embedding", model_id, {"n_gpu_layers": 16, "n_cpu_moe": 12})
+    models.load(job, changed, strategy="save_memory")
+    assert service.db.version() == version and "candidate" not in models.clients
+    assert models.use("embedding").spec["n_gpu_layers"] == 16
+    assert json.loads(service.db.active()["spec"])["n_cpu_moe"] == 12
+    assert models.choose()[0]["embedding"]["n_cpu_moe"] == 12
 
 
 def test_unreachable_model_is_retried(service, fake):

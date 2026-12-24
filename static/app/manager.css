@@ -67,6 +67,8 @@ progress:indeterminate::-moz-progress-bar { background: transparent; }
 .job-main { flex: 1; min-width: 0; display: grid; gap: 0.4rem; }
 
 .model-name { font-size: 1.125rem; font-weight: 650; overflow-wrap: anywhere; }
+.memory-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); align-items: start; gap: 1rem; }
+.memory-options .stack { gap: 0.65rem; margin-top: 0; }
 summary { cursor: pointer; font-weight: 550; padding: 0.15rem 0; }
 details[open] > summary { margin-bottom: 0.7rem; }
 .checks { margin-top: 1rem; display: grid; gap: 0.4rem; }

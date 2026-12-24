@@ -6,6 +6,7 @@ access:
   public_read: false
   trusted_proxies: []
 data_dir: data
+download_proxy: auto       # auto 自动，system 系统代理，tun 交给系统路由（需自行开启 TUN）
 deleted_retention_days: 3
 uploads:
   max_mb: 512              # 单个文件的上传上限（MiB，1–16384）

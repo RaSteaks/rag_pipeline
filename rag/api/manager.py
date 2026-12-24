@@ -30,7 +30,8 @@ class Runtime(BaseModel):
 class Options(BaseModel):
     n_ctx: int = Field(2048, ge=64, le=131072)
     parallel: int = Field(1, ge=1, le=32)
-    n_gpu_layers: int = Field(99, ge=-1, le=1000)
+    n_gpu_layers: int = Field(-1, ge=-1, le=1000)
+    n_cpu_moe: int = Field(0, ge=-1, le=1000)
 
 
 class Selection(BaseModel):

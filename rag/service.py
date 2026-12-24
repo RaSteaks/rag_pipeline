@@ -91,7 +91,7 @@ class Service:
         if kind in ("index_activate", "index_build"):
             return self.index.build(job, **kwargs)
         if kind == "engine_install":
-            return mineru.install(self.settings.data, job)
+            return mineru.install(self.settings.data, job, self.settings.cfg.download_proxy)
         if kind == "book":
             return self.watch.process_book(job, **kwargs)
         if kind == "ingest":
@@ -108,7 +108,7 @@ class Service:
             raise Problem("服务正在处理其他操作，请稍后重试。", 409)
         try:
             update.progress(self.settings.data, "fetching", "正在检查远端更新", started_at=time.time())
-            self.update = update.inspect(ROOT, bool(self.nonce), True)
+            self.update = update.inspect(ROOT, bool(self.nonce), True, self.settings.cfg.download_proxy)
             error = self.update["block_reason"] if not self.update["target_commit"] else None
             update.progress(
                 self.settings.data, "failed" if error else "done", error or "检查完成", error=error
@@ -119,7 +119,8 @@ class Service:
 
     def update_status(self):
         return self.update | {
-            "progress": update.read(self.settings.data / "update.json") or update.idle()
+            "download_proxy": self.settings.cfg.download_proxy,
+            "progress": update.read(self.settings.data / "update.json") or update.idle(),
         }
 
     def request(self, action, expected=None, force=False, reason=None):
@@ -134,9 +135,10 @@ class Service:
                 raise Problem("有任务正在运行，请等待完成后重试。", 409)
             if action != "shutdown":
                 previous = None
+                mode = self.settings.cfg.download_proxy
                 if action == "apply":
                     try:
-                        previous = update.preflight(ROOT, expected)
+                        previous = update.preflight(ROOT, expected, proxy_mode=mode)
                     except update.UpdateError as exc:
                         raise Problem(str(exc), 409) from None
                 request = {
@@ -144,6 +146,8 @@ class Service:
                     "action": action,
                     "from": previous,
                     "to": expected,
+                    # After a power cut the supervisor can rediscover the proxy without storing credentials.
+                    "download_proxy": mode,
                     "port": self.settings.cfg.server.port,
                     "models": self.models.expected(),
                 }

@@ -19,6 +19,17 @@ import requests
 from .catalog import encode, uid
 from .config import Problem, atomic
 
+GPU_MEMORY_ERRORS = (
+    b"out of memory",
+    b"out of device memory",
+    b"outofdevicememory",
+    b"not enough vram",
+    b"cudamalloc failed",
+    b"failed to allocate buffer",
+    b"failed to allocate cuda",
+    b"failed to allocate metal",
+    b"failed to allocate vulkan",
+)
 SERVER_NAMES = (
     ("llama-server.exe", "llama-server") if os.name == "nt" else ("llama-server", "llama-server.exe")
 )
@@ -95,7 +106,15 @@ def gguf(path):
                 raise ValueError
             params += math.prod(number("Q") for _ in range(dims))
             stream.seek(12, 1)
-    arch = meta.get("general.architecture", "")
+    arch = meta.get("general.architecture")
+    if not isinstance(arch, str):
+        arch = ""
+
+    def count(key):
+        value = meta.get(arch + "." + key)
+        return value if type(value) is int and value > 0 else None
+
+    experts = count("expert_count")
     pooling = {0: "none", 1: "mean", 2: "cls", 3: "last", 4: "rank"}.get(
         meta.get(arch + ".pooling_type")
     )
@@ -115,8 +134,12 @@ def gguf(path):
         "role": role,
         "architecture": arch or None,
         "n_params": params,
-        "n_ctx_train": meta.get(arch + ".context_length"),
-        "n_embd": meta.get(arch + ".embedding_length"),
+        "n_ctx_train": count("context_length"),
+        "n_embd": count("embedding_length"),
+        "n_layer": count("block_count"),
+        "n_expert": experts,
+        "n_expert_used": count("expert_used_count"),
+        "is_moe": bool(experts or "moe" in arch.lower()),
         "quantization": quant[1] if quant else None,
         "pooling": pooling,
     }
@@ -232,96 +255,167 @@ class Client:
             self.session.headers["Authorization"] = "Bearer " + self.remote.api_key
 
     def launch(self, job):
-        if self.spec["runtime"] == "managed":
-            server = find_server(self.settings)
-            if not server:
-                raise Problem(
-                    "未找到可执行的 llama-server，请在模型设置中检查程序路径、安装目录和执行权限。"
-                )
-            path = Path(self.spec["path"])
-            if not path.is_file() or gguf(path)["model_id"] != self.spec["model_id"]:
-                raise Problem("模型文件已移动或变更，请重新选择。")
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", 0))
-                port = sock.getsockname()[1]
-            self.endpoint = f"http://127.0.0.1:{port}"
-            self.model = "rag-" + uid()
-            context = self.spec["n_ctx"]
-            parallel = self.spec["parallel"]
-            if context // parallel < 64:
-                raise Problem("每个并发槽至少需要 64 tokens，请增大上下文或减少并发数。")
-            args = [
-                server,
-                "--model",
-                str(path),
-                "--alias",
-                self.model,
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "--ctx-size",
-                str(context),
-                "--parallel",
-                str(parallel),
-                "--gpu-layers",
-                str(self.spec["n_gpu_layers"]),
-                "--batch-size",
-                str(context),
-                "--ubatch-size",
-                str(context // parallel),
-                "--reranking" if self.role == "reranker" else "--embedding",
-            ]
-            data = self.settings.data
-            self.pidfile = data / ("llama-" + self.model + ".pid")
-            logfile = data / (self.role + ".log")
-            if logfile.exists() and logfile.stat().st_size > 16 * 1024 * 1024:
-                logfile = logfile.with_name(self.role + "-" + str(port) + ".log")
-            with logfile.open("ab") as log:
-                try:
-                    self.process = subprocess.Popen(
-                        args,
-                        stdin=subprocess.DEVNULL,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        **server_process_options(server),
-                    )
-                except OSError as exc:
-                    raise Problem(
-                        "无法启动 llama-server，请检查程序架构、执行权限和配套动态库。", 503
-                    ) from exc
-            atomic(
-                self.pidfile,
-                encode(
-                    {
-                        "pid": self.process.pid,
-                        "time": psutil.Process(self.process.pid).create_time(),
-                        "args": args,
-                        "alias": self.model,
-                        "parent": os.getpid(),
-                    }
-                ),
+        if self.spec["runtime"] != "managed":
+            if self.ping()["status"] == "offline":
+                raise Problem("无法连接外部模型，请检查服务地址和运行状态。", 503)
+            job("检测模型")
+            self.profile = self.probe(job)
+            return self
+
+        server = find_server(self.settings)
+        if not server:
+            raise Problem(
+                "未找到可执行的 llama-server，请在模型设置中检查程序路径、安装目录和执行权限。"
             )
-            deadline = time.monotonic() + 180
-            while time.monotonic() < deadline:
-                job.check()
-                if self.process.poll() is not None:
-                    raise Problem(
-                        f"llama-server 已退出，请检查配套动态库、内存、GGUF 和 {logfile.name}。", 503
-                    )
+        path = Path(self.spec["path"])
+        info = gguf(path) if path.is_file() else None
+        if not info or info["model_id"] != self.spec["model_id"]:
+            raise Problem("模型文件已移动或变更，请重新选择。")
+        context = self.spec["n_ctx"]
+        parallel = self.spec["parallel"]
+        if context // parallel < 64:
+            raise Problem("每个并发槽至少需要 64 tokens，请增大上下文或减少并发数。")
+
+        # -1 lets llama.cpp fit as much as possible on the GPU. Older profiles used 99
+        # as the default. Keep their first attempt, but let them recover from an OOM too.
+        requested = self.spec.get("n_gpu_layers", -1)
+        automatic = requested == -1 or (requested == 99 and "n_cpu_moe" not in self.spec)
+        experts = self.spec.get("n_cpu_moe", 0)
+        limits = [requested]
+        if automatic:
+            # Some servers cannot auto-fit when expert tensor overrides are present.
+            layers = min(info["n_layer"] or 0, 1000 if requested == -1 else requested)
+            limits.extend(layers // divisor for divisor in (2, 4) if layers >= divisor)
+            limits.append(0)
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.endpoint = f"http://127.0.0.1:{port}"
+        self.model = "rag-" + uid()
+        data = self.settings.data
+        self.pidfile = data / ("llama-" + self.model + ".pid")
+        logfile = data / (self.role + ".log")
+        if logfile.exists() and logfile.stat().st_size > 16 * 1024 * 1024:
+            logfile = logfile.with_name(self.role + "-" + str(port) + ".log")
+        base = [
+            server,
+            "--model",
+            str(path),
+            "--alias",
+            self.model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--ctx-size",
+            str(context),
+            "--parallel",
+            str(parallel),
+            "--batch-size",
+            str(context),
+            "--ubatch-size",
+            str(context // parallel),
+            "--reranking" if self.role == "reranker" else "--embedding",
+        ]
+        for limit in limits:
+            job.check()
+            args = [*base, "--gpu-layers", str(limit)]
+            if limit == 0:
+                args.extend(["--device", "none"])
+            elif experts == -1:
+                args.append("--cpu-moe")
+            elif experts:
+                args.extend(["--n-cpu-moe", str(experts)])
+            if limit != requested:
+                placement = f"GPU 最多加载 {limit} 层" if limit else "仅使用 CPU"
+                job(f"显存不足，重试加载（{placement}）")
+                job.db.log(f"{self.name} 显存分配失败，改为{placement}。", "WARNING")
+            with logfile.open("a+b") as log:
+                start = log.tell()
                 try:
-                    if self.session.get(self.endpoint + "/health", timeout=1).ok:
-                        break
-                except requests.RequestException:
-                    pass
-                time.sleep(0.2)
-            else:
-                raise Problem("模型加载超时，请降低上下文长度或检查显存。", 503)
-        elif self.ping()["status"] == "offline":
-            raise Problem("无法连接外部模型，请检查服务地址和运行状态。", 503)
-        job("检测模型")
-        self.profile = self.probe(job)
-        return self
+                    self.start_server(job, args, log)
+                    job("检测模型")
+                    self.profile = self.probe(job)
+                except Problem as exc:
+                    job.check()
+                    if self.stopping:
+                        raise
+                    # Check only this attempt. An old allocation error must not mask an
+                    # invalid model, unsupported CLI option or unrelated probe failure.
+                    log.seek(max(start, log.seek(0, os.SEEK_END) - 65536))
+                    tail = log.read(65536).lower()
+                    if experts and re.search(
+                        rb"(invalid|unknown|unrecognized) (argument|option).*cpu-moe", tail
+                    ):
+                        raise Problem(
+                            "请更新 llama.cpp 以支持 MoE 专家卸载，或让专家权重跟随模型层。", 503
+                        ) from exc
+                    if not any(marker in tail for marker in GPU_MEMORY_ERRORS):
+                        raise
+                    if not limit:
+                        raise Problem("系统内存分配失败，请缩短上下文或释放内存后重试。", 503) from exc
+                    if not automatic:
+                        raise Problem(
+                            "模型内存分配失败，请降低 GPU 层数或上下文长度，并检查系统可用内存。", 503
+                        ) from exc
+                    self.stop_server()
+                    self.stopping = False
+                    continue
+            # Keep the requested policy in the saved spec so a later restart can use freed VRAM.
+            self.profile.update(
+                n_gpu_layers=requested,
+                gpu_layer_limit=limit,
+                n_cpu_moe=experts,
+                parallel=parallel,
+                n_layer=info["n_layer"],
+                is_moe=info["is_moe"],
+                n_expert=info["n_expert"],
+                n_expert_used=info["n_expert_used"],
+            )
+            return self
+
+    def start_server(self, job, args, log):
+        try:
+            self.process = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                **server_process_options(args[0]),
+            )
+        except OSError as exc:
+            raise Problem("无法启动 llama-server，请检查程序架构、执行权限和配套动态库。", 503) from exc
+        try:
+            created = psutil.Process(self.process.pid).create_time()
+        except psutil.NoSuchProcess as exc:
+            raise Problem("llama-server 启动后立即退出，请检查模型日志。", 503) from exc
+        atomic(
+            self.pidfile,
+            encode(
+                {
+                    "pid": self.process.pid,
+                    "time": created,
+                    "args": args,
+                    "alias": self.model,
+                    "parent": os.getpid(),
+                }
+            ),
+        )
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            job.check()
+            if self.process.poll() is not None:
+                raise Problem(
+                    f"llama-server 已退出，请检查配套动态库、内存、GGUF 和 {Path(log.name).name}。", 503
+                )
+            try:
+                if self.session.get(self.endpoint + "/health", timeout=1).ok:
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(0.2)
+        raise Problem("模型加载超时，请降低上下文长度或检查显存。", 503)
 
     def ping(self, timeout=4):
         started = time.monotonic()
@@ -350,7 +444,7 @@ class Client:
             self.stopping = True
             self.process.terminate()
 
-    def close(self):
+    def stop_server(self):
         if self.process:
             self.terminate()
             try:
@@ -360,6 +454,9 @@ class Client:
                 self.process.wait()
         if self.pidfile:
             self.pidfile.unlink(missing_ok=True)
+
+    def close(self):
+        self.stop_server()
         self.session.close()
 
     def post(self, path, payload):
