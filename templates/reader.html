@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>知识库</title>
+  <link rel="icon" href="{{ asset('favicon.ico') }}" sizes="any">
+  <script src="{{ asset('app/theme.js') }}?v={{ asset_version }}"></script>
+  <link rel="stylesheet" href="{{ asset('app/base.css') }}?v={{ asset_version }}">
+  <link rel="stylesheet" href="{{ asset('vendor/katex/katex.min.css') }}?v={{ asset_version }}">
+  <link rel="stylesheet" href="{{ asset('app/reader.css') }}?v={{ asset_version }}">
+</head>
+<body class="reader">
+  <a class="skip" href="#main">跳到正文</a>
+  <header class="topbar" id="topbar"></header>
+  <main id="main" tabindex="-1"></main>
+  <noscript><p class="noscript">请启用 JavaScript 后使用知识库。</p></noscript>
+  <script src="{{ asset('vendor/markdown-it.min.js') }}?v={{ asset_version }}" defer></script>
+  <script src="{{ asset('vendor/purify.min.js') }}?v={{ asset_version }}" defer></script>
+  <script src="{{ asset('vendor/katex/katex.min.js') }}?v={{ asset_version }}" defer></script>
+  <script type="module" src="{{ asset('app/reader.js') }}?v={{ asset_version }}"></script>
+</body>
+</html>

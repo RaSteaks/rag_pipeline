@@ -1,236 +1,323 @@
-# RAG Pipeline
+# RAG Pipeline 本地知识库
 
-本地 RAG（检索增强生成）知识库系统，与 OpenClaw memory_search 互补。
+把一批文件夹里的 PDF、Word、Markdown 等文档变成可以搜索和阅读的知识库。服务完全跑在自己的电脑上，支持 Windows 和 macOS。
 
-## 架构
+- **网状首页**：知识库在中心，文件夹和文档围绕它排开，内容相近的文档挨在一起。指着文档可以看目录，点击后正文从页面下方弹出。
+- **网页上传**：把文件拖到首页的文件夹上，或者让系统按内容推荐文件夹，确认后保存并自动入库。
+- **按章节阅读**：每个知识点对应原文的一个章节，保留表格、公式、代码和图片，可以对照 PDF 原页，搜索命中的段落会标出来。
+- **自动收录**：添加文件夹后，新增、修改、改名和删除都会自动处理。源文件删除后，内容再保留 3 天并标明“源文件已删除”。
+- **模型不用手动启动**：在网页上选好 GGUF 模型，服务会通过 llama.cpp 加载它，检测维度和可用长度，并据此算出切片方案。
+- **混合检索**：关键词（BM25）和向量检索融合后再重排。没有模型时也能按关键词搜索。
+- **网页管理**：模型、文件夹、索引、任务、代码更新和访问权限都在管理页操作，需要管理员账户。
 
-```
-GPU :8080  → Embedding 模型 (llama.cpp, 向量化)
-CPU :8081  → Reranker 模型 (llama.cpp, 精排)
-CPU :8900  → FastAPI (ChromaDB + BM25 + RRF + Reranker + Diversity Filter)
-```
+## 目录
 
-> **显存 ≤ 8GB 时**：Embedding 模型部署在 GPU，Reranker 模型必须部署在 CPU（`-ngl 0`），
-> 否则会 OOM。显存充裕时可同时部署在 GPU。
+- [安装](#安装)
+- [第一次使用](#第一次使用)
+- [从旧版升级](#从旧版升级)
+- [日常使用](#日常使用)
+- [外网访问](#外网访问)
+- [PDF 解析](#pdf-解析)
+- [更新代码](#更新代码)
+- [命令行与接口](#命令行与接口)
+- [配置](#配置)
+- [数据与备份](#数据与备份)
+- [常见问题](#常见问题)
+- [开发](#开发)
 
-### 检索流程
+## 安装
 
-```
-用户查询
-    ↓
-向量检索 Top-30 + BM25 检索 Top-30
-    ↓
-RRF 倒数秩融合 → 去重截断 Top-20
-    ↓
-Reranker 精排 (CPU, /v1/rerank)
-    ↓ Reranker 不可用时降级为 RRF
-文档多样性过滤 (max_chunks_per_doc)
-    ↓
-默认返回 Top-5（可通过 `top_k` 覆盖）
-```
+需要准备：
 
-### 增量更新
+| 软件 | 说明 |
+|---|---|
+| Python | 建议 3.12，最低 3.10。要用 MinerU 解析扫描件则需要 3.11–3.14 |
+| Git | 网页上的代码更新依赖它，请用 `git clone` 获取项目 |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) | 需要其中的 `llama-server`，请保留发布包里的配套动态库 |
+| GGUF 模型 | 一个 Embedding 模型，以及可选的 Reranker 模型 |
 
-- 文件 SHA256 hash 变更 → 删除旧 chunks → 重建该文件 chunks
-- 文件删除 → 同步删除 ChromaDB 和 BM25 中对应条目
-- watchdog 实时监听知识源目录变更
+中文或中英混合的资料，请选支持中文的多语言 Embedding 模型，例如 bge-m3 或 Qwen3-Embedding。只支持英文的模型（如 `bge-small-en`）搜中文效果会很差。
 
-## 快速开始
+**macOS**
 
-### 前置条件
-
-- Python 3.10+ 和 uv
-- llama.cpp (已编译，包含 embedding 和 reranker 支持)
-- Embedding 模型 (gguf 格式)
-- Reranker 模型 (gguf 格式)
-
-### 安装
-
-```bash
-cd /path/to/rag_pipeline
-uv venv
-uv pip install -e .
+```sh
+git clone https://github.com/RaSteaks/rag_pipeline.git
+cd rag_pipeline
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+python supervisor.py
 ```
 
-### 启动服务
-
-**1. Embedding 服务** 
+**Windows（PowerShell）**
 
 ```powershell
-llama-server.exe -m /path/to/embedding-model.gguf `
-  --host 127.0.0.1 --port 8080 `
-  --embedding --pooling last -ngl 32 -t 8
+git clone https://github.com/RaSteaks/rag_pipeline.git
+cd rag_pipeline
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .
+.\.venv\Scripts\python.exe supervisor.py
 ```
 
-**2. Reranker 服务** (必须带 `--rerank` 参数)
+以后每次启动只需要激活虚拟环境（macOS）并运行最后一行，按 Ctrl+C 停止。习惯用 uv 的话，可以用 `uv venv` 和 `uv pip install .` 代替创建环境和安装的两步。`supervisor.py` 负责重启和更新服务，请用它启动。直接运行 `python rag_service.py` 也可以，但网页上的重启和更新不可用。
 
-```powershell
-llama-server.exe -m /path/to/reranker-model.gguf `
-  --host 127.0.0.1 --port 8081 `
-  --pooling rank --rerank `
-  -ngl 0 -t 8
+> Windows 的启动、更新和退出逻辑已经实现，目前只在 macOS 上完整实测过。
+
+## 第一次使用
+
+1. **创建管理员。** 启动后，控制台会显示一次性设置码。打开 <http://127.0.0.1:8900/manager>，填入设置码、用户名和至少 10 位的密码。
+2. **选择模型。** 进入“模型与切片”，在“模型设置”里填写 GGUF 所在目录。如果 `llama-server` 不在 PATH 里，也在这里填写它的完整路径。然后选择 Embedding 模型，Reranker 可选。服务会加载并检测模型。
+3. **添加文件夹。** 进入“文件夹”，点“添加文件夹”，可以直接浏览服务所在电脑的目录。文档会马上开始解析。
+4. **构建索引。** 回到“模型与切片”，查看自动算出的切片大小和预计切片数，可以先预览某份文档的切片，再点“构建索引”。
+5. **开始搜索。** 打开 <http://127.0.0.1:8900/>。
+
+之后新增的文件会自动进入索引，不用再重复这些步骤。
+
+## 从旧版升级
+
+旧版没有网页更新功能，第一次需要手动升级：
+
+1. 停掉旧服务，以及手动启动的 Embedding 和 Reranker `llama-server`。
+2. 备份 `config.yaml`，然后拉取新代码并重新安装：`git pull`，`python -m pip install .`。
+3. 用 `python supervisor.py` 启动，按“第一次使用”创建管理员、选择模型并构建索引。
+
+需要留意的变化：
+
+| 变化 | 说明 |
+|---|---|
+| 索引要重建 | 旧的 Chroma、BM25 和 manifest 文件不再使用，也不会被改动，确认新索引正常后可以自行删除 |
+| 模型由服务加载 | 如果 `config.yaml` 里还留着 `embedding.endpoint` 和 `reranker.endpoint`，会被当作外部服务继续使用。想改由服务加载，在管理页选择本地模型即可 |
+| 知识源不能嵌套 | `knowledge_sources` 里有重复或互相包含的目录时，服务会拒绝启动并说明是哪一个 |
+| `chunking`、`indexes` 不再生效 | 切片大小根据模型检测结果计算，在管理页调整。数据统一放在 `data/` |
+| 监听地址由访问模式决定 | 默认只有本机能打开，`server.host` 不再起作用 |
+| 部分旧接口需要登录 | `/logs` 和 `/config/*` 现在只有管理员能用，`/reload-config` 和 `/shutdown` 需要管理员或接口令牌 |
+
+`/search`、`/sync`、`/stats`、`/status` 和 `/health` 保持兼容，在“仅本机”模式下可以像以前一样直接调用。
+
+## 日常使用
+
+### 首页
+
+首页默认显示网状图，搜索框在上方：
+
+- 中心是当前浏览的范围，先是整个知识库。点击文件夹后，它成为新的中心，搜索也只在里面进行；再点一次中心、按 Esc 或浏览器的后退键回到上一层。
+- 每份文档的位置是固定的，新增文档不会打乱原来的布局。想按最新内容重新安排，可以在管理页面的“文件夹”里点“重新排列首页”。
+- 文档外圈的每一段是一章，按原文顺序从正上方顺时针排列。段的长短只示意章节多少，过短的章节会放大到看得见。
+- 鼠标停在文档上会出现目录，横条是各章的实际长度，点击某一章直接打开。键盘用方向键选择文档，按 Tab 进入目录，按回车打开。
+- 点击文档，正文从下方弹出，并回到上次读到的章节。左侧是完整目录，手机上点“目录”打开。点“完整阅读”进入带原页对照的阅读页。向下拖动标题栏、点关闭或按 Esc 收起。
+- 弧线连接内容相近的文档，由向量索引计算。平时只显示最接近的几对，指着某份文档时显示它自己的。没有建立索引，或者文档少于 3 份时没有弧线。
+- 图中最多显示最近更新的 2000 份文档。文档很密时，点击会列出附近几份的名称供选择。
+
+不习惯网状图可以点右下角的“列表”，首页会改为文件夹和最近更新的列表，并记住这个选择。
+
+### 上传文件
+
+登录管理员账户后，页面顶部会出现“上传”。一次最多 20 个文件，单个默认不超过 512 MB，可以用配置项 `uploads.max_mb` 修改。
+
+- 已经知道放在哪里：把文件拖到首页的文件夹上，或者先进入文件夹再点“上传”。
+- 不确定放在哪里：直接点“上传”。系统会比较内容，推荐一个文件夹，并列出最相近的文档。推荐只是参考，可以改选。
+- 点“保存”之后文件才会写进文件夹。已有同名文件时会要求换个名字，不会覆盖原来的文件。内容完全相同时只提醒。
+- 源文件已删除、还在 3 天保留期内的文档，可以直接上传同名文件恢复，位置不变。
+- 保存后立即开始处理，首页上的文档会先转圈，完成后可以打开。
+
+文件保存在所选文件夹的最上层。运行服务的账户需要有这个文件夹的写入权限。没有保存的文件 1 小时后自动清理。
+
+### 文件夹
+
+- 默认收录 PDF、DOCX、Markdown、HTML（`.html`）和 TXT，旧配置省略 `file_types` 时也沿用这五种。需要 `.htm`、IPYNB、Python、JSON 或 YAML 时，请在“更多选项”里勾选。旧版 `.doc` 请先转成 `.docx`。
+- 停用文件夹后，阅读、检索、切片估算和索引构建都会跳过它。重新启用后，服务会为已收录的文档补齐当前索引缺少的向量。
+- 服务默认每 5 秒核对一次文件夹，等文件大小稳定后再处理。
+- 在同一文件夹内改名或移动文件，会沿用原来的文档和索引。移到另一个文件夹时按新文件收录，旧位置按删除处理。
+- 源文件删除后默认保留 3 天，天数可以在“设置”里改，也可以在“文件”里立即清理。
+- 修改子文件夹、文件类型或排除规则后，不再属于收录范围的文件会立即移出索引，不等 3 天。
+- 移动硬盘或网络盘断开时，文件夹显示为无法访问，已有索引会保留。
+- 移除文件夹会立即清除它的索引，电脑上的原文件不受影响。
+- 每个文件夹可以设置权重，大于 1 的会排得更靠前。
+
+### 模型与索引
+
+- 更换 Embedding 模型或切片大小需要重建索引。重建期间旧索引照常提供搜索，完成后自动切换。
+- 显存或内存不够同时放下两个本地 Embedding 模型时，在“更换模型”里勾选“节省显存，加载前先停止旧模型”。新索引构建完成前只能按关键词搜索。放弃更换、加载失败或构建失败时，服务会尝试恢复旧模型。
+- 旧版本保留在“索引版本”里，可以切换回去，也可以删除。切换需要加载对应的模型并补齐向量，停用 Embedding 时无法切换。
+- 显存较小时，把 Reranker 运行参数里的 GPU 层数设为 0，让它在 CPU 上运行。
+- 模型进程意外退出、外部服务连不上或启动时加载失败时，搜索会先降级为关键词检索，服务会自动重试，恢复后补齐缺少的向量。
+- Reranker 连续失败 3 次会暂停使用 60 秒，期间搜索不等待它。
+- 也可以“改用外部服务”，填写已有的兼容 OpenAI 接口的地址。文档内容会发送给该服务，使用前请确认数据去向。
+
+### 切片方式
+
+以章节为界组合段落，每个切片都带上标题路径，不会跨章节。太长的段落按句子断开；太长的表格按行拆分，每一片都重复表头和行首。切片长度用模型自己的分词器计算，不超过模型实测能接收的长度，因此不会被截断。
+
+## 外网访问
+
+默认只有本机能打开。要从其他设备或外网访问：
+
+1. 在“设置 → 访问”选择“允许外部访问”，输入密码确认，然后重启服务。
+2. 局域网设备用 `http://<电脑的 IP>:8900` 访问，第一次可能需要在系统防火墙里放行。
+3. 从外网访问时，请在前面放一个 HTTPS 反向代理或隧道，不要把 8900 端口直接暴露到公网，否则密码会明文传输。
+4. 使用反向代理时，在“可信代理地址”填写代理的 IP。代理需要保留原来的 Host，并覆盖 `X-Forwarded-For` 和 `X-Forwarded-Proto`。
+
+> 请不要用隧道或反向代理转发“仅本机”模式的服务。这个模式下阅读和搜索不需要登录。
+
+| 身份 | 可以做什么 |
+|---|---|
+| 未登录 | “仅本机”模式下可以阅读和搜索。允许外部访问后默认不行，除非开启“匿名阅读和搜索” |
+| 接口令牌 | 阅读、搜索、同步、查看状态、重载配置、关闭服务。不能进入管理页 |
+| 管理员 | 全部功能，包括下载原文件 |
+
+登录尝试有频率限制，每个来源每分钟最多 8 次。忘记密码时，先停止服务，运行 `python cli.py set-password`，再重新启动。
+
+## PDF 解析
+
+内置解析（PyMuPDF）适合带文字层的 PDF。它优先使用书签确定章节，没有书签时根据字号、加粗和编号判断，并处理双栏、跨页表格、合并单元格、脚注、图注、代码以及页眉页脚。目录页不会进入搜索。
+
+少数没有文字层的页（例如封面和插图）只保留图片，“文件”列表会标出页码。仅有页码或重复页眉的扫描图也算缺少文字。至少一半的非目录页缺少文字时，需要用 MinerU 或其他 OCR 工具识别。
+
+同名 PDF 被替换后，原页预览会暂停，直到新版成功入库。关闭自动收录的文件夹需要手动检查。若已用早期开发版收录过 PDF，可对受影响的文件执行“重新解析”刷新扫描页提示，按新版切片方案重建索引后可按跨页表格的命中页定位。
+
+**MinerU（可选）** 适合扫描件、复杂表格和公式。在“设置 → PDF 解析”里点“安装 MinerU”，它会装进独立环境，不影响本项目的依赖。安装和首次解析需要联网下载，解析在本机进行。安装后默认用于新文件，已有文件可以在“文件”里重新解析。
+
+MinerU 使用 [自己的许可证](https://github.com/opendatalab/MinerU/blob/master/LICENSE.md)，在 Apache 2.0 之上附加了商业使用和署名方面的条件，商用或对外提供服务前请先阅读。
+
+**图像描述（可选）** 可以用视觉模型为每一页生成文字说明，让图表内容也能被搜到。默认关闭，在配置文件的 `image_description` 中开启：
+
+| `backend` | 说明 |
+|---|---|
+| `server` | 使用已经运行的视觉模型服务，地址写在 `endpoint` |
+| `api` | 使用兼容 OpenAI 的在线接口，页面图片会发送给对方 |
+| `local` | 在进程内加载 `model_path`，需要另外安装 `llama-cpp-python` |
+
+没有任何解析规则能完整还原所有版面。遇到存疑的内容，可以在阅读页对照右侧的原页。
+
+## 更新代码
+
+在“代码更新”里点“检查更新”，确认提交列表后输入密码，点“更新并重启”。服务会更新到 `origin/main`、安装依赖、重启，并检查之前选用的模型能否加载。任何一步失败，都会恢复到原来的代码和配置。
+
+使用条件：
+
+- 通过 `python supervisor.py` 启动。
+- 当前在 `main` 分支，没有未提交的改动，也没有本地独有的提交。
+- 没有正在运行的任务。后台自动扫描不影响，重启后会接着处理。
+
+更新中途停止或断电时，下次用 `python supervisor.py` 启动会先自动恢复到更新前的版本。如果恢复也失败，页面会提示手动处理。进度记录在 `data/update.json`，更新前的配置保存在 `data/config.before-update.yaml`。
+
+## 命令行与接口
+
+服务运行时可以使用：
+
+```sh
+python cli.py search "关键词" --top-k 5    # 搜索
+python cli.py sync                          # 立即检查文件变化
+python cli.py sync --source 论文 --rebuild  # 重新处理某个文件夹
+python cli.py stats                         # 索引统计
+python cli.py shutdown                      # 等任务结束后关闭服务，需要接口令牌
 ```
 
-**3. RAG API 服务**
+`shutdown` 需要先在“设置 → 接口令牌”生成令牌，并设置环境变量 `RAG_API_TOKEN`。不想用令牌时，在运行服务的窗口按 Ctrl+C，或者在“代码更新”页点“关闭服务”。
 
-```bash
-python rag_service.py
+不需要服务运行：
+
+```sh
+python cli.py setup-code                      # 查看尚未使用的设置码
+python cli.py set-password --username admin   # 重设密码
 ```
 
-首次启动会自动执行一次 `full_sync`（在没有 manifest 缓存时，效果等同全量索引）。
-
-### 使用 CLI
-
-```bash
-# 搜索
-python cli.py search "查询内容"
-
-# 指定返回数量和 debug 模式
-python cli.py search "查询内容" --top-k 5 --debug
-
-# 增量同步（检测文件变更）
-python cli.py sync
-
-# 全量重建
-python cli.py sync --rebuild
-
-# 按知识源重建
-python cli.py sync --source <source_name>
-
-# 查看统计
-python cli.py stats
-```
-
-### API 端点
+供 OpenClaw 等程序调用的接口：
 
 | 方法 | 路径 | 说明 |
-|------|------|------|
-| POST | `/search` | 搜索知识库，参数：`query`, `top_k`, `debug` |
-| POST | `/sync` | 同步索引，参数：`source_name`, `rebuild` |
-| POST | `/reload-config` | 重载配置文件 |
-| GET | `/stats` | 索引统计信息 |
+|---|---|---|
+| POST | `/search` | 搜索，参数 `query`、`top_k`、`debug` |
+| POST | `/sync` | 检查文件变化，参数 `source_name`、`rebuild` |
+| GET | `/stats` | 索引统计 |
+| GET | `/status` | 模型、索引和监听状态 |
 | GET | `/health` | 健康检查 |
-| GET | `/status` | 运行时状态（Embedding/Reranker/BM25/Watcher） |
-| GET | `/logs` | 最近服务日志（支持 `limit`、`min_level`） |
-| GET | `/config/editor` | 获取配置原文与结构化内容（UI 编辑用） |
-| POST | `/config/save-quick` | 快速保存模型名与知识源路径并重载 |
-| POST | `/config/save-text` | 保存 `config.yaml` 原文并重载 |
-| GET | `/` | Web 控制台（状态查看 + 同步/重建/重载） |
 
-### Web 控制台
-
-启动 `python rag_service.py` 后，浏览器访问：
-
-```text
-http://127.0.0.1:8900/
+```sh
+curl -X POST http://127.0.0.1:8900/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "关键词", "top_k": 5}'
 ```
 
-页面支持：
+允许外部访问后，请在“设置 → 接口令牌”生成令牌，并在请求里加上 `Authorization: Bearer <令牌>`。命令行从环境变量 `RAG_API_TOKEN` 读取。令牌只显示一次，而且能关闭服务，请妥善保管。
 
-- 查看 API / Embedding / Reranker 在线状态
-- 查看 Chroma chunk 数、已索引文件数、BM25 状态、watchdog 状态
-- 执行增量同步、全量重建、按知识源重建
-- 重载配置并实时刷新状态
-- 查看实时服务日志并按级别过滤，便于纠错
-- 通过 UI 快速修改 `embedding.model`、`reranker.model`、知识源 `path`
-- 直接在页面编辑并保存 `config.yaml` 原文
-
-控制台前端文件结构：
-
-- `templates/dashboard.html`：页面结构模板
-- `static/dashboard.css`：样式
-- `static/dashboard.js`：交互逻辑
+完整的接口说明见 [docs/api-contract.md](docs/api-contract.md)。
 
 ## 配置
 
-编辑 `config.yaml`（参考 `config.example.yaml`）。
-若 `config.yaml` 不存在，可在控制台的“配置编辑”区域保存一次配置原文，系统会自动创建该文件。
+管理页会自动保存到 `config.yaml`，并把上一份备份为 `config.yaml.bak`。若在服务运行时直接编辑了磁盘文件，请先重载配置或重启服务，再重新打开网页编辑器。服务检测到尚未重载的修改时会拒绝覆盖。全部选项见 [config.example.yaml](config.example.yaml)，常用的文件配置项如下。
 
-| 配置项 | 说明 | 改后需重建？ |
-|--------|------|-------------|
-| `knowledge_sources` | 知识源目录、权重、文件类型 | ✅ 是 |
-| `chunking` | 分块大小、重叠、最小 chunk | ✅ 是 |
-| `exclude` | 排除规则（`dirs` / `files`） | ✅ 是 |
-| `indexes` | Chroma/BM25/manifest 路径 | ❌ 重启即可 |
-| `retrieval` | Top-K 值、RRF 参数 | ❌ 重启即可 |
-| `reranker` | 端点、超时、候选数 | ❌ 重启即可 |
-| `embedding` | 端点、模型名、批大小 | ❌ 重启即可 |
-| `watchdog` | 文件监听开关与防抖时间 | ❌ 重启即可 |
-| `image_description` | PDF 图片描述开关与后端参数 | ✅ 建议重建 |
+| 配置项 | 作用 | 默认值 |
+|---|---|---|
+| `data_dir` | 数据目录，相对于配置文件。停止服务后再改 | `data` |
+| `exclude` | 忽略的文件夹和文件名 | 见示例 |
+| `watchdog.batch_interval_seconds` | 核对文件夹的间隔秒数。目录很大或在网络盘上时可以调大 | `5` |
+| `watchdog.debounce_seconds` | 等文件写完的秒数 | `1` |
+| `embedding`、`reranker` 的 `enabled` | 设为 `false` 后不向该模型发送任何内容 | `true` |
+| `reranker.circuit_breaker_failures`、`reranker.circuit_breaker_cooldown_seconds` | 连续失败几次后暂停，暂停多少秒 | `3`、`60` |
+| `embedding.query_prefix` | 查询前缀。常见的 Qwen3、BGE、E5 模型会自动设置 | 自动 |
+| `image_description` | 图像描述 | 关闭 |
 
-### 知识源权重说明
+改动 `embedding` 或 `reranker` 的地址、模型名和开关后需要重启。如果改动发生在管理页选择模型之后，以配置文件为准；换成另一个 Embedding 模型时还要重建索引。
 
-- `weight: 1.15` → 高优先级知识源，检索时 RR 分数乘以权重
-- `weight: 0.9` → 低优先级知识源（如日常笔记），降低噪音干扰
+环境变量 `RAG_CONFIG` 可以指定其他配置文件，服务和命令行要使用同一个。
 
-## 文件说明
+## 数据与备份
 
-| 文件 | 说明 |
-|------|------|
-| `config.yaml` | 生产配置 |
-| `config.example.yaml` | 配置模板 |
-| `config.py` | Pydantic 配置模型 + YAML 加载/热重载 |
-| `parsers.py` | 文档解析器，支持 MD/PDF/DOCX/HTML/IPynb/TXT/PY/JSON/YAML |
-| `chunker.py` | 语义分块器，按 markdown 标题递归切分，含截断保护 |
-| `vector_store.py` | ChromaDB 存储 + Embedding 向量化，分批容错（单条失败时跳过） |
-| `reranker.py` | Reranker 客户端，调用 llama.cpp `/v1/rerank` 端点，超时降级到 RRF |
-| `retriever.py` | 混合检索：向量+BM25→RRF 融合→Reranker 精排→多样性过滤 |
-| `image_describer.py` | PDF 页面渲染 + 视觉模型描述（InternVL2.5-4B），按需调用，非常驻 |
-| `ingest.py` | 增量索引（SHA256+manifest+watchdog）+ 全量重建 + 按源重建 + 图片描述 |
-| `rag_service.py` | FastAPI 主服务 + `/status` 状态接口 + Dashboard 模板渲染 |
-| `cli.py` | CLI 工具（search/sync/stats），Windows UTF-8 兼容 |
-| `templates/dashboard.html` | 控制台页面模板（Jinja2） |
-| `static/dashboard.css` | 控制台样式文件 |
-| `static/dashboard.js` | 控制台交互逻辑 |
+运行数据都在 `data/`，不会提交到 Git：
 
-###  视觉索引机制 (Vision Indexing)
+| 位置 | 内容 |
+|---|---|
+| `catalog.sqlite` | 文档、章节、切片、关键词索引、任务、搜索记录 |
+| `vectors/` | 各个索引版本的向量 |
+| `parsed/` | 解析后的 Markdown 和图片 |
+| `mineru/`、`mineru-home/`、`hf/` | MinerU 的环境和模型 |
+| `embedding.log`、`reranker.log`、`mineru.log` | 模型和 MinerU 的日志 |
 
-本系统具备深度的“多模态理解”能力，允许将 PDF 中的非文本信息（如流程图、实验数据表、照片及扫描文本）转化为可搜索的文字索引。
+备份时先停止服务，再同时复制 `config.yaml` 和整个 `data/`。这两处包含文档内容和密钥，请注意保管。同一个数据目录只能运行一个服务。
 
-#### 工作流程
-1. **渲染 (Rendering)**: 系统使用 PyMuPDF 将 PDF 页面渲染为高清 PNG 图像（默认 150 DPI），存放在配置的 `output_path` 中。
-2. **描述 (Description)**: 图像被发送至视觉模型（如 InternVL2.5-4B）。模型根据预设的 `prompt` 对图片内容进行深度解析：
-   - 识别图表标题、坐标轴及趋势。
-   - 提取图片内嵌入的文字。
-   - 总结示意图的含义。
-3. **索引 (Indexing)**: 生成的描述文本被封装为一个特殊的 Chunk，带有 `is_image_description: true` 标记和原文关联元数据。
-4. **回溯 (Traceability)**: 每个搜索结果均包含 **Source PDF 路径** 和 **具体页码**。
+## 常见问题
 
-#### 启用与配置
-在 `config.yaml` 中根据需求配置后端：
+| 现象 | 处理 |
+|---|---|
+| 找不到 `llama-server` | 在“模型设置”填写完整路径，文件名必须是 `llama-server` 或 `llama-server.exe` |
+| 模型加载失败 | 查看 `data/embedding.log` 或 `data/reranker.log`。多数是显存不足，可以调小上下文长度或 GPU 层数 |
+| 搜索结果上方提示“已使用关键词检索” | 向量模型没有就绪，到“模型与切片”查看状态 |
+| 提示扫描件或文字损坏 | 安装 MinerU，然后在“文件”里点“重试” |
+| 章节或表格不理想 | 安装 MinerU 后点“重新解析”，或者反过来换回内置解析 |
+| 端口被占用 | 修改 `config.yaml` 里的 `server.port` 后重启 |
+| 不能更新代码 | “代码更新”页会说明原因，常见的是不在 `main` 分支或有未提交的改动 |
 
-```yaml
-image_description:
-  enabled: true                    # 设为 true 开启
-  backend: "server"                # 可选: local / server / api
-  model_path: ".../models/..."      # GGUF模型路径
-  output_path: ".../rag/images"     # 图片渲染存放根目录
-  dpi: 150                         # 渲染清晰度
-  max_pages_per_pdf: 50            # 安全限制，防止大PDF耗时过久
+## 开发
+
+后端是 FastAPI，前端是不需要构建的原生 ES 模块，不依赖 Node，也不加载外部资源。
+
+```text
+supervisor.py      启动入口，负责重启、更新和回滚
+rag_service.py     服务进程
+cli.py             命令行
+rag/               后端
+  api/             接口
+  pdf.py           PDF 解析，表格在 pdf_tables.py，MinerU 在 mineru.py
+  chunking.py      切片
+  indexing.py      建立、切换和清理索引
+  retrieval.py     检索、融合与重排
+  graph.py         首页网状图的数据
+  uploads.py       上传的暂存、确认和入库
+  upload_files.py  检查上传内容，写入文件夹且不覆盖
+  suggestions.py   按内容推荐文件夹
+  llama.py         llama-server 进程与模型检测
+  watch.py         文件夹核对
+templates/         页面外壳
+static/app/        前端代码，管理页各栏目在 manager/
+static/vendor/     随项目分发的第三方前端库和字体
+tests/             测试
 ```
 
+```sh
+python -m pip install ".[dev]"
+python -m pytest -q tests
+python -m ruff check rag tests cli.py rag_service.py supervisor.py
+python -m ruff format --check rag tests cli.py rag_service.py supervisor.py
+```
 
-
-## 降级机制
-
-- **Embedding 不可用** → 向量检索失败，RAG API 启动时警告，搜索返回空结果
-- **Reranker 不可用/超时** → 自动降级为 RRF 融合结果，日志输出 WARN
-- **ChromaDB 损坏** → 需手动 `python cli.py sync --rebuild` 全量重建
-
-## 技术栈
-
-| 层级 | 组件 | 说明 |
-|------|------|------|
-| **推理引擎** | llama.cpp | Embedding 和 Reranker 模型服务 |
-| **向量数据库** | ChromaDB | 嵌入式持久化存储，HNSW 索引，cosine 距离 |
-| **关键词检索** | jieba + rank_bm25 | 中文分词 + BM25Okapi 算法 |
-| **融合排序** | RRF (Reciprocal Rank Fusion) | k=60，向量与 BM25 倒数秩融合 |
-| **精排模型** | Reranker (llama.cpp /v1/rerank) | Cross-Encoder 精排，CPU 推理 |
-| **文档解析** | PyMuPDF / python-docx / BeautifulSoup | PDF / DOCX / HTML 多格式解析 |
-| **分块策略** | Markdown 标题递归切分 | 按标题层级分割，超大段落按空行再分 |
-| **增量更新** | SHA256 + manifest + watchdog | 文件哈希比对，watchdog 实时监听，防抖 2-10s |
-| **API 框架** | FastAPI + uvicorn | REST API，异步处理 |
-| **页面模板** | Jinja2 + StaticFiles | Dashboard 模板渲染与静态资源托管 |
-| **配置管理** | Pydantic + YAML | 类型校验，热重载，不含硬编码 |
-| **CLI** | argparse | search / sync / stats 子命令 |
-| **Python** | 3.10+ | uv 管理虚拟环境和依赖 |
+测试只使用临时目录、合成文档和临时 Git 仓库。需要模拟模型程序的几项测试在 Windows 上会跳过。

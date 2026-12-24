@@ -1,0 +1,280 @@
+"""Persistent spiral positions and content links for the library home page."""
+
+import json
+import math
+import threading
+import time
+from collections import defaultdict
+
+from .config import Problem
+
+DOCUMENTS = 2000
+SAMPLES = 48
+NEIGHBOURS = 3
+ALIKE = 0.2
+
+
+def centered(vectors):
+    """Remove the direction shared by nearly all embeddings before comparing them."""
+    import numpy as np
+
+    m = np.stack(vectors).astype("float32", copy=False)
+    m -= m.mean(0)
+    return m / np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-4)
+
+
+def alike(vectors):
+    """Keep the strongest edges, respecting the degree limit at BOTH ends."""
+    import numpy as np
+
+    if len(vectors) < 3:
+        return []
+    m = centered(vectors)
+    candidates = {}
+    # Keep only a strip of the similarity matrix, even for a full library.
+    for start in range(0, len(m), 128):
+        scores = m[start : start + 128] @ m.T
+        for i, row in enumerate(scores, start):
+            row[i] = -1
+            for j in np.argpartition(row, -NEIGHBOURS)[-NEIGHBOURS:]:
+                if row[j] >= ALIKE:
+                    candidates[min(i, int(j)), max(i, int(j))] = float(row[j])
+    degree = [0] * len(m)
+    pairs = []
+    for (i, j), score in sorted(candidates.items(), key=lambda item: (-item[1], item[0])):
+        if degree[i] < NEIGHBOURS and degree[j] < NEIGHBOURS:
+            degree[i] += 1
+            degree[j] += 1
+            pairs.append((i, j, round(score, 3)))
+    return pairs
+
+
+def place(rows, vectors):
+    """Grow a maximum-similarity tree outwards from already fixed documents.
+
+    At each step attach the strongest remaining neighbour to the nearest vacant
+    spiral point. Content order breaks ties and seeds each disconnected group.
+    """
+    import numpy as np
+
+    rows.sort(key=lambda r: (r["content"] or "", r["relative_path"]))
+    slots = {r["doc_id"]: r["slot"] for r in rows if r["slot"] is not None}
+    free = sorted(set(range(math.ceil(len(rows) * 1.25) + 4)) - set(slots.values()))
+    pending = [r["doc_id"] for r in rows if r["slot"] is None and r["doc_id"] in vectors]
+    # Without text there is nothing to compare, such as a file of headings only.
+    blank = [r["doc_id"] for r in rows if r["slot"] is None and r["doc_id"] not in vectors]
+    if not pending:
+        return dict(zip(blank, free))
+    existing = [i for i in slots if i in vectors]
+    m = centered([vectors[i] for i in pending + existing])
+    points = np.arange(max(free[-1], max(slots.values(), default=0)) + 1)
+    xy = np.sqrt(points + 4) * np.exp(2.399963j * points)
+    vacant = np.full(len(xy), False)
+    vacant[free] = True
+    best = np.full(len(pending), -1.0)
+    near = np.zeros(len(pending), dtype=int)
+    for start in range(len(pending), len(m), 128):
+        scores = m[: len(pending)] @ m[start : start + 128].T
+        closest = scores.argmax(axis=1)
+        score = scores.max(axis=1)
+        improved = score > best
+        near[improved] = closest[improved] + start
+        best[improved] = score[improved]
+    assigned = [None] * len(pending) + [slots[i] for i in existing]
+    for _ in pending:
+        i = int(best.argmax())
+        if best[i] >= ALIKE:
+            distances = np.abs(xy - xy[assigned[near[i]]])
+            distances[~vacant] = np.inf
+            slot = int(distances.argmin())
+        else:
+            i = int(np.argmax(best > -np.inf))
+            slot = int(vacant.argmax())
+        assigned[i] = slot
+        vacant[slot] = False
+        best[i] = -np.inf
+        scores = np.einsum("ij,j->i", m[: len(pending)], m[i])
+        improved = (best != -np.inf) & (scores > best)
+        near[improved] = i
+        best[improved] = scores[improved]
+    return dict(zip(pending, assigned)) | dict(zip(blank, np.flatnonzero(vacant).tolist()))
+
+
+class Graph:
+    def __init__(self, db, index):
+        self.db = db
+        self.index = index
+        self.lock = threading.Lock()
+        self.vectors = {}
+        self.known = None
+        self.pairs = []
+
+    def nodes(self, all_folders=False):
+        return self.db.rows(
+            """SELECT d.doc_id,d.title,d.format,d.pages,d.status,d.purge_at,d.folder_id,
+            d.revision,d.content,d.relative_path,d.slot,d.ring,
+            EXISTS(SELECT 1 FROM chunks c WHERE c.doc_id=d.doc_id AND
+                   c.version=(SELECT version FROM versions WHERE state='active')) has_chunks,
+            (SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id) sections
+            FROM documents d JOIN folders f ON f.id=d.folder_id WHERE f.enabled=1 OR ?
+            ORDER BY d.updated_at DESC,d.doc_id""",
+            (all_folders,),
+        )
+
+    def vector(self, collection, args, count):
+        import numpy as np
+
+        # Positions start at zero. Sample across the entire document without
+        # bringing a large book's complete list of chunk IDs into Python.
+        step = math.ceil(count / SAMPLES)
+        ids = [
+            r["chunk_id"]
+            for r in self.db.rows(
+                """SELECT chunk_id FROM chunks WHERE version=? AND doc_id=? AND revision=?
+                   AND position % ?=0 ORDER BY position LIMIT ?""",
+                (*args, step, SAMPLES),
+            )
+        ]
+        if not ids:
+            return None
+        found = collection.get(ids=ids, include=["embeddings"])["embeddings"]
+        if found is None or len(found) != len(ids):
+            # Never cache a partial average. The next repair can restore missing IDs.
+            self.index.suspect = True
+            return None
+        mean = np.asarray(found, dtype="float32").mean(0)
+        return mean / max(float(np.linalg.norm(mean)), 1e-9)
+
+    def load(self, rows, version, budget):
+        """The graph lock protects the cache. Never hold the catalog lock while reading Chroma."""
+        from chromadb.errors import ChromaError
+
+        current = {
+            d["doc_id"]: (version, d["revision"])
+            for d in rows
+            if d["revision"] or d["status"] == "ready"
+        }
+        # A deferred chunk still has text. Repair can add embeddings without
+        # changing the document revision, so only the catalogue can confirm blanks.
+        self.vectors = {
+            k: v for k, v in self.vectors.items() if current.get(k) == v[0] and v[1] is not None
+        }
+        for doc in rows:
+            key = doc["doc_id"]
+            if key in current and not doc["has_chunks"]:
+                self.vectors[key] = (current[key], None)
+        deadline = time.monotonic() + budget
+        collection = None
+        try:
+            for doc in rows:
+                key = doc["doc_id"]
+                if key not in current or key in self.vectors:
+                    continue
+                if time.monotonic() > deadline:
+                    return False
+                args = (version, key, doc["revision"])
+                count = self.db.count("chunks", "version=? AND doc_id=? AND revision=?", args)
+                if not count:
+                    continue
+                if collection is None:
+                    collection = self.index.collection(version)
+                vector = self.vector(collection, args, count)
+                if vector is not None:
+                    self.vectors[key] = (current[key], vector)
+        except (ChromaError, Problem, OSError, RuntimeError, ValueError, TypeError):
+            # The links are optional. The nodes and reader work without them.
+            return True
+        return True
+
+    def positions(self, rows, version, complete, reset=False):
+        groups = defaultdict(list)
+        for row in rows:
+            if reset and row["status"] in ("ready", "deleted"):
+                row["slot"] = None
+            groups[row["folder_id"]].append(row)
+        changes = []
+        for group in groups.values():
+            usable = {}
+            if version:
+                usable = {
+                    d["doc_id"]: self.vectors[d["doc_id"]][1]
+                    for d in group
+                    if self.vectors.get(d["doc_id"], (0, None))[1] is not None
+                }
+            # Do not let the timing of successive cold-cache requests decide the first arrangement.
+            if not complete and any(d["revision"] and d["doc_id"] not in self.vectors for d in group):
+                continue
+            eligible = [
+                d
+                for d in group
+                if d["slot"] is not None
+                or (
+                    d["status"] in ("ready", "deleted") and (not version or d["doc_id"] in self.vectors)
+                )
+            ]
+            if not any(d["slot"] is None for d in eligible):
+                continue
+            new = place(eligible, usable)
+            for d in eligible:
+                if d["doc_id"] in new:
+                    d["slot"] = new[d["doc_id"]]
+                    changes.append(d)
+        if changes:
+            with self.db.transaction() as db:
+                if reset:
+                    # Keep occupied slots of documents still being processed.
+                    db.executemany("UPDATE documents SET slot=NULL WHERE doc_id=:doc_id", changes)
+                db.executemany(
+                    """UPDATE documents SET slot=:slot WHERE doc_id=:doc_id AND folder_id=:folder_id
+                       AND slot IS NULL""",
+                    changes,
+                )
+        return len(changes)
+
+    def arrange(self):
+        with self.lock:
+            with self.db.lock:
+                rows = self.nodes(all_folders=True)
+                active = self.db.active()
+            version = active and active["version"]
+            if version:
+                self.load(rows, version, math.inf)
+                if any(d["revision"] and d["doc_id"] not in self.vectors for d in rows):
+                    raise Problem("文档向量尚不可用，请稍后再重新安排。", 503)
+            return {"documents": self.positions(rows, version, True, reset=True)}
+
+    def snapshot(self, budget=1.0):
+        with self.lock:
+            with self.db.lock:
+                rows = self.nodes()
+                folders = self.db.rows(
+                    """SELECT f.id,f.name,count(d.doc_id) documents FROM folders f
+                       LEFT JOIN documents d ON d.folder_id=f.id WHERE f.enabled=1 GROUP BY f.id ORDER BY f.name"""
+                )
+                active = self.db.active()
+            version = active and active["version"]
+            complete = not version or self.load(rows, version, budget)
+            self.positions(rows, version, complete)
+            nodes = rows[:DOCUMENTS]
+            usable = []
+            for row in nodes:
+                key = row["doc_id"]
+                if row["status"] not in ("ready", "deleted", "failed"):
+                    row["status"] = "processing"
+                if version and self.vectors.get(key, (0, None))[1] is not None:
+                    usable.append(key)
+                row["ring"] = json.loads(row["ring"] or "[]")
+                for field in ("revision", "content", "relative_path", "has_chunks"):
+                    del row[field]
+            known = [(i, self.vectors[i][0]) for i in usable]
+            if known != self.known:
+                pairs = alike([self.vectors[i][1] for i in usable])
+                self.pairs = [[usable[a], usable[b], score] for a, b, score in pairs]
+                self.known = known
+            return {
+                "folders": folders,
+                "documents": nodes,
+                "total": len(rows),
+                "links": self.pairs,
+                "links_complete": complete,
+            }

@@ -1,0 +1,448 @@
+"""GGUF metadata, private llama-server processes and checked HTTP inference."""
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import psutil
+import requests
+
+from .catalog import encode, uid
+from .config import Problem, atomic
+
+
+def digest(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()[:32]
+
+
+def gguf(path):
+    # Skip tokenizer arrays and tensors without mapping multi-GB weights into memory.
+    stat = path.stat()
+    with path.open("rb") as stream:
+
+        def number(fmt):
+            return struct.unpack("<" + fmt, stream.read(struct.calcsize("<" + fmt)))[0]
+
+        def string(skip=False):
+            n = number("Q")
+            if n > stat.st_size - stream.tell():
+                raise ValueError
+            if skip:
+                stream.seek(n, 1)
+                return
+            if n > 1048576:
+                raise ValueError
+            return stream.read(n).decode("utf-8", "replace")
+
+        formats = {
+            0: "B",
+            1: "b",
+            2: "H",
+            3: "h",
+            4: "I",
+            5: "i",
+            6: "f",
+            7: "?",
+            10: "Q",
+            11: "q",
+            12: "d",
+        }
+        if stream.read(4) != b"GGUF" or number("I") not in (2, 3):
+            raise ValueError
+        tensors = number("Q")
+        fields = number("Q")
+        if tensors > 1_000_000 or fields > 100_000:
+            raise ValueError
+        meta = {}
+        for _ in range(fields):
+            key = string()
+            kind = number("I")
+            if kind == 9:
+                item, n = number("I"), number("Q")
+                if n > 16_000_000:
+                    raise ValueError
+                if item == 8:
+                    for _ in range(n):
+                        string(True)
+                elif item in formats:
+                    stream.seek(n * struct.calcsize("<" + formats[item]), 1)
+                else:
+                    raise ValueError
+            elif kind == 8:
+                meta[key] = string()
+            elif kind in formats:
+                meta[key] = number(formats[kind])
+            else:
+                raise ValueError
+        params = 0
+        for _ in range(tensors):
+            string(True)
+            dims = number("I")
+            if dims > 8:
+                raise ValueError
+            params += math.prod(number("Q") for _ in range(dims))
+            stream.seek(12, 1)
+    arch = meta.get("general.architecture", "")
+    pooling = {0: "none", 1: "mean", 2: "cls", 3: "last", 4: "rank"}.get(
+        meta.get(arch + ".pooling_type")
+    )
+    name = path.stem
+    hint = (name + " " + str(meta.get("general.name", ""))).lower()
+    role = "other"
+    if "rerank" in hint or pooling == "rank":
+        role = "reranker"
+    elif re.search(r"embed|bge|e5-|bert|nomic", hint) or pooling in {"mean", "cls", "last"}:
+        role = "embedding"
+    quant = re.search(r"(?:^|[-.])((?:I?Q\d|F16|BF16|F32)[_A-Z0-9]*)$", name.upper())
+    return {
+        "model_id": digest([str(path), stat.st_size, stat.st_mtime_ns]),
+        "name": name,
+        "path": str(path),
+        "size_bytes": stat.st_size,
+        "role": role,
+        "architecture": arch or None,
+        "n_params": params,
+        "n_ctx_train": meta.get(arch + ".context_length"),
+        "n_embd": meta.get(arch + ".embedding_length"),
+        "quantization": quant[1] if quant else None,
+        "pooling": pooling,
+    }
+
+
+def find_server(settings):
+    value = settings.cfg.models.llama_server_path or shutil.which("llama-server")
+    if not value:
+        return None
+    path = Path(value)
+    # Only a native executable is supported. Windows may implicitly shell out for batch files.
+    if path.name.lower() not in ("llama-server", "llama-server.exe") or not path.is_file():
+        return None
+    return str(path.absolute())
+
+
+def cleanup(data):
+    for file in data.glob("llama-*.pid"):
+        try:
+            record = json.loads(file.read_text("utf-8"))
+            child = psutil.Process(record["pid"])
+            args = record["args"]
+            if (
+                record["time"] == child.create_time()
+                and args == child.cmdline()
+                and record["alias"].startswith("rag-")
+                and record["alias"] in args
+                and Path(args[0]).name.lower() in {"llama-server", "llama-server.exe"}
+                and not psutil.pid_exists(record["parent"])
+            ):
+                child.terminate()
+                try:
+                    child.wait(5)
+                except psutil.TimeoutExpired:
+                    child.kill()
+            elif psutil.pid_exists(record["parent"]):
+                continue
+        except (psutil.NoSuchProcess, ValueError, KeyError, TypeError):
+            pass
+        except psutil.AccessDenied:
+            continue
+        file.unlink(missing_ok=True)
+
+
+def prefix(name):
+    key = name.lower()
+    if "qwen3" in key and "embed" in key:
+        return "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+    if "bge-" in key and "-en" in key:
+        return "Represent this sentence for searching relevant passages: "
+    if "bge-" in key and "-zh" in key:
+        return "为这个句子生成表示以用于检索相关文章："
+    if "e5-" in key:
+        return "query: "
+    return ""
+
+
+class Client:
+    def __init__(self, settings, spec):
+        self.spec = spec
+        self.settings = settings
+        self.role = spec["role"]
+        self.remote = getattr(settings.cfg, self.role)
+        self.name = spec["name"]
+        self.model = self.name
+        self.endpoint = spec.get("endpoint", "").removesuffix("/v1")
+        self.process = None
+        self.stopping = False
+        self.pidfile = None
+        self.profile = None
+        self.byte_count = False
+        self.down = None
+        self.session = requests.Session()
+        self.session.trust_env = False
+        if (
+            self.remote.api_key
+            and self.endpoint
+            and self.endpoint == self.remote.endpoint.removesuffix("/v1")
+        ):
+            self.session.headers["Authorization"] = "Bearer " + self.remote.api_key
+
+    def launch(self, job):
+        if self.spec["runtime"] == "managed":
+            server = find_server(self.settings)
+            if not server:
+                raise Problem("未找到 llama-server，请安装 llama.cpp 并在模型设置指定程序路径。")
+            path = Path(self.spec["path"])
+            if not path.is_file() or gguf(path)["model_id"] != self.spec["model_id"]:
+                raise Problem("模型文件已移动或变更，请重新选择。")
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            self.endpoint = f"http://127.0.0.1:{port}"
+            self.model = "rag-" + uid()
+            context = self.spec["n_ctx"]
+            parallel = self.spec["parallel"]
+            if context // parallel < 64:
+                raise Problem("每个并发槽至少需要 64 tokens，请增大上下文或减少并发数。")
+            args = [
+                server,
+                "--model",
+                str(path),
+                "--alias",
+                self.model,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--ctx-size",
+                str(context),
+                "--parallel",
+                str(parallel),
+                "--gpu-layers",
+                str(self.spec["n_gpu_layers"]),
+                "--batch-size",
+                str(context),
+                "--ubatch-size",
+                str(context // parallel),
+                "--reranking" if self.role == "reranker" else "--embedding",
+            ]
+            data = self.settings.data
+            self.pidfile = data / ("llama-" + self.model + ".pid")
+            logfile = data / (self.role + ".log")
+            if logfile.exists() and logfile.stat().st_size > 16 * 1024 * 1024:
+                logfile = logfile.with_name(self.role + "-" + str(port) + ".log")
+            with logfile.open("ab") as log:
+                self.process = subprocess.Popen(
+                    args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
+                )
+            atomic(
+                self.pidfile,
+                encode(
+                    {
+                        "pid": self.process.pid,
+                        "time": psutil.Process(self.process.pid).create_time(),
+                        "args": args,
+                        "alias": self.model,
+                        "parent": os.getpid(),
+                    }
+                ),
+            )
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
+                job.check()
+                if self.process.poll() is not None:
+                    raise Problem("模型进程退出，请检查内存、GGUF 和模型日志。", 503)
+                try:
+                    if self.session.get(self.endpoint + "/health", timeout=1).ok:
+                        break
+                except requests.RequestException:
+                    pass
+                time.sleep(0.2)
+            else:
+                raise Problem("模型加载超时，请降低上下文长度或检查显存。", 503)
+        elif self.ping()["status"] == "offline":
+            raise Problem("无法连接外部模型，请检查服务地址和运行状态。", 503)
+        job("检测模型")
+        self.profile = self.probe(job)
+        return self
+
+    def ping(self, timeout=4):
+        started = time.monotonic()
+        result = {"status": "offline", "http_status": None, "latency_ms": None}
+        try:
+            response = self.session.get(
+                self.endpoint + "/v1/models", timeout=timeout, allow_redirects=False
+            )
+        except requests.RequestException:
+            return result
+        # Not every compatible service lists its models, but it does answer.
+        return {
+            "status": "online"
+            if response.ok
+            else "offline"
+            if response.status_code in (502, 503, 504)
+            else "error",
+            "http_status": response.status_code,
+            "latency_ms": round((time.monotonic() - started) * 1000, 1),
+        }
+
+    def terminate(self):
+        # Shutdown interrupts inference first and joins workers before close().
+        # A second SIGTERM can interrupt the model's own shutdown handler.
+        if self.process and self.process.poll() is None and not self.stopping:
+            self.stopping = True
+            self.process.terminate()
+
+    def close(self):
+        if self.process:
+            self.terminate()
+            try:
+                self.process.wait(8)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        if self.pidfile:
+            self.pidfile.unlink(missing_ok=True)
+        self.session.close()
+
+    def post(self, path, payload):
+        try:
+            response = self.session.post(
+                self.endpoint + path,
+                json=payload,
+                timeout=self.remote.timeout_seconds,
+                allow_redirects=False,
+            )
+            if not 200 <= response.status_code < 300:
+                raise Problem(
+                    f"模型请求失败（HTTP {response.status_code}），请检查模型和输入长度。", 503
+                )
+            return response.json()
+        except (requests.RequestException, ValueError):
+            raise Problem("无法连接模型或响应无效，请检查模型地址、权限和运行状态。", 503) from None
+
+    def count(self, text):
+        if self.byte_count:
+            return len(text.encode("utf-8")) + 2
+        return len(self.post("/tokenize", {"content": text, "add_special": True})["tokens"])
+
+    def embed(self, texts, query=False):
+        if query:
+            instruction = self.remote.query_prefix
+            if instruction is None:
+                instruction = prefix(self.name)
+            texts = [instruction + text for text in texts]
+        data = self.post("/v1/embeddings", {"model": self.model, "input": texts})
+        rows = sorted(data["data"], key=lambda x: x["index"])
+        vectors = [r["embedding"] for r in rows]
+        dim = self.profile["n_embd"] if self.profile else len(vectors[0]) if vectors else 0
+        if [r["index"] for r in rows] != list(range(len(texts))) or any(
+            len(v) != dim or not any(v) or not all(math.isfinite(x) for x in v) for v in vectors
+        ):
+            raise Problem("向量缺失、维度不一致或数值异常，请检查模型。", 503)
+        return vectors
+
+    def rank(self, query, texts):
+        rows = self.post("/v1/rerank", {"model": self.model, "query": query, "documents": texts})[
+            "results"
+        ]
+        scores = {row["index"]: float(row["relevance_score"]) for row in rows}
+        if set(scores) != set(range(len(texts))) or not all(math.isfinite(x) for x in scores.values()):
+            raise Problem("重排结果不完整，请检查重排模型。", 503)
+        return scores
+
+    def probe(self, job):
+        started = time.monotonic()
+        query = "What is the capital of France?"
+        docs = ["Paris is the capital of France.", "A banana is a yellow fruit."]
+        checks = []
+        dim = self.spec.get("n_embd")
+        if self.role == "embedding":
+            left, right = self.embed(docs)
+            dim = len(left)
+            vector = self.embed([query], True)[0]
+
+            def similarity(v):
+                return sum(a * b for a, b in zip(vector, v)) / (math.hypot(*vector) * math.hypot(*v))
+
+            if len(vector) != dim or similarity(left) <= similarity(right):
+                raise Problem("向量相似度测试未通过，请检查向量模型和查询前缀。")
+            checks.append(
+                {"name": "向量与相似度", "ok": True, "detail": f"{dim} 维，数值正常，相关文本更接近"}
+            )
+        else:
+            scores = self.rank(query, docs)
+            if scores[0] <= scores[1]:
+                raise Problem("重排顺序测试未通过，请检查模型是否支持重排。")
+            checks.append({"name": "重排顺序", "ok": True, "detail": "相关文本排名靠前"})
+        try:
+            self.count("a")
+        except (Problem, KeyError):
+            if self.spec["runtime"] == "managed":
+                raise
+            self.byte_count = True
+            checks.append(
+                {"name": "分词器", "ok": False, "detail": "接口无 /tokenize，按 UTF-8 字节保守计数。"}
+            )
+        ctx = self.spec.get("n_ctx")
+        ceiling = min(
+            (ctx or 4096) // self.spec.get("parallel", 1), self.spec.get("n_ctx_train") or 65536
+        )
+        # A successful request is the upper bound we advertise. Include separators and
+        # special tokens by measuring the actual server input rather than assuming ctx.
+        low, high, best = 1, ceiling, 0
+        while low <= high:
+            job.check()
+            n = high if best == 0 and high == ceiling and low == 1 else (low + high) // 2
+            sample = " a" * n
+            size = self.count(sample)
+            if size > ceiling:
+                high = n - 1
+                continue
+            try:
+                if self.role == "embedding":
+                    self.embed([sample])
+                else:
+                    self.rank("test", [sample])
+            except Problem:
+                high = n - 1
+            else:
+                best = max(best, size)
+                low = n + 1
+                if ceiling - best < 8:
+                    break
+        if best < 16:
+            raise Problem("可用上下文太短，请增加上下文或减少并发数。")
+        checks.append({"name": "输入长度", "ok": True, "detail": f"实际请求通过 {best} tokens"})
+        return {
+            k: self.spec.get(k)
+            for k in (
+                "name",
+                "runtime",
+                "architecture",
+                "n_ctx_train",
+                "n_ctx",
+                "n_params",
+                "size_bytes",
+                "quantization",
+                "pooling",
+            )
+        } | {
+            "max_input_tokens": best,
+            "n_embd": dim,
+            "latency_ms": round((time.monotonic() - started) * 1000, 1),
+            "checks": checks,
+            "detected_at": time.time(),
+        }
+
+
+if __name__ == "__main__":
+    # Used by the supervisor after a forced stop, which skips the normal cleanup.
+    cleanup(Path(sys.argv[1]))

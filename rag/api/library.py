@@ -1,0 +1,268 @@
+import datetime
+import html
+import json
+import re
+from pathlib import Path
+from typing import Annotated, Literal
+
+import pymupdf
+from fastapi import APIRouter, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field, field_validator
+
+from ..config import Problem
+from ..indexing import change_time, signature
+from ..parsing import content_hash
+from ..pdf import PDF_LOCK, render
+from ..retrieval import search
+
+Limit = Annotated[int, Query(ge=1, le=500)]
+Offset = Annotated[int, Query(ge=0)]
+DOC = "/api/v1/library/documents"
+DETAIL = DOC + "/{doc_id}"
+SECTION = DETAIL + "/sections/{section_id}"
+
+
+class Search(BaseModel):
+    query: str = Field(min_length=1, max_length=1024)
+    top_k: int = Field(10, ge=1, le=50)
+    folder_id: str | None = None
+
+    @field_validator("query")
+    @classmethod
+    def nonempty(cls, v):
+        if not v.strip():
+            raise ValueError
+        return v
+
+
+def documents(
+    db, folder=None, q="", sort="recent", limit=50, offset=0, doc_id=None, manager=False, status=None
+):
+    where = """ FROM documents d JOIN folders f ON d.folder_id=f.id WHERE (? OR f.enabled=1)
+        AND (? IS NULL OR f.id=?) AND (? IS NULL OR d.doc_id=?) AND (? IS NULL OR d.status=?)
+        AND (instr(lower(d.relative_path),lower(?)) OR instr(lower(d.title),lower(?)))"""
+    args = (manager, folder, folder, doc_id, doc_id, status, status, q, q)
+    sql = """SELECT d.doc_id,d.title,d.format,d.relative_path,d.pages,d.added_at,d.updated_at,d.status,
+        d.deleted_at,d.purge_at,f.name,f.id,(SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id) sections"""
+    if manager:
+        sql += ",d.engine,d.error,(SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id AND c.version=?) chunks"
+    order = "d.title COLLATE NOCASE" if sort == "title" else "d.updated_at DESC"
+    rows = db.rows(
+        sql + where + f" ORDER BY {order},d.doc_id LIMIT ? OFFSET ?",
+        ([db.version()] if manager else []) + [*args, limit, offset],
+    )
+    for row in rows:
+        row["folder"] = {"id": row.pop("id"), "name": row.pop("name")}
+        if not manager and row["status"] not in ("ready", "deleted", "failed"):
+            row["status"] = "processing"
+    return {"items": rows, "total": db.one("SELECT count(*) n" + where, args)["n"]}
+
+
+def display(text, kind, fmt):
+    """Markdown for the reader. Stored text stays exactly as it was in the source."""
+    if kind == "code" and not text.startswith(("```", "~~~")):
+        # The fence must be longer than any run of backticks inside the code.
+        fence = "`" * max(3, 1 + max(map(len, re.findall("`+", text)), default=0))
+        return f"{fence}\n{text}\n{fence}"
+    # Authored Markdown may contain markup. In every other format angle brackets
+    # are literal characters, except the line breaks we generate inside cells.
+    if fmt in ("md", "ipynb") or kind in ("code", "formula", "image"):
+        return text
+    text = html.escape(text, quote=False)
+    if kind == "list":
+        text = re.sub(r"^[•▪●]\s*", "- ", text)
+    return text.replace("&lt;br&gt;", "<br>") if kind == "table" else text
+
+
+def original(doc):
+    root = Path(doc["root"])
+    file = root / doc["relative_path"]
+    if (
+        doc["deleted_at"]
+        or not file.is_relative_to(root)
+        or file.resolve() != file
+        or not file.is_file()
+    ):
+        return None
+    return file
+
+
+def verify_page_source(file, doc):
+    # The reader may still have the last published text while a replacement is
+    # waiting for a manual scan. Check the content if the change marker is uncertain.
+    changed = change_time(file)
+    if signature(file) != doc["signature"] or (
+        (changed is None or changed != doc["changed"]) and content_hash(file) != doc["content"]
+    ):
+        raise Problem("文件内容已更新，请重新扫描。", 409)
+
+
+def router(s):
+    api = APIRouter()
+    db = s.db
+
+    def get(doc_id):
+        doc = s.watch.document(doc_id)
+        if not db.count("folders", "id=? AND enabled=1", (doc["folder_id"],)):
+            raise Problem("找不到该文档。", 404)
+        return doc
+
+    @api.get("/api/v1/library/home")
+    def home():
+        today = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        folders = db.rows(
+            """SELECT f.id,f.name,count(d.doc_id) documents,coalesce(sum(d.added_at>=?),0) added_today,
+                      max(d.updated_at) updated_at FROM folders f LEFT JOIN documents d ON d.folder_id=f.id
+                      WHERE f.enabled=1 GROUP BY f.id ORDER BY f.name""",
+            (today,),
+        )
+        totals = db.one(
+            """SELECT count(*) documents,coalesce(sum((SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id)),0) sections,
+          coalesce(sum((SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id AND version=?)),0) chunks
+          FROM documents d JOIN folders f ON f.id=d.folder_id WHERE f.enabled=1""",
+            (db.version(),),
+        )
+        return {
+            "folders": folders,
+            "recent": documents(db, limit=8)["items"],
+            "totals": totals,
+            "index_ready": bool(db.active()),
+        }
+
+    @api.get("/api/v1/library/graph")
+    def graph():
+        return JSONResponse(s.graph.snapshot())
+
+    @api.get(DOC)
+    def listing(
+        folder: str | None = None,
+        q: str = "",
+        sort: Literal["title", "recent"] = "recent",
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ):
+        return documents(db, folder, q, sort, limit, offset)
+
+    @api.get(DETAIL)
+    def detail(doc_id: str, request: Request):
+        doc = get(doc_id)
+        outline = db.rows(
+            """SELECT section_id,title,level,parent_id,page_start,page_end,synthetic,size
+                          FROM sections WHERE doc_id=? ORDER BY position""",
+            (doc_id,),
+        )
+        for row in outline:
+            row["synthetic"] = bool(row["synthetic"])
+        return documents(db, doc_id=doc_id)["items"][0] | {
+            "outline": outline,
+            "has_page_images": bool(doc["pages"]),
+            # Downloads need a login. Do not offer a link that only leads to an error.
+            "has_original": request.state.role == "admin" and bool(original(doc)),
+        }
+
+    @api.get(SECTION)
+    def section(doc_id: str, section_id: str):
+        doc = get(doc_id)
+        row = db.one(
+            """SELECT section_id,title,path,page_start,page_end,synthetic,position FROM sections
+                      WHERE doc_id=? AND section_id=?""",
+            (doc_id, section_id),
+            True,
+        )
+        position = row.pop("position")
+        row["path"] = json.loads(row["path"])
+        row["synthetic"] = bool(row["synthetic"])
+        blocks = db.rows(
+            """SELECT b.block_id,b.type,b.markdown,b.page,m.attributes FROM blocks b
+               LEFT JOIN block_meta m ON m.block_id=b.block_id WHERE b.section_id=? ORDER BY b.position""",
+            (section_id,),
+        )
+        links = {}
+        for c in db.rows(
+            """SELECT chunk_id,block_ids,page_start FROM chunks
+               WHERE version=? AND section_id=? ORDER BY position""",
+            (db.version(), section_id),
+        ):
+            for id in json.loads(c["block_ids"]):
+                links.setdefault(id, {})[c["chunk_id"]] = c["page_start"]
+        for b in blocks:
+            pages = links.get(b["block_id"], {})
+            b["chunk_ids"] = list(pages)
+            attrs = b.pop("attributes")
+            if b["type"] == "table" and attrs:
+                row_pages = json.loads(attrs).get("row_pages")
+                if row_pages and row_pages[0] != row_pages[-1]:
+                    b.update(row_pages=row_pages, chunk_pages=pages)
+            b["markdown"] = display(b["markdown"], b["type"], doc["format"])
+            if b["type"] == "image":
+                b["markdown"] = b["markdown"].replace("](assets/", f"]({DOC}/{doc_id}/assets/")
+        row["blocks"] = blocks
+        for name, delta in (("prev", -1), ("next", 1)):
+            row[name] = db.one(
+                "SELECT section_id,title FROM sections WHERE doc_id=? AND position=?",
+                (doc_id, position + delta),
+            )
+        return row
+
+    @api.get(SECTION + "/related")
+    def related(doc_id: str, section_id: str, limit: Limit = 5):
+        get(doc_id)
+        row = db.one(
+            "SELECT title FROM sections WHERE doc_id=? AND section_id=?", (doc_id, section_id), True
+        )
+        items = {}
+        if db.active() and s.models.use("embedding"):
+            result = search(s, row["title"][:500], min(50, limit * 3), record=False)
+            if result["mode"] != "hybrid":
+                return {"items": []}
+            for r in result["items"]:
+                if r["section_id"] != section_id:
+                    items.setdefault(
+                        r["section_id"],
+                        {k: r[k] for k in ("doc_id", "doc_title", "section_id", "title", "page_start")},
+                    )
+        return {"items": list(items.values())[:limit]}
+
+    @api.get(DETAIL + "/pages/{n}")
+    def page(doc_id: str, n: int, width: int = Query(1000, ge=200, le=2000)):
+        doc = get(doc_id)
+        if not doc["pages"] or not 1 <= n <= doc["pages"]:
+            raise Problem("找不到该页。", 404)
+        file = original(doc)
+        if not file:
+            raise Problem("原文件不可用，请查看已解析正文。", 404)
+        try:
+            verify_page_source(file, doc)
+            with PDF_LOCK, pymupdf.open(file) as book:
+                if len(book) < n:
+                    raise Problem("文件内容已更新，请重新扫描。", 409)
+                image = render(book[n - 1], width)
+            # The path can change while waiting for the PDF lock or rendering the image.
+            verify_page_source(file, doc)
+        except OSError:
+            raise Problem("原文件不可用，请查看已解析正文。", 404) from None
+        return Response(image, media_type="image/png")
+
+    @api.get(DETAIL + "/assets/{name}")
+    def asset(doc_id: str, name: str):
+        doc = get(doc_id)
+        if not doc["cache"] or not re.fullmatch(r"page-\d+-\d+\.(?:png|jpg|jpeg|webp)", name):
+            raise Problem("图片不存在。", 404)
+        path = s.settings.data / "parsed" / doc["cache"] / "assets" / name
+        if not path.is_file() or path.resolve() != path:
+            raise Problem("图片不存在。", 404)
+        return FileResponse(path)
+
+    @api.get(DETAIL + "/original")
+    def download(doc_id: str):
+        file = original(get(doc_id))
+        if not file:
+            raise Problem("找不到原始文件。", 404)
+        return FileResponse(file, filename=file.name, media_type="application/octet-stream")
+
+    @api.post("/api/v1/search")
+    def query(body: Search):
+        return search(s, body.query, body.top_k, body.folder_id)
+
+    return api

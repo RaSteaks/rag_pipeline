@@ -1,0 +1,161 @@
+"""SQLite is the publication boundary for both lexical and vector search."""
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+
+from .config import Problem
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS folders(
+ id TEXT PRIMARY KEY,path TEXT UNIQUE,name TEXT,enabled INTEGER,recursive INTEGER,auto_index INTEGER,
+ weight REAL,file_types TEXT,status TEXT DEFAULT 'ok',last_scan_at REAL);
+CREATE TABLE IF NOT EXISTS documents(
+ doc_id TEXT PRIMARY KEY,folder_id TEXT REFERENCES folders ON DELETE CASCADE,relative_path TEXT,
+ title TEXT,format TEXT,added_at REAL,updated_at REAL,status TEXT,error TEXT,engine TEXT,pages INTEGER,
+ deleted_at REAL,purge_at REAL,signature TEXT,changed INTEGER,content TEXT,cache TEXT,revision TEXT,
+ slot INTEGER,ring TEXT,retries INTEGER DEFAULT 0,
+ retry_at REAL DEFAULT 0, UNIQUE(folder_id,relative_path));
+CREATE TABLE IF NOT EXISTS sections(
+ section_id TEXT PRIMARY KEY,doc_id TEXT REFERENCES documents ON DELETE CASCADE,position INTEGER,
+ title TEXT,level INTEGER,parent_id TEXT,path TEXT,page_start INTEGER,page_end INTEGER,synthetic INTEGER,
+ size INTEGER);
+CREATE INDEX IF NOT EXISTS outline ON sections(doc_id,position);
+CREATE TABLE IF NOT EXISTS blocks(
+ block_id TEXT PRIMARY KEY,section_id TEXT REFERENCES sections ON DELETE CASCADE,
+ position INTEGER,type TEXT,markdown TEXT,page INTEGER);
+CREATE TABLE IF NOT EXISTS block_meta(
+ block_id TEXT PRIMARY KEY REFERENCES blocks ON DELETE CASCADE,attributes TEXT);
+CREATE INDEX IF NOT EXISTS ordered_blocks ON blocks(section_id,position);
+CREATE TABLE IF NOT EXISTS versions(
+ version TEXT PRIMARY KEY,state TEXT,model_name TEXT,dimension INTEGER,target_tokens INTEGER,
+ created_at REAL,activated_at REAL,spec TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active ON versions(state) WHERE state='active';
+CREATE TABLE IF NOT EXISTS chunks(
+ chunk_id TEXT PRIMARY KEY,version TEXT,doc_id TEXT REFERENCES documents ON DELETE CASCADE,
+ revision TEXT,section_id TEXT,block_ids TEXT,page_start INTEGER,position INTEGER,text TEXT,body TEXT,tokens INTEGER);
+CREATE INDEX IF NOT EXISTS catalogue ON chunks(version,doc_id,revision);
+CREATE INDEX IF NOT EXISTS links ON chunks(section_id,version);
+CREATE VIRTUAL TABLE IF NOT EXISTS keywords USING fts5(terms,tokenize="unicode61 tokenchars '._>-'");
+CREATE TRIGGER IF NOT EXISTS remove_terms AFTER DELETE ON chunks BEGIN
+ DELETE FROM keywords WHERE rowid=old.rowid; END;
+CREATE TABLE IF NOT EXISTS jobs(
+ job_id TEXT PRIMARY KEY,kind TEXT,title TEXT,state TEXT,stage TEXT,done INTEGER DEFAULT 0,total INTEGER,
+ current TEXT,error TEXT,result TEXT,created_at REAL,started_at REAL,finished_at REAL,payload TEXT);
+CREATE TABLE IF NOT EXISTS profiles(role TEXT PRIMARY KEY,spec TEXT,profile TEXT);
+CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY,query TEXT,count INTEGER,latency_ms REAL,created_at REAL);
+CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY,expires REAL,account TEXT);
+CREATE TABLE IF NOT EXISTS uploads(
+ upload_id TEXT PRIMARY KEY,name TEXT,size INTEGER,content TEXT,created_at REAL);
+CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,ts REAL,level TEXT,logger TEXT,message TEXT);
+"""
+
+
+def uid():
+    return uuid.uuid4().hex
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def section_ring(outline):
+    """Fold body lengths up the preorder tree, preserving source order for the reader."""
+    by_id = {s["section_id"]: s for s in outline}
+    for s in reversed(outline):
+        if s["parent_id"]:
+            by_id[s["parent_id"]]["size"] += s["size"]
+    roots = [s for s in outline if not s["parent_id"]]
+    if len(roots) == 1:
+        roots = [s for s in outline if s["parent_id"] == roots[0]["section_id"]]
+    return [s["size"] for s in roots] if 2 <= len(roots) <= 24 else []
+
+
+class Catalog:
+    def __init__(self, data):
+        self.lock = threading.RLock()
+        self.conn = sqlite3.connect(data / "catalog.sqlite", check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA)
+        # CREATE TABLE IF NOT EXISTS leaves the tables of an earlier build as they were.
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(documents)")}
+        for name, kind in (
+            ("changed", "INTEGER"),
+            ("content", "TEXT"),
+            ("slot", "INTEGER"),
+            ("ring", "TEXT"),
+        ):
+            if name not in columns:
+                self.conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {kind}")
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS places ON documents(folder_id,slot)")
+        if not any(row["name"] == "size" for row in self.conn.execute("PRAGMA table_info(sections)")):
+            self.conn.execute("ALTER TABLE sections ADD COLUMN size INTEGER")
+        # NULL is also the restart marker if a migration is interrupted midway.
+        for doc in self.rows("SELECT doc_id FROM documents WHERE ring IS NULL"):
+            outline = self.rows(
+                """SELECT s.section_id,s.parent_id,coalesce((SELECT sum(length(b.markdown))
+                   FROM blocks b WHERE b.section_id=s.section_id AND b.type<>'heading'),0) size
+                   FROM sections s WHERE doc_id=? ORDER BY position""",
+                (doc["doc_id"],),
+            )
+            ring = section_ring(outline)
+            with self.transaction() as db:
+                db.executemany("UPDATE sections SET size=:size WHERE section_id=:section_id", outline)
+                db.execute("UPDATE documents SET ring=? WHERE doc_id=?", (encode(ring), doc["doc_id"]))
+        self.write(
+            "UPDATE jobs SET state='cancelled',finished_at=?,error='服务已重启，请重试任务。' WHERE state IN ('queued','running')",
+            (time.time(),),
+        )
+        self.write("UPDATE versions SET state='failed' WHERE state='building'")
+        self.write(
+            "UPDATE documents SET status='queued' WHERE status IN ('parsing','chunking','embedding')"
+        )
+        self.write("UPDATE folders SET status='ok' WHERE status='scanning'")
+
+    @contextmanager
+    def transaction(self):
+        # Never hold this lock across model calls, parsing, or Chroma operations.
+        with self.lock, self.conn:
+            yield self.conn
+
+    def write(self, sql, args=()):
+        with self.transaction() as db:
+            return db.execute(sql, args).rowcount
+
+    def rows(self, sql, args=()):
+        with self.lock:
+            return [dict(r) for r in self.conn.execute(sql, args)]
+
+    def one(self, sql, args=(), required=False):
+        with self.lock:
+            row = self.conn.execute(sql, args).fetchone()
+            if row is None and required:
+                raise Problem("找不到该记录，请刷新后重试。", 404)
+            return dict(row) if row else None
+
+    def count(self, table, where="1", args=()):
+        return self.one(f"SELECT count(*) n FROM {table} WHERE {where}", args)["n"]
+
+    def active(self):
+        return self.one("SELECT * FROM versions WHERE state='active'")
+
+    def version(self):
+        active = self.active()
+        return active["version"] if active else "keyword"
+
+    def log(self, message, level="INFO"):
+        with self.transaction() as db:
+            db.execute(
+                "INSERT INTO logs(ts,level,logger,message) VALUES(?,?,'rag',?)",
+                (time.time(), level, message),
+            )
+            db.execute("DELETE FROM logs WHERE id <= (SELECT max(id)-2000 FROM logs)")
+
+    def close(self):
+        with self.lock:
+            self.conn.close()

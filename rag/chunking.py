@@ -1,0 +1,182 @@
+"""Each slice keeps its block IDs and unprefixed body. There is no character overlap."""
+
+import re
+
+from .config import Problem
+
+VERSION = 4
+
+
+def limits(embedding, reranker, target=None):
+    maximum = embedding.profile["max_input_tokens"] if embedding else 0
+    owner = "embedding"
+    if reranker and maximum > reranker.profile["max_input_tokens"] - 256:
+        maximum = reranker.profile["max_input_tokens"] - 256
+        owner = "reranker"
+    hard = max(0, int(maximum * 0.9))
+    recommended = min(512, hard)
+    return {
+        "hard_max_tokens": hard,
+        "target_tokens": target if target is not None else recommended,
+        "min_tokens": min(16, hard),
+        "recommended_tokens": recommended,
+        "limited_by": owner,
+    }
+
+
+def pieces(text, prefix, count, limit, table=False, suffix=""):
+    # Binary search ends on a Unicode scalar, then retokenize the exact slice.
+    # Splitting tokenizer IDs directly can split a UTF-8 sequence in byte-level BPE.
+    header = ""
+    if table:
+        first = "".join(text.splitlines(keepends=True)[:2])
+        if len(first) < limit * 16 and count(prefix + first) <= limit // 2:
+            header = first
+    pos = 0
+    while pos < len(text):
+        repeat = header if pos and text[pos - 1] == "\n" and pos >= len(header) else ""
+        low, high = 1, min(len(text) - pos, limit * 16)
+        end = 0
+        while low <= high:
+            n = (low + high) // 2
+            if count(prefix + repeat + text[pos : pos + n] + suffix) <= limit:
+                end = n
+                low = n + 1
+            else:
+                high = n - 1
+        if not end:
+            raise Problem("一个字符与标题已超过切片上限，请增大目标长度。")
+        if pos + end < len(text):
+            pattern = r"\n" if table else r"[。！？!?\n]|\.\s|<br>"
+            cuts = [
+                m.end()
+                for m in re.finditer(pattern, text[pos : pos + end])
+                if m.end() >= end // 3 or table
+            ]
+            if not cuts:
+                # No sentence ends here. Do not break inside a word if that can be avoided.
+                cuts = [
+                    m.end() for m in re.finditer(r"\s", text[pos : pos + end]) if m.end() >= end // 2
+                ]
+            if cuts and count(prefix + repeat + text[pos : pos + cuts[-1]] + suffix) <= limit:
+                end = cuts[-1]
+        yield repeat + text[pos : pos + end]
+        pos += end
+
+
+def rows(item):
+    """Whether the block is a pipe table, whose rows can be repeated under their header."""
+    lines = item["markdown"].removeprefix(item.get("caption", "")).lstrip().splitlines()
+    return (
+        item["type"] == "table"
+        and len(lines) > 2
+        and "-" in lines[1]
+        and set(lines[1]) <= set("|:- \t")
+    )
+
+
+def table_pieces(item, prefix, count, limit):
+    # The first cell identifies a logical record (for example a version).
+    # Repeat it, the column names and the caption on every continuation.
+    caption = item.get("caption", "")
+    lines = item["markdown"].removeprefix(caption).lstrip().splitlines(keepends=True)
+    pages = item.get("row_pages") or [item["page"]] * len(lines)
+    header = (caption + "\n\n" if caption else "") + "".join(lines[:2])
+    if len(lines) <= 2 or count(prefix + header) > limit - 8:
+        if pages[0] == pages[-1]:
+            for part in pieces(item["markdown"], prefix, count, limit, True):
+                yield part, item["page"]
+            return
+        # The header cannot be repeated, but rows on later pages still need their own page.
+        for part in pieces(header, prefix, count, limit, True):
+            yield part, item["page"]
+        header = ""
+    for i, line in enumerate(lines[2:], 1):
+        page = pages[i]
+        if len(line) < limit * 16 and count(prefix + header + line) <= limit:
+            yield header + line, page
+            continue
+        key = re.match(r"^\|(?:\\\||[^|])*\|", line)
+        label = key[0] if key else ""
+        if count(prefix + header + label) > limit - 8:
+            label = ""
+        # If one cell dominates the row, keep its short sibling cells on
+        # every piece (a long change description may have a short fix column).
+        cells = re.split(r"(?<!\\)\|", line)
+        longest = max(range(len(cells)), key=lambda j: len(cells[j]))
+        left = "|".join(cells[:longest]) + "|"
+        right = "|" + "|".join(cells[longest + 1 :])
+        if longest > 1 and count(prefix + header + left + right) < limit // 2:
+            for part in pieces(cells[longest], prefix + header + left, count, limit, suffix=right):
+                yield header + left + part + right, page
+        else:
+            repeated = header + label
+            for part in pieces(line[len(label) :], prefix + repeated, count, limit):
+                yield repeated + part, page
+
+
+def chunk(outline, count, limit):
+    chunks = []
+
+    def fits(text):
+        # Do not send a multi-megabyte paragraph to /tokenize in one request.
+        return len(text) <= limit * 16 and count(text) <= limit
+
+    def emit(section, prefix, body, ids, page):
+        text = prefix + body
+        chunks.append(
+            {
+                "index": len(chunks),
+                "tokens": count(text),
+                "page_start": page,
+                "path": section["path"],
+                "section_id": section["section_id"],
+                "block_ids": ids,
+                "text": text,
+                "body": body,
+            }
+        )
+
+    for section in outline:
+        prefix = " / ".join(section["path"]) + "\n\n"
+        if len(prefix) > limit * 16 or count(prefix) > limit // 2:
+            # The original heading is a block and will itself be split losslessly.
+            prefix = ""
+        body = ""
+        ids = []
+        page = None
+        for b in section["blocks"]:
+            text = b["markdown"]
+            if not text or b.get("navigation_only"):
+                continue
+            # Keep a hit on a later page addressable even when the merged table fits in one chunk.
+            pages = b.get("row_pages")
+            if (pages and pages[0] != pages[-1] or not fits(prefix + text)) and rows(b):
+                if body:
+                    emit(section, prefix, body, ids, page)
+                for part, number in table_pieces(b, prefix, count, limit):
+                    emit(section, prefix, part, [b["block_id"]], number)
+                body = ""
+                ids = []
+                continue
+            combined = body + "\n\n" + text if body else text
+            if fits(prefix + combined):
+                if not ids:
+                    page = b["page"]
+                ids.append(b["block_id"])
+                body = combined
+                continue
+            if body:
+                emit(section, prefix, body, ids, page)
+            ids = [b["block_id"]]
+            page = b["page"]
+            if fits(prefix + text):
+                body = text
+                continue
+            for body in pieces(text, prefix, count, limit, b["type"] == "table"):
+                emit(section, prefix, body, ids, page)
+            body = ""
+            ids = []
+        if body:
+            emit(section, prefix, body, ids, page)
+    return chunks

@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>管理</title>
+  <link rel="icon" href="{{ asset('favicon-manager.ico') }}" sizes="any">
+  <script src="{{ asset('app/theme.js') }}?v={{ asset_version }}"></script>
+  <link rel="stylesheet" href="{{ asset('app/base.css') }}?v={{ asset_version }}">
+  <link rel="stylesheet" href="{{ asset('app/manager.css') }}?v={{ asset_version }}">
+</head>
+<body class="manager">
+  <a class="skip" href="#main">跳到正文</a>
+  <header class="topbar" id="topbar"></header>
+  <div class="manager-layout">
+    <nav id="sections" aria-label="管理栏目"></nav>
+    <main id="main" tabindex="-1"></main>
+  </div>
+  <noscript><p class="noscript">请启用 JavaScript 后使用管理页面。</p></noscript>
+  <script type="module" src="{{ asset('app/manager.js') }}?v={{ asset_version }}"></script>
+</body>
+</html>

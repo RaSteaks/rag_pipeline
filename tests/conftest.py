@@ -1,0 +1,59 @@
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from rag.app import create_app
+from rag.config import Settings
+from rag.jobs import Progress
+from rag.service import Service
+
+
+@pytest.fixture
+def settings(tmp_path, monkeypatch):
+    monkeypatch.delenv("RAG_SUPERVISOR", raising=False)
+    root = tmp_path / "books"
+    root.mkdir()
+    cfg = Settings(tmp_path / "config.yaml")
+    cfg.save(
+        knowledge_sources=[{"path": str(root)}], watchdog={"enabled": False, "debounce_seconds": 0}
+    )
+    return cfg
+
+
+@pytest.fixture
+def books(settings):
+    return Path(settings.cfg.knowledge_sources[0].path)
+
+
+@pytest.fixture
+def service(settings):
+    runtime = Service(settings)
+    yield runtime
+    runtime.close()
+
+
+@pytest.fixture
+def job(service):
+    return Progress(service.db)
+
+
+@pytest.fixture
+def web(settings, tmp_path):
+    for name in ("reader", "manager", "login"):
+        (tmp_path / (name + ".html")).write_text(name + " {{ asset_version }} {{ asset('app.js') }}")
+    app = create_app(settings, tmp_path)
+    with TestClient(app) as client:
+        client.headers.update({"X-Requested-With": "rag"})
+        yield client
+
+
+@pytest.fixture
+def admin(web, settings):
+    code = (settings.data / "setup-code").read_text()
+    result = web.post(
+        "/api/v1/auth/setup",
+        json={"username": "owner", "password": "long-password", "setup_code": code},
+    )
+    assert result.status_code == 200, result.text
+    return web

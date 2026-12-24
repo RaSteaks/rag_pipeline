@@ -1,0 +1,206 @@
+import { api, query } from "../api.js";
+import { h, put, num, bytes, params, pages, dialog, field, check, toast } from "../dom.js";
+import { heading, panel, facts, action, post, follow, modelTag } from "./common.js";
+
+const ROLE = { embedding: "Embedding 模型", reranker: "Reranker 模型" };
+const ROLE_NOTE = {
+  embedding: "把文档和问题转换成向量，用来找到意思相近的内容。更换后需要重建索引。",
+  reranker: "对找到的内容重新排序，让最相关的排在前面。可以停用。",
+};
+
+function profile(p) {
+  if (!p) return null;
+  return [
+    facts([
+      p.n_embd && ["向量维度", num(p.n_embd)],
+      ["单次最多输入", `${num(p.max_input_tokens)} tokens`],
+      p.n_ctx && ["运行时上下文", `${num(p.n_ctx)} tokens`],
+      p.n_ctx_train && ["模型支持上下文", `${num(p.n_ctx_train)} tokens`],
+      p.n_params && ["参数量", params(p.n_params)],
+      p.quantization && ["量化", p.quantization],
+      p.size_bytes && ["文件大小", bytes(p.size_bytes)],
+      p.architecture && ["架构", p.architecture],
+      p.pooling && ["池化方式", p.pooling],
+      ["响应时间", `${num(Math.round(p.latency_ms))} 毫秒`],
+    ]),
+    h("ul", { class: "checks" }, p.checks.map((c) => h("li", { class: c.ok ? "ok" : "bad" },
+      h("strong", {}, c.ok ? "通过" : "未通过"), h("span", {}, c.name, c.detail && h("span", { class: "hint" }, c.detail))))),
+  ];
+}
+
+export default async function models(ctx) {
+  const jobBox = h("div", { class: "job-box" });
+  const body = h("div", { class: "stack" });
+  const plan = h("div");
+  let jobRunning = false;
+  let target = null;
+  put(ctx.main, heading("模型与切片", action("模型设置", openSettings)), jobBox, body, plan);
+
+  const track = (result) => {
+    jobRunning = true;
+    scrollTo(0, 0);
+    follow(ctx, result.job_id, jobBox, () => { jobRunning = false; refresh(); });
+  };
+
+  async function refresh() {
+    const data = await ctx.get("/manager/models");
+    if (!ctx.current()) return;
+    if (data.candidate?.job_id && !jobRunning) track({ job_id: data.candidate.job_id });
+    put(body,
+      !data.llama_server.found && h("p", { class: "notice error" },
+        "没有找到 llama-server。请先安装 llama.cpp，或在“模型设置”里填写它的位置。"),
+      h("div", { class: "columns two" }, ["embedding", "reranker"].map((role) => roleCard(role, data))));
+    await refreshPlan(data);
+  }
+
+  function roleCard(role, data) {
+    const m = data[role];
+    const candidate = role === "embedding" && data.candidate?.model;
+    const paused = role === "embedding" && m.state === "stopped";
+    return h("section", { class: "panel" },
+      h("div", { class: "row" }, h("h2", {}, ROLE[role]), modelTag(m)),
+      h("p", { class: "meta" }, ROLE_NOTE[role]),
+      m.name && h("p", { class: "model-name" }, m.name),
+      m.runtime === "external" && m.name && h("p", { class: "meta" }, "通过外部服务提供，不由本程序启动。"),
+      m.error && h("p", { class: "notice error" }, m.error),
+      paused && h("p", { class: "notice warn" }, "为节省显存已停止旧模型。构建完成或放弃更换之前，只能按关键词搜索。"),
+      m.profile && h("details", { open: !candidate }, h("summary", {}, "检测结果"), profile(m.profile)),
+      candidate && candidate.name && h("div", { class: "candidate" },
+        h("div", { class: "row" }, h("h3", {}, "准备更换为"), modelTag(candidate)),
+        h("p", { class: "model-name" }, candidate.name),
+        candidate.error && h("p", { class: "notice error" }, candidate.error),
+        profile(candidate.profile),
+        h("p", {}, "在下方确认切片方案并构建索引后，才会正式切换。"),
+        action("放弃更换", async () => { await api("/manager/models/candidate", { method: "DELETE" }); await refresh(); })),
+      h("div", { class: "actions" },
+        !paused && h("button", { class: `btn${m.state === "not_selected" ? " primary" : ""}`, onclick: () => choose(role, data) }, m.name ? "更换模型" : "选择模型"),
+        m.runtime === "managed" && m.name && ["ready", "failed", "stopped"].includes(m.state)
+          && action("重新加载", async () => track(await post(`/models/${role}/restart`))),
+        role === "reranker" && !["disabled", "not_selected"].includes(m.state)
+          && action("停用", async () => { await post("/models/reranker/disable"); await refresh(); }, { success: "Reranker 已停用" })));
+  }
+
+  async function choose(role, data) {
+    const items = data.items.filter((i) => i.role === role);
+    const others = data.items.filter((i) => i.role !== role);
+    const option = (i) => h("label", { class: "option" },
+      h("input", { type: "radio", name: "model_id", value: i.model_id, checked: i.model_id === data[role].model_id }),
+      h("span", {}, h("strong", {}, i.name), h("span", { class: "hint" }, [
+        bytes(i.size_bytes), i.quantization, i.n_embd && role === "embedding" && `${num(i.n_embd)} 维`,
+        i.n_ctx_train && `上下文 ${num(i.n_ctx_train)}`].filter(Boolean).join("，"))));
+    const number = (name, label, hint) => field(label, h("input", { name, type: "number", min: name === "n_gpu_layers" ? "-1" : "1" }), hint);
+    const result = await dialog({
+      title: `选择 ${ROLE[role]}`, submitText: "加载并检测", wide: true,
+      body: [
+        items.length ? h("div", { class: "options" }, items.map(option))
+          : h("p", { class: "notice" }, data.directories.length ? `模型文件夹里没有识别到 ${ROLE[role]}。` : "还没有设置模型文件夹。关闭后点“模型设置”添加。"),
+        others.length > 0 && h("details", {}, h("summary", {}, `其他模型文件（${others.length}）`),
+          h("p", { class: "hint" }, "程序判断这些不是合适的类型。确定无误时仍可选择，加载后会检测。"), h("div", { class: "options" }, others.map(option))),
+        role === "embedding" && data.embedding.runtime === "managed" && data.embedding.state === "ready" &&
+          check("save_memory", "节省显存，加载前先停止旧模型", false, "适用于无法同时加载两个本地模型的设备。期间只能按关键词搜索，加载失败或放弃更换时会恢复旧模型。"),
+        h("details", {}, h("summary", {}, "运行参数"), h("div", { class: "grid-3" },
+          number("n_ctx", "上下文长度", "留空时自动选择"), number("n_gpu_layers", "GPU 层数", "留空时自动；0 为只用 CPU"), number("parallel", "并发数", "留空时自动"))),
+        h("details", {}, h("summary", {}, "改用外部服务"), h("p", { class: "hint" }, "已有兼容 OpenAI 接口的服务时使用。填写后不再加载上面的文件。"),
+          h("div", { class: "grid-2" }, field("服务地址", h("input", { name: "endpoint", type: "url", placeholder: "http://127.0.0.1:8080" })),
+            field("模型名称", h("input", { name: "model" })))),
+      ],
+      submit: async (form) => {
+        const endpoint = form.get("endpoint").trim();
+        if (endpoint) return post("/models/external", { role, endpoint, model: form.get("model").trim() });
+        if (!form.get("model_id")) throw new Error("请先选择一个模型。");
+        const options = {};
+        for (const key of ["n_ctx", "n_gpu_layers", "parallel"]) if (form.get(key) !== "") options[key] = Number(form.get(key));
+        return post("/models/select", { role, model_id: form.get("model_id"), options,
+          strategy: form.has("save_memory") ? "save_memory" : "keep_search" });
+      },
+    });
+    if (result?.job_id) track(result);
+  }
+
+  async function openSettings() {
+    const data = await ctx.get("/manager/models");
+    const saved = await dialog({
+      title: "模型设置", submitText: "保存",
+      body: [
+        field("模型文件夹", h("textarea", { name: "directories", rows: "4", spellcheck: "false" }, data.directories.join("\n")), "存放 .gguf 文件的位置，每行一个，会包含子文件夹。"),
+        field("llama-server 位置", h("input", { name: "path", value: data.llama_server.path || "", spellcheck: "false" }),
+          data.llama_server.version ? `当前版本 ${data.llama_server.version}` : "留空时自动查找。"),
+      ],
+      submit: (form) => api("/manager/models/settings", { method: "PUT", body: {
+        directories: form.get("directories").split("\n").map((s) => s.trim()).filter(Boolean), llama_server_path: form.get("path").trim(),
+      } }),
+    });
+    if (saved) { toast("模型设置已保存"); await refresh(); }
+    return null;
+  }
+
+  async function refreshPlan(data) {
+    const p = await ctx.get(`/manager/chunk-plan${query({ target_tokens: target })}`);
+    if (!ctx.current()) return;
+    if (!p.ready) {
+      put(plan, panel("切片方案", h("p", {}, p.reason || "选择 Embedding 模型并通过检测后，会自动计算切片方案。")));
+      return;
+    }
+    const limit = p.limited_by === "reranker" ? "Reranker" : "Embedding";
+    const input = h("input", { type: "number", value: String(p.target_tokens), min: String(p.min_tokens), max: String(p.hard_max_tokens), step: "1" });
+    put(plan, panel("切片方案",
+      h("p", { class: "meta" }, `根据 ${p.model_name} 的检测结果计算。按章节和段落切分，不会截断内容。`),
+      facts([
+        ["每片目标大小", `${num(p.target_tokens)} tokens${p.target_tokens === p.recommended_tokens ? "（推荐）" : `（推荐 ${num(p.recommended_tokens)}）`}`],
+        ["每片上限", `${num(p.hard_max_tokens)} tokens，由 ${limit} 模型决定`],
+        ["文档", `${num(p.documents)} 份${p.pending_documents && !p.needs_rebuild ? `，另有 ${num(p.pending_documents)} 份还没解析完` : ""}`],
+        ["预计切片", p.estimated_chunks != null ? `${p.estimate_method === "sampled" ? "约 " : ""}${num(p.estimated_chunks)} 片` : p.estimating ? "正在计算" : "解析文档后可以计算"],
+      ]),
+      h("form", { class: "inline-form", onsubmit: (e) => { e.preventDefault(); target = Number(input.value); refreshPlan(data).catch((err) => toast(err.message, "error")); } },
+        field("调整目标大小", input), h("button", { class: "btn" }, "重新计算"),
+        action("预览切片", () => preview(p.target_tokens))),
+      p.needs_rebuild ? h("div", { class: "notice warn" }, h("strong", {}, "需要构建新索引"),
+        p.changes.length > 0 && h("ul", {}, p.changes.map((c) => h("li", {}, c)))) : h("p", { class: "meta" }, "当前索引与这个方案一致，不需要重建。"),
+      p.needs_rebuild && h("div", { class: "actions" }, h("button", { class: "btn primary", onclick: () => build(p, data.embedding.state === "stopped") }, "构建索引"))));
+    if (p.estimating) { const t = setTimeout(() => refreshPlan(data).catch(() => {}), 3000); ctx.onCleanup(() => clearTimeout(t)); }
+  }
+
+  async function build(p, paused) {
+    const radio = (value, title, text, checked) => h("label", { class: "option" }, h("input", { type: "radio", name: "strategy", value, checked }),
+      h("span", {}, h("strong", {}, title), h("span", { class: "hint" }, text)));
+    const result = await dialog({
+      title: "构建索引", submitText: "开始构建",
+      body: [
+        h("p", {}, `将按每片约 ${num(p.target_tokens)} tokens 处理 ${num(p.documents)} 份文档。完成后自动切换，旧索引会保留。`),
+        paused ? h("p", { class: "notice" }, "旧模型已经停止，将继续使用节省显存模式。") : h("div", { class: "options" },
+          radio("keep_search", "搜索不受影响", "构建时新旧两个模型同时运行，占用更多显存或内存。", true),
+          radio("save_memory", "节省显存", "先停止旧模型。构建完成前只能按关键词搜索。", false)),
+      ],
+      submit: (form) => post("/indexes/build", { target_tokens: p.target_tokens, strategy: paused ? "save_memory" : form.get("strategy") }),
+    });
+    if (result?.job_id) track(result);
+  }
+
+  async function preview(tokens) {
+    const docs = await ctx.get("/library/documents?limit=200&sort=title");
+    if (!docs.items.length) { toast("还没有可以预览的文档"); return null; }
+    const out = h("div", { class: "chunk-list", "aria-live": "polite" });
+    const select = h("select", { onchange: load }, docs.items.map((d) => h("option", { value: d.doc_id }, d.title)));
+    async function load() {
+      put(out, h("p", { class: "meta" }, "正在切片"));
+      try {
+        const data = await post("/chunk-preview", { doc_id: select.value, target_tokens: tokens, limit: 20 });
+        put(out, h("p", { class: "meta" }, data.total > data.items.length ? `共 ${num(data.total)} 片，显示前 ${num(data.items.length)} 片` : `共 ${num(data.total)} 片`),
+          data.items.map((c) => h("article", {}, h("div", { class: "meta" }, h("span", {}, `第 ${c.index + 1} 片`), h("span", {}, `${num(c.tokens)} tokens`),
+            c.page_start && h("span", {}, pages(c.page_start)), c.path.length > 0 && h("span", {}, c.path.join(" › "))), h("p", {}, c.text))));
+      } catch (e) { put(out, h("p", { class: "form-error" }, e.message)); }
+    }
+    load();
+    await dialog({ title: "预览切片", cancelText: "关闭", wide: true, body: [field("文档", select), out] });
+    return null;
+  }
+
+  await refresh();
+  // 模型正在加载时刷新状态；对话框打开时不受影响，因为它在 main 之外
+  ctx.poll(async () => {
+    if (jobRunning) return;
+    const o = await ctx.get("/manager/overview");
+    if (o.index.building_job_id && !jobRunning) track({ job_id: o.index.building_job_id });
+    else if (["embedding", "reranker"].some((r) => o.models[r].state === "loading")) await refresh();
+  }, 5000);
+}

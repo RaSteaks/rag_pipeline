@@ -1,0 +1,94 @@
+import { api } from "../api.js";
+import { h, put, field, check, dialog, toast } from "../dom.js";
+import { heading, panel, action, post, confirm, passwordField, follow } from "./common.js";
+
+const MASK_NOTE = "密钥显示为 ********，保持不变即可保留原值。";
+
+export default async function settings(ctx) {
+  const [s, pdf, token] = await Promise.all([ctx.get("/manager/settings"), ctx.get("/manager/pdf"), ctx.get("/manager/api-token")]);
+  if (!ctx.current()) return;
+  const restart = h("div", { class: "notice warn", hidden: !s.restart_required }, "有设置需要重启后生效。 ",
+    action("重启服务", () => post("/service/restart"), { success: "服务正在重启" }));
+  const reload = () => settings(ctx);
+  const patch = (body) => api("/manager/settings", { method: "PATCH", body });
+  const number = (name, label, value, min, max, hint) => field(label, h("input", { type: "number", name, value: String(value), min: String(min), max: String(max), required: true }), hint);
+  const saveForm = (children, submit) => {
+    const error = h("p", { class: "form-error", role: "alert", hidden: true });
+    const button = h("button", { class: "btn primary" }, "保存");
+    return h("form", { class: "stack", onsubmit: async (e) => {
+      e.preventDefault();
+      error.hidden = true;
+      button.disabled = true;
+      try { if (await submit(new FormData(e.target)) !== null) { toast("设置已保存"); await reload(); } } catch (err) { error.textContent = err.message; error.hidden = false; } finally { button.disabled = false; }
+    } }, children, error, h("div", { class: "actions" }, button));
+  };
+
+  const r = s.retrieval;
+  const access = saveForm([
+    h("div", { class: "options" },
+      h("label", { class: "option" }, h("input", { type: "radio", name: "mode", value: "local", checked: s.access.mode === "local" }),
+        h("span", {}, h("strong", {}, "仅本机"), h("span", { class: "hint" }, "只有运行服务的电脑可以打开。"))),
+      h("label", { class: "option" }, h("input", { type: "radio", name: "mode", value: "public", checked: s.access.mode === "public" }),
+        h("span", {}, h("strong", {}, "允许外部访问"), h("span", { class: "hint" }, "局域网和外网都可以打开。除非开放匿名阅读，否则都需要登录。从外网访问时，请通过 HTTPS 反向代理或隧道连接，否则密码会以明文传输。")))),
+    check("public_read", "外部访问时允许匿名阅读和搜索", s.access.public_read, "任何拿到地址的人都能看到知识库内容。管理页面仍需登录。"),
+    field("可信代理地址", h("input", { name: "trusted_proxies", value: s.access.trusted_proxies.join(", "), placeholder: "例如 127.0.0.1" }), "使用反向代理时填写它的 IP，多个用逗号分隔。"),
+  ], async (d) => {
+    const next = { mode: d.get("mode"), public_read: d.has("public_read"), trusted_proxies: d.get("trusted_proxies").split(/[,，\s]+/).filter(Boolean) };
+    const opening = (next.mode === "public" && s.access.mode !== "public") || (next.public_read && !s.access.public_read);
+    if (!opening) return patch({ access: next });
+    return dialog({ title: "确认开放访问", submitText: "确认开放",
+      body: [h("p", {}, next.public_read ? "知识库内容将对任何能连上这台服务的人开放。" : "其他设备将可以打开这台服务的登录页。"), passwordField()],
+      submit: (f) => patch({ access: next, password: f.get("password") }) });
+  });
+
+  const engine = saveForm([
+    h("div", { class: "options" },
+      h("label", { class: "option" }, h("input", { type: "radio", name: "engine", value: "auto", checked: pdf.engine === "auto" }),
+        h("span", {}, h("strong", {}, "自动选择"), h("span", { class: "hint" }, "装了 MinerU 就用它，否则用内置解析。"))),
+      pdf.items.map((e) => h("label", { class: "option" }, h("input", { type: "radio", name: "engine", value: e.id, checked: pdf.engine === e.id, disabled: !e.installed }),
+        h("span", {}, h("strong", {}, e.name, e.version && ` ${e.version}`, !e.installed && "（未安装）"), h("span", { class: "hint" }, e.note))))),
+    h("p", { class: "meta" }, "更换后只影响之后处理的文件。已有文件可以在“文件”里重新解析。"),
+  ], (d) => api("/manager/pdf", { method: "PUT", body: { engine: d.get("engine") } }));
+  const installBox = h("div", { class: "job-box" });
+  const mineru = pdf.items.find((e) => e.id === "mineru");
+
+  put(ctx.main, heading("设置"), restart, h("div", { class: "stack" },
+    panel("访问", access),
+    panel("PDF 解析", engine, installBox, mineru && !mineru.installed && h("div", { class: "actions" }, action("安装 MinerU", async () => {
+      const job = await confirm("安装 MinerU？", "它对复杂排版、表格、公式和扫描件的识别更好，但需要下载几个 GB 的程序和模型，处理也更慢。会装在独立环境里，不影响现有服务。", "安装", () => post("/pdf/engines/mineru/install"), false);
+      if (job) follow(ctx, job.job_id, installBox, (j) => { if (j.state === "succeeded") reload(); });
+    }))),
+    panel("搜索与保留", saveForm([h("div", { class: "grid-3" },
+      number("final_top_k", "默认返回条数", r.final_top_k, 1, 50),
+      number("max_chunks_per_doc", "每份文档最多条数", r.max_chunks_per_doc, 1, 50),
+      number("deleted_retention_days", "删除后保留天数", s.deleted_retention_days, 1, 3650, "源文件删除后，内容还能搜索多久"),
+      number("vector_top_k", "语义候选数", r.vector_top_k, 1, 1000),
+      number("bm25_top_k", "关键词候选数", r.bm25_top_k, 1, 1000),
+      number("rrf_top_k", "参与重排的条数", r.rrf_top_k, 1, 1000))],
+    (d) => patch({ deleted_retention_days: Number(d.get("deleted_retention_days")),
+      retrieval: Object.fromEntries(["final_top_k", "max_chunks_per_doc", "vector_top_k", "bm25_top_k", "rrf_top_k"].map((k) => [k, Number(d.get(k))])) }))),
+    panel("接口令牌", h("p", { class: "meta" }, "供 OpenClaw 等程序调用搜索和同步接口，不能进入管理页面。"),
+      h("p", {}, token.configured ? "已设置令牌。" : "还没有令牌。"),
+      h("div", { class: "actions" }, action(token.configured ? "重新生成" : "生成令牌", async () => {
+        // 轮换成功后旧令牌立即失效，新令牌只在此次响应中返回。
+        const result = await dialog({ title: token.configured ? "重新生成令牌" : "生成令牌", submitText: "生成", lockWhileSubmitting: true,
+          body: [token.configured && h("p", {}, "旧令牌会立即失效，正在使用它的程序需要更新。"), passwordField()], submit: (f) => post("/api-token", { password: f.get("password") }) });
+        if (!result?.token) return;
+        const input = h("input", { value: result.token, readonly: true, class: "mono", onfocus: (e) => e.target.select() });
+        await dialog({ title: "新令牌", cancelText: "我已保存", body: [h("p", {}, "只显示这一次，请现在保存。"),
+          h("div", { class: "input-row" }, input, action("复制", async () => {
+            // 非 HTTPS 页面没有剪贴板接口，选中后由用户自行复制
+            if (navigator.clipboard) { await navigator.clipboard.writeText(result.token); toast("已复制"); } else { input.select(); toast("已选中，请按复制快捷键"); }
+          }))] });
+        await reload();
+      }), token.configured && action("删除令牌", async () => {
+        if (await confirm("删除令牌？", "正在使用它的程序将无法继续调用接口。", "删除", () => api("/manager/api-token", { method: "DELETE" }))) await reload();
+      }, { kind: "danger" }))),
+    panel("配置文件", h("p", { class: "meta" }, "直接编辑 config.yaml。一般不需要改这里。"), h("div", { class: "actions" }, action("编辑配置文件", async () => {
+      const cfg = await ctx.get("/manager/config");
+      const saved = await dialog({ title: "编辑配置文件", submitText: "保存", wide: true,
+        body: [h("p", { class: "hint" }, `${cfg.path}。${MASK_NOTE}`), h("textarea", { name: "yaml", class: "mono code", rows: "22", spellcheck: "false", "aria-label": "配置内容" }, cfg.yaml_text)],
+        submit: (f) => api("/manager/config", { method: "PUT", body: { yaml_text: f.get("yaml"), version: cfg.version } }) });
+      if (saved) { toast("配置已保存"); await reload(); }
+    })))));
+}

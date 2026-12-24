@@ -1,32 +1,33 @@
-# RAG Pipeline Configuration Example
-# Copy to config.yaml and modify for your environment
-
+# 首次运行可直接生成 config.yaml。相对 data_dir 以配置文件所在目录为准。
 server:
-  host: "127.0.0.1"
   port: 8900
+access:
+  mode: local
+  public_read: false
+  trusted_proxies: []
+data_dir: data
+deleted_retention_days: 3
+uploads:
+  max_mb: 512              # 单个文件的上传上限（MiB，1–16384）
 
+models:
+  llama_server_path: ""    # 留空时从 PATH 查找 llama-server
+  directories: []          # 也可在管理页设置 GGUF 目录
+
+# 可选。已有外部 llama.cpp 服务可填写服务根地址与模型名。
 embedding:
-  endpoint: "http://127.0.0.1:8080"
-  model: "Qwen3-Embedding-8B"
+  endpoint: ""
+  model: ""
+  batch_size: 16
   timeout_seconds: 60
-  batch_size: 32
-
+  api_key: ""
 reranker:
   enabled: true
-  endpoint: "http://127.0.0.1:8081"
-  model: "Qwen3-Reranker-4B-Q6_K"
+  endpoint: ""
+  model: ""
   timeout_seconds: 20
   max_candidates: 20
-  fallback_to_rrf: true
-  skip_if_unavailable:
-  circuit_breaker_failures: 3
-  circuit_breaker_cooldown_seconds: 60
-
-indexes:
-  chroma_path: "C:\\Openclaw\\chromadb"
-  bm25_path: "C:\\Openclaw\\rag_pipeline\\bm25_index"
-  manifest_path: "C:\\Openclaw\\rag_pipeline\\index_manifest.json"
-
+  api_key: ""
 retrieval:
   vector_top_k: 30
   bm25_top_k: 30
@@ -35,61 +36,31 @@ retrieval:
   rrf_k: 60
   max_chunks_per_doc: 2
 
-chunking:
-  chunk_size_tokens: 800
-  chunk_overlap_tokens: 120
-  min_chunk_tokens: 80
-
-knowledge_sources:
-  - name: "documents"
-    path: "/path/to/documents"
-    enabled: true
-    recursive: true
-    weight: 1.0
-    file_types: [".md", ".pdf", ".docx", ".html", ".htm", ".txt"]
-
-  
-  - name: "workspace_memory"
-    path: "/path/to/workspace/memory"
-    enabled: true
-    recursive: true
-    weight: 0.9
-    file_types: [".md", ".txt", ".json", ".yaml", ".yml"]
-
+knowledge_sources: []
+#   - name: 论文
+#     path: '/absolute/path/to/papers'
+#     enabled: true
+#     recursive: true
+#     auto_index: true
+#     weight: 1.0
+#     file_types: [.pdf, .md, .docx, .html, .txt]
 exclude:
-  dirs:
-    - ".git"
-    - "__pycache__"
-    - "node_modules"
-    - ".venv"
-    - "venv"
-    - "dist"
-    - "build"
-    - "chromadb"
-    - "models"
-  files:
-    - "*.tmp"
-    - "*.log"
-    - "*.lock"
-    - "~$*.docx"
-
+  dirs: [.git, .venv, venv, __pycache__, node_modules]
+  files: ['~$*', '*.tmp', '*.lock']
 watchdog:
   enabled: true
-  debounce_seconds: 2
-  batch_interval_seconds: 10
+  debounce_seconds: 1
+  batch_interval_seconds: 5
 
+pdf_engine: auto
 image_description:
   enabled: false
-  backend: "local"  # "local" / "server" / "api"
-  endpoint: "http://127.0.0.1:8082"
-  model_path: "/path/to/InternVL2.5-4B.Q5_K_M.gguf"
+  backend: local         # local 需要 llama-cpp-python；也可用 server 或 api
+  endpoint: http://127.0.0.1:8082
+  model_path: ""
   dpi: 150
   max_pages_per_pdf: 50
-  max_workers: 4
-  # API backend (only used when backend="api")
-  # api_key: OpenRouter sk-or-v1-xxx or OpenAI sk-xxx
+  prompt: ""
   api_key: ""
-  # api_model: openai/gpt-4o, google/gemini-2.5-flash, qwen/qwen-2.5-vl-72b-instruct
-  api_model: "openai/gpt-4o"
-  # api_base_url: https://openrouter.ai/api/v1 or https://api.openai.com/v1
-  api_base_url: "https://openrouter.ai/api/v1"
+  api_model: openai/gpt-4o
+  api_base_url: https://openrouter.ai/api/v1

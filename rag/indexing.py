@@ -1,0 +1,660 @@
+"""Publish vectors first, then atomically switch the visible SQLite revision."""
+
+import json
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import chunking
+from .catalog import encode, section_ring, uid
+from .config import Problem
+from .jobs import Cancelled
+from .llama import Client, digest
+from .parsing import notes, parse_file
+from .retrieval import terms
+
+
+def signature(path):
+    stat = path.stat()
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def change_time(path) -> int | None:
+    """A change marker, or None when the caller must compare file contents."""
+    if sys.platform != "win32":
+        return path.stat().st_ctime_ns
+
+    # Windows stat().st_ctime may be the creation time. FILE_BASIC_INFO has
+    # four 64-bit times (ChangeTime last), then attributes and alignment padding.
+    import ctypes
+    import msvcrt
+
+    info = (ctypes.c_int64 * 5)()
+    try:
+        with path.open("rb") as file:
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(file.fileno()))
+            ok = ctypes.windll.kernel32.GetFileInformationByHandleEx(
+                handle, 0, info, ctypes.sizeof(info)
+            )
+    except OSError:
+        # A locked file must follow the normal per-file read/retry path.
+        return None
+    # Distinguish native 100 ns ticks from old catalogues' creation timestamps.
+    return -info[3] if ok and info[3] > 0 else None
+
+
+class Index:
+    def __init__(self, settings, db, models):
+        self.settings = settings
+        self.db = db
+        self.models = models
+        self.publish = threading.RLock()
+        self.chroma_lock = threading.Lock()
+        self.chroma = None
+        # Compare vectors and catalogue once per start, and again after a failed query.
+        self.suspect = True
+        self.swept = False
+
+    def collection(self, version, create=False):
+        """A lost collection must be noticed, not silently replaced by an empty one."""
+        with self.chroma_lock:
+            if self.chroma is None:
+                import chromadb
+                from chromadb.config import Settings
+
+                self.chroma = chromadb.PersistentClient(
+                    path=str(self.settings.data / "vectors"),
+                    settings=Settings(anonymized_telemetry=False),
+                )
+            from chromadb.errors import ChromaError
+
+            try:
+                return self.chroma.get_collection("rag-" + version, embedding_function=None)
+            except (ChromaError, ValueError):
+                self.suspect = True
+                if not create:
+                    raise
+            return self.chroma.create_collection(
+                "rag-" + version, metadata={"hnsw:space": "cosine"}, embedding_function=None
+            )
+
+    def identity(self, model, target):
+        return digest([model.spec["model_id"], model.profile["n_embd"], target, chunking.VERSION])
+
+    def outline(self, id):
+        items = self.db.rows("SELECT * FROM sections WHERE doc_id=? ORDER BY position", (id,))
+        for s in items:
+            s["path"] = json.loads(s["path"])
+            s["blocks"] = self.db.rows(
+                """SELECT b.*,m.attributes FROM blocks b LEFT JOIN block_meta m
+                ON m.block_id=b.block_id WHERE section_id=? ORDER BY position""",
+                (s["section_id"],),
+            )
+            for b in s["blocks"]:
+                b.update(json.loads(b.pop("attributes") or "{}"))
+        return items
+
+    def plan(self, target=None, estimate=True):
+        embed = self.models.for_build()
+        reranker = self.models.clients.get("reranker") if self.settings.cfg.reranker.enabled else None
+        plan = chunking.limits(embed, reranker, target)
+        active = self.db.active()
+        if target is None and active and active["target_tokens"] <= plan["hard_max_tokens"]:
+            plan["target_tokens"] = active["target_tokens"]
+        changes = []
+        if not active:
+            changes.append("尚未建立向量索引")
+        elif embed and json.loads(active["spec"])["model_id"] != embed.spec["model_id"]:
+            changes.append("向量模型已更换")
+        if active and active["target_tokens"] != plan["target_tokens"]:
+            changes.append("切片长度已变更")
+        if (
+            active
+            and embed
+            and not changes
+            and active["version"] != self.identity(embed, active["target_tokens"])
+        ):
+            changes.append("向量维度或切片规则已更新")
+        counts = self.db.one(
+            """SELECT count(*) docs, count(*) FILTER (WHERE d.revision IS NULL OR d.status='failed') pending
+               FROM documents d JOIN folders f ON f.id=d.folder_id WHERE f.enabled"""
+        )
+        docs = counts["docs"]
+        pending = counts["pending"]
+        ready = bool(embed and plan["hard_max_tokens"] >= 16)
+        estimated = None
+        method = None
+        if not active or changes:
+            pending = docs
+        if (
+            ready
+            and estimate
+            and plan["min_tokens"] <= plan["target_tokens"] <= plan["hard_max_tokens"]
+        ):
+            if not changes:
+                estimated = self.db.count(
+                    "chunks c JOIN documents d ON d.doc_id=c.doc_id JOIN folders f ON f.id=d.folder_id",
+                    "f.enabled AND c.version=?",
+                    (active["version"],),
+                )
+                method = "exact"
+            else:
+                # Bound planning latency even when a single document is a whole book.
+                visible = """ FROM blocks b JOIN sections s ON s.section_id=b.section_id
+                    JOIN documents d ON d.doc_id=s.doc_id JOIN folders f ON f.id=d.folder_id
+                    WHERE f.enabled"""
+                sample = self.db.rows(
+                    "SELECT f.id,substr(b.markdown,1,2048) body"
+                    + visible
+                    + " ORDER BY b.rowid LIMIT 16"
+                )
+                stats = self.db.one(
+                    "SELECT coalesce(sum(length(b.markdown)),0) chars,count(DISTINCT s.section_id) sections"
+                    + visible
+                )
+                try:
+                    tokens = 0
+                    for row in sample:
+                        self.check_embedding(row["id"])
+                        tokens += embed.count(row["body"])
+                    chars = sum(len(row["body"]) for row in sample)
+                    estimated = max(
+                        stats["sections"],
+                        round(tokens * stats["chars"] / max(1, chars) / plan["target_tokens"]),
+                    )
+                    method = "sampled"
+                except Problem:
+                    ready = False
+        plan.update(
+            ready=ready,
+            reason=None if ready else "请先加载向量模型并检查可用上下文。",
+            model_name=embed.name if embed else "",
+            documents=docs,
+            pending_documents=pending,
+            estimated_chunks=estimated,
+            estimate_method=method,
+            estimating=False,
+            needs_rebuild=bool(changes),
+            changes=changes,
+        )
+        return plan
+
+    def target(self, target=None):
+        plan = self.plan(target, estimate=False)
+        if not plan["ready"]:
+            raise Problem(plan["reason"], 503)
+        if not plan["min_tokens"] <= plan["target_tokens"] <= plan["hard_max_tokens"]:
+            raise Problem("切片长度超出模型可用范围，请调整后重试。")
+        return plan["target_tokens"]
+
+    def check_embedding(self, folder_id=None):
+        if not self.settings.cfg.embedding.enabled:
+            raise Problem("Embedding 已停用，请先启用模型。", 409)
+        if folder_id and not self.db.count("folders", "id=? AND enabled", (folder_id,)):
+            raise Problem("文件夹已停用或移除。", 409)
+
+    def split(self, doc, outline, model, target, job=None):
+        # Tokenization can itself send the text to an external service. Recheck
+        # the current scope even for a preview or a long-running build.
+        def count(text):
+            if job:
+                job.check()
+            if not model:
+                return len(text)
+            self.check_embedding(doc["folder_id"])
+            return model.count(text)
+
+        return chunking.chunk(outline, count, target)
+
+    def stage(self, doc, outline, model, version, target, job):
+        job.check()
+        chunks = self.split(doc, outline, model, target, job)
+        if not chunks:
+            raise Problem("未生成有效切片，请检查源文件。")
+        for c in chunks:
+            c["chunk_id"] = digest([version, doc["doc_id"], doc["revision"], c["index"]])
+        if model:
+            collection = self.collection(version, create=True)
+            size = self.settings.cfg.embedding.batch_size
+            staged = []
+            try:
+                for i in range(0, len(chunks), size):
+                    job.check()
+                    self.check_embedding(doc["folder_id"])
+                    batch = chunks[i : i + size]
+                    vectors = model.embed([c["text"] for c in batch])
+                    if len(vectors) != len(batch):
+                        raise Problem("向量数量不完整，请检查模型。", 503)
+                    ids = [c["chunk_id"] for c in batch]
+                    staged.extend(ids)
+                    collection.upsert(
+                        ids=ids,
+                        embeddings=vectors,
+                        metadatas=[
+                            {
+                                "source": str(Path(doc["root"]) / doc["relative_path"]),
+                                "folder_id": doc["folder_id"],
+                                "doc_id": doc["doc_id"],
+                                "section_id": c["section_id"],
+                            }
+                            for c in batch
+                        ],
+                    )
+            except Exception:
+                # A late failed batch must not crowd out published hits in Chroma.
+                self.discard(version, staged)
+                raise
+        return chunks
+
+    def store(self, db, doc, version, chunks):
+        args = (version, doc["doc_id"])
+        old = [
+            r[0] for r in db.execute("SELECT chunk_id FROM chunks WHERE version=? AND doc_id=?", args)
+        ]
+        db.execute("DELETE FROM chunks WHERE version=? AND doc_id=?", args)
+        for c in chunks:
+            row = db.execute(
+                "INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    c["chunk_id"],
+                    version,
+                    doc["doc_id"],
+                    doc["revision"],
+                    c["section_id"],
+                    encode(c["block_ids"]),
+                    c["page_start"],
+                    c["index"],
+                    c["text"],
+                    c["body"],
+                    c["tokens"],
+                ),
+            )
+            db.execute(
+                "INSERT INTO keywords(rowid,terms) VALUES(?,?)",
+                (row.lastrowid, " ".join(terms(c["text"]))),
+            )
+        return set(old) - {c["chunk_id"] for c in chunks}
+
+    def discard(self, version, ids):
+        if version != "keyword" and ids:
+            from chromadb.errors import ChromaError
+
+            try:
+                collection = self.collection(version)
+                ids = list(ids)
+                for i in range(0, len(ids), 1000):
+                    collection.delete(ids=ids[i : i + 1000])
+            except (ChromaError, OSError, RuntimeError, ValueError):
+                self.db.log("清理旧向量失败，检索已过滤旧记录。请检查磁盘后重建。", "WARNING")
+
+    def fail(self, doc, exc):
+        error = (
+            str(exc)
+            if isinstance(exc, Problem)
+            else f"处理失败（{type(exc).__name__}），请检查文件和模型。"
+        )
+        changed = self.db.write(
+            """UPDATE documents SET status='failed',error=?,retries=retries+1,retry_at=?
+                         WHERE doc_id=? AND deleted_at IS NULL""",
+            (error, time.time() + min(3600, 5 * 2 ** min(doc["retries"], 10)), doc["doc_id"]),
+        )
+        # The folder may have been removed while this file was being processed.
+        if changed:
+            self.db.log(f"{doc['relative_path']} {error}", "ERROR")
+        return error
+
+    def ingest(self, doc, job, force=False):
+        id = doc["doc_id"]
+        if not self.db.count("folders", "id=? AND enabled", (doc["folder_id"],)):
+            raise Problem("文件夹已停用或移除。", 409)
+        path = Path(doc["root"]) / doc["relative_path"]
+        if path.resolve() != path or not path.is_file():
+            raise Problem("文件不存在或路径已改变，请重新扫描。", 404)
+        before = signature(path)
+        changed = change_time(path)
+        staged = []
+        try:
+            self.db.write("UPDATE documents SET status='parsing' WHERE doc_id=?", (id,))
+            content, cache, engine, pages, outline = parse_file(path, self.settings, job, force)
+            for s in outline:
+                s["size"] = sum(len(b["markdown"]) for b in s["blocks"] if b["type"] != "heading")
+            ring = section_ring(outline)
+            doc = doc | {"revision": uid()}
+            while True:
+                self.db.write("UPDATE documents SET status='chunking' WHERE doc_id=?", (id,))
+                active = self.db.active()
+                version = active["version"] if active else "keyword"
+                model = self.models.use("embedding") if active else None
+                if active and not model and not self.models.silent():
+                    raise Problem("向量模型不可用，稍后将自动重试。", 503)
+                if model:
+                    self.db.write("UPDATE documents SET status='embedding' WHERE doc_id=?", (id,))
+                chunks = self.stage(
+                    doc, outline, model, version, active["target_tokens"] if model else 1000, job
+                )
+                staged = [c["chunk_id"] for c in chunks] if model else []
+                with self.publish:
+                    if version != self.db.version() or (
+                        not model and active and not self.models.silent()
+                    ):
+                        self.discard(version, staged)
+                        staged = []
+                        continue
+                    if before != signature(path):
+                        raise Problem("文件仍在写入，稍后将自动重试。")
+                    if not (self.settings.data / "parsed" / cache / "blocks.json").is_file():
+                        raise Problem("解析结果已被清理，稍后将自动重试。")
+                    job.check()
+                    with self.db.transaction() as db:
+                        db.execute("DELETE FROM sections WHERE doc_id=?", (id,))
+                        for i, s in enumerate(outline):
+                            db.execute(
+                                "INSERT INTO sections VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                (
+                                    s["section_id"],
+                                    id,
+                                    i,
+                                    s["title"],
+                                    s["level"],
+                                    s["parent_id"],
+                                    encode(s["path"]),
+                                    s["page_start"],
+                                    s["page_end"],
+                                    s["synthetic"],
+                                    s["size"],
+                                ),
+                            )
+                            db.executemany(
+                                "INSERT INTO blocks VALUES(?,?,?,?,?,?)",
+                                [
+                                    (
+                                        b["block_id"],
+                                        s["section_id"],
+                                        j,
+                                        b["type"],
+                                        b["markdown"],
+                                        b["page"],
+                                    )
+                                    for j, b in enumerate(s["blocks"])
+                                ],
+                            )
+                            for b in s["blocks"]:
+                                attrs = {
+                                    key: b[key]
+                                    for key in ("row_pages", "caption", "navigation_only")
+                                    if key in b
+                                }
+                                if attrs:
+                                    db.execute(
+                                        "INSERT INTO block_meta VALUES(?,?)",
+                                        (b["block_id"], encode(attrs)),
+                                    )
+                        # save_memory can temporarily stop the only model for
+                        # this version. Keep keyword hits, but force re-embedding
+                        # before a rollback or later activation.
+                        published = doc if model or not active else doc | {"revision": "deferred"}
+                        old = self.store(db, published, version, chunks)
+                        db.execute(
+                            """UPDATE documents SET status='ready',title=?,content=?,changed=?,cache=?,
+                            engine=?,pages=?,signature=?,ring=?,
+                            revision=?,updated_at=?,retries=0,retry_at=0,error=?,deleted_at=NULL,purge_at=NULL
+                            WHERE doc_id=?""",
+                            (
+                                outline[0]["blocks"][0].get("document_title", path.stem),
+                                content,
+                                changed,
+                                cache,
+                                engine,
+                                pages,
+                                before,
+                                encode(ring),
+                                doc["revision"],
+                                time.time(),
+                                notes(self.settings.data, cache),
+                                id,
+                            ),
+                        )
+                    staged = []
+                    self.discard(version, old)
+                    if doc["cache"] != cache:
+                        self.forget(doc["cache"])
+                    return len(chunks)
+        except Exception as exc:
+            if isinstance(exc, Cancelled) or job.stop.is_set():
+                self.db.write("UPDATE documents SET status='queued' WHERE doc_id=?", (id,))
+                raise Cancelled from exc
+            raise Problem(self.fail(doc, exc), 503) from exc
+        finally:
+            if staged:
+                self.discard(version, staged)
+
+    def purge(self, doc_id):
+        with self.publish:
+            versions = self.db.rows("SELECT DISTINCT version FROM chunks WHERE doc_id=?", (doc_id,))
+            doc = self.db.one("SELECT cache FROM documents WHERE doc_id=?", (doc_id,))
+            for row in versions:
+                ids = self.db.rows(
+                    "SELECT chunk_id FROM chunks WHERE version=? AND doc_id=?", (row["version"], doc_id)
+                )
+                self.discard(row["version"], [r["chunk_id"] for r in ids])
+            self.db.write("DELETE FROM documents WHERE doc_id=?", (doc_id,))
+            if doc:
+                self.forget(doc["cache"])
+
+    def forget(self, cache):
+        """Remove a parse result that no document refers to any more."""
+        if cache and not self.db.count("documents", "cache=?", (cache,)):
+            shutil.rmtree(self.settings.data / "parsed" / cache, ignore_errors=True)
+
+    def sweep(self):
+        """Failed parses leave a cache without a document. Keep recent ones for the next try."""
+        root = self.settings.data / "parsed"
+        used = {row["cache"] for row in self.db.rows("SELECT DISTINCT cache FROM documents")}
+        for path in root.iterdir() if root.is_dir() else []:
+            if path.name not in used and path.stat().st_mtime < time.time() - 7 * 86400:
+                shutil.rmtree(path, ignore_errors=True)
+
+    def verify(self, version):
+        """Make the vectors match the catalogue. Only call while nothing else is staging."""
+        known = {
+            r["chunk_id"]: r["doc_id"]
+            for r in self.db.rows(
+                "SELECT chunk_id,doc_id FROM chunks WHERE version=? AND revision<>'deferred'",
+                (version,),
+            )
+        }
+        stored = set(self.collection(version, create=True).get(include=[])["ids"])
+        lost = {doc for id, doc in known.items() if id not in stored}
+        for doc in lost:
+            self.db.write(
+                "UPDATE chunks SET revision='deferred' WHERE version=? AND doc_id=?", (version, doc)
+            )
+        if lost:
+            self.db.log(f"{len(lost)} 份文档缺少向量，正在重新生成。", "WARNING")
+        # Left behind by a process that was killed between staging and publishing.
+        self.discard(version, stored - known.keys())
+
+    def missing(self, version, due=False):
+        return self.db.rows(
+            """SELECT d.*,f.path root FROM documents d JOIN folders f ON f.id=d.folder_id
+            WHERE f.enabled AND d.revision IS NOT NULL AND (NOT ? OR d.retry_at<=?) AND NOT EXISTS(SELECT 1
+            FROM chunks c WHERE c.doc_id=d.doc_id AND c.version=? AND c.revision=d.revision)""",
+            (due, time.time(), version),
+        )
+
+    def repair(self, job):
+        """Bring the active index up to date after a crash or a time without embeddings.
+
+        The caller holds the scan lock, so no file is being ingested meanwhile.
+        """
+        if not self.swept:
+            self.swept = True
+            self.sweep()
+        active = self.db.active()
+        model = self.models.use("embedding")
+        if not active or not model or not self.models.lock.acquire(False):
+            return
+        try:
+            if self.db.version() != active["version"] or model is not self.models.use("embedding"):
+                return
+            if self.suspect:
+                self.verify(active["version"])
+                self.suspect = False
+            if self.missing(active["version"], due=True):
+                self.reconcile(job, model, active["version"], active["target_tokens"], due=True)
+        except Problem:
+            # The document carries the reason and its own retry time.
+            return
+        finally:
+            self.models.lock.release()
+
+    def reconcile(self, job, model, version, target, due=False):
+        # Ingest publishes to the active version even during a build. Catch up
+        # the shadow collection until a final check under the publication lock
+        # sees no changed revisions, including moves, additions and deletions.
+        while True:
+            with self.publish:
+                self.check_embedding()
+                pending = self.missing(version, due)
+                if not pending:
+                    job.check()
+                    if self.db.version() == version:
+                        return {"version": version}
+                    with self.db.lock:
+                        with self.db.transaction() as db:
+                            db.execute("UPDATE versions SET state='ready' WHERE state='active'")
+                            db.execute(
+                                "UPDATE versions SET state='active',activated_at=? WHERE version=?",
+                                (time.time(), version),
+                            )
+                            self.models.record(db, "embedding", model)
+                            if model is self.models.clients.get("candidate"):
+                                db.execute("DELETE FROM profiles WHERE role='candidate'")
+                            db.execute("DELETE FROM chunks WHERE version='keyword'")
+                        if model is self.models.clients.get("candidate"):
+                            self.models.swap("candidate", None)
+                        old = self.models.swap("embedding", model)
+                    if old and old is not model:
+                        old.close()
+                    return {"version": version}
+            for i, doc in enumerate(pending):
+                job("构建向量索引", i, len(pending), doc["relative_path"])
+                try:
+                    with self.db.lock:
+                        outline = self.outline(doc["doc_id"])
+                    if not outline:
+                        continue
+                    chunks = self.stage(doc, outline, model, version, target, job)
+                except Exception as exc:
+                    if isinstance(exc, Cancelled) or job.stop.is_set():
+                        raise Cancelled from exc
+                    # The folder may have been disabled after the pending list was read.
+                    if not self.db.count("folders", "id=? AND enabled", (doc["folder_id"],)):
+                        continue
+                    self.check_embedding()
+                    raise Problem(self.fail(doc, exc), 503) from exc
+                with self.publish:
+                    if self.db.count(
+                        "documents", "doc_id=? AND revision=?", (doc["doc_id"], doc["revision"])
+                    ):
+                        with self.db.transaction() as db:
+                            old = self.store(db, doc, version, chunks)
+                            if (
+                                doc["status"] == "failed"
+                                and (Path(doc["root"]) / doc["relative_path"]).is_file()
+                            ):
+                                db.execute(
+                                    """UPDATE documents SET status='ready',retries=0,retry_at=0,error=NULL
+                                              WHERE doc_id=? AND status='failed' AND signature=?""",
+                                    (
+                                        doc["doc_id"],
+                                        signature(Path(doc["root"]) / doc["relative_path"]),
+                                    ),
+                                )
+                    else:
+                        old = [c["chunk_id"] for c in chunks]
+                    self.discard(version, old)
+                job("构建向量索引", i + 1, len(pending))
+
+    def build(self, job, target=None, strategy="keep_search", version=None):
+        with self.models.lock:
+            self.check_embedding()
+            clients = self.models.clients
+            old = clients.get("embedding")
+            active = self.db.active()
+            activating = version is not None
+            if version:
+                if self.models.paused:
+                    raise Problem("请先完成或放弃当前的模型更换。", 409)
+                row = self.db.one(
+                    "SELECT * FROM versions WHERE version=? AND state='ready'", (version,), True
+                )
+                spec = json.loads(row["spec"])
+                target = row["target_tokens"]
+                model = old
+
+                def fits(client):
+                    return (
+                        client.spec["model_id"] == spec["model_id"]
+                        and client.profile["n_embd"] == row["dimension"]
+                        and client.profile["max_input_tokens"] >= target
+                    )
+
+                if not old or not self.models.alive(old) or not fits(old):
+                    model = Client(self.settings, spec)
+                    try:
+                        model.launch(job)
+                        if not fits(model):
+                            raise Problem("模型的维度或上下文与该索引不符，请重建索引。")
+                    except Exception:
+                        model.close()
+                        raise
+            else:
+                target = self.target(target)
+                model = self.models.for_build()
+                if not model:
+                    raise Problem("向量模型暂不可用。", 503)
+                spec = model.spec
+                version = self.identity(model, target)
+                if active and active["version"] == version:
+                    raise Problem("当前索引已使用此模型和切片参数。", 409)
+                self.db.write(
+                    """INSERT INTO versions VALUES(?,'building',?,?,?,?,NULL,?)
+                  ON CONFLICT(version) DO UPDATE SET state='building',spec=excluded.spec""",
+                    (version, model.name, model.profile["n_embd"], target, time.time(), encode(spec)),
+                )
+            self.db.write("UPDATE versions SET state='building' WHERE version=?", (version,))
+            # A low-memory selection has already stopped the old model.
+            self.models.paused = self.models.paused or strategy == "save_memory"
+            if self.models.paused and old and old is not model:
+                self.models.replace("embedding", None)
+            try:
+                with self.publish:
+                    self.verify(version)
+                return self.reconcile(job, model, version, target)
+            except Exception:
+                self.db.write(
+                    "UPDATE versions SET state=? WHERE version=?",
+                    ("ready" if activating else "failed", version),
+                )
+                if model not in clients.values():
+                    model.close()
+                if self.models.paused and model is clients.get("candidate") and active:
+                    # Release the candidate before relaunching the previous model.
+                    self.models.drop("candidate")
+                raise
+            finally:
+                self.models.paused = False
+
+    def delete(self, version):
+        with self.models.lock, self.publish:
+            row = self.db.one("SELECT state FROM versions WHERE version=?", (version,), True)
+            if row["state"] not in ("ready", "failed"):
+                raise Problem("不能删除当前或构建中的索引。", 409)
+            self.collection(version, create=True)
+            self.chroma.delete_collection("rag-" + version)
+            with self.db.transaction() as db:
+                db.execute("DELETE FROM chunks WHERE version=?", (version,))
+                db.execute("DELETE FROM versions WHERE version=?", (version,))

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>登录</title>
+  <link rel="icon" href="{{ asset('favicon-login.ico') }}" sizes="any">
+  <script src="{{ asset('app/theme.js') }}?v={{ asset_version }}"></script>
+  <link rel="stylesheet" href="{{ asset('app/base.css') }}?v={{ asset_version }}">
+</head>
+<body class="login">
+  <main id="main"></main>
+  <noscript><p class="noscript">请启用 JavaScript 后登录。</p></noscript>
+  <script type="module" src="{{ asset('app/login.js') }}?v={{ asset_version }}"></script>
+</body>
+</html>

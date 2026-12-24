@@ -1,0 +1,83 @@
+import { api } from "../api.js";
+import { h, put, dialog, field, num, toast } from "../dom.js";
+
+export const heading = (title, ...actions) => h("div", { class: "page-head" }, h("h1", {}, title), h("div", { class: "actions" }, actions));
+
+export function panel(title, ...children) {
+  return h("section", { class: "panel" }, title && h("h2", {}, title), children);
+}
+
+export function facts(rows) {
+  return h("dl", { class: "facts" }, rows.filter(Boolean).map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
+}
+
+export function table(headers, rows, label) {
+  return h("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": label },
+    h("table", {}, h("thead", {}, h("tr", {}, headers.map((t) => h("th", { scope: "col" }, t)))), h("tbody", {}, rows)));
+}
+// data-label 供窄屏下改成逐行显示
+export const cell = (label, ...children) => h("td", { dataset: { label } }, children);
+
+export const post = (path, body = {}) => api(`/manager${path}`, { method: "POST", body });
+
+// 按钮动作：执行期间禁用，失败弹提示
+export function action(label, fn, { kind = "", success } = {}) {
+  const button = h("button", { class: `btn ${kind}`.trim(), type: "button", onclick: async () => {
+    button.disabled = true;
+    try {
+      const result = await fn();
+      if (result !== null && success) toast(success);
+    } catch (e) {
+      if (e.name !== "AbortError") toast(e.message, "error");
+    } finally { button.disabled = false; }
+  } }, label);
+  return button;
+}
+
+export const confirm = (title, text, submitText, submit, danger = true) =>
+  dialog({ title, body: h("p", {}, text), submitText, danger, submit });
+
+export const passwordField = (hint) => field("管理员密码",
+  h("input", { name: "password", type: "password", required: true, autocomplete: "current-password" }), hint);
+
+const JOB_STATE = { queued: "排队中", running: "进行中", succeeded: "已完成", failed: "失败", cancelled: "已取消" };
+export const jobActive = (job) => job.state === "queued" || job.state === "running";
+
+export function jobTag(job) {
+  return h("span", { class: `tag${job.state === "failed" ? " bad" : ""}` }, JOB_STATE[job.state] || job.state);
+}
+
+export function jobProgress(job) {
+  const known = Number.isFinite(job.total) && job.total > 0;
+  return h("div", { class: "job" },
+    h("div", { class: "row" }, h("strong", {}, job.title), h("span", { class: "meta" },
+      job.state === "queued" ? "排队中" : job.state === "succeeded" ? "" : [job.stage, known && `${num(job.done)} / ${num(job.total)}`].filter(Boolean).join("，"))),
+    job.state === "running" && h("progress", known ? { max: job.total, value: job.done, "aria-label": job.title } : { "aria-label": job.title }),
+    job.current && h("p", { class: "meta clip", title: job.current }, job.current),
+    job.error && h("p", { class: "form-error" }, job.error));
+}
+
+// 跟踪一个任务直到结束，结果显示在 box 中
+export function follow(ctx, jobId, box, done) {
+  let finished = false;
+  ctx.poll(async () => {
+    if (finished) return;
+    const job = await ctx.get(`/manager/jobs/${jobId}`);
+    if (!ctx.current() || finished) return;
+    put(box, jobProgress(job), jobActive(job) && job.cancellable
+      && action("取消", () => post(`/jobs/${jobId}/cancel`)));
+    if (!jobActive(job)) {
+      finished = true;
+      if (job.state === "succeeded") { put(box); toast(`${job.title}：已完成`); }
+      done?.(job);
+    }
+  }, 1200);
+}
+
+export const MODEL_STATE = {
+  not_selected: "未选择", loading: "正在加载", ready: "可用", failed: "加载失败", stopped: "已停止", disabled: "已停用",
+};
+export function modelTag(m) {
+  const cls = { ready: " good", failed: " bad", loading: " warn", stopped: " warn", not_selected: " warn" }[m.state] || "";
+  return h("span", { class: `tag${cls}` }, MODEL_STATE[m.state] || m.state);
+}

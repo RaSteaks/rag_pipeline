@@ -1,0 +1,161 @@
+import os
+import threading
+import time
+
+from . import mineru, update
+from .auth import Auth, setup_code
+from .catalog import Catalog
+from .config import ROOT, Problem
+from .graph import Graph
+from .indexing import Index
+from .jobs import Cancelled, Jobs
+from .models import Models
+from .uploads import Uploads
+from .watch import Watcher
+
+
+class Service:
+    def __init__(self, settings):
+        self.settings = settings
+        self.db = Catalog(settings.data)
+        self.auth = Auth(settings, self.db)
+        self.models = Models(settings, self.db)
+        self.index = Index(settings, self.db, self.models)
+        self.graph = Graph(self.db, self.index)
+        self.watch = Watcher(settings, self.db, self.index)
+        self.jobs = Jobs(self.db, self.dispatch)
+        self.started = time.time()
+        self.loaded = False
+        self.nonce = os.getenv("RAG_SUPERVISOR")
+        self.update = update.inspect(ROOT, bool(self.nonce))
+        self.control_lock = threading.Lock()
+        self.stopping = False
+        self.shutdown_at = None
+        self.reason = None
+        self.exit = None
+        self.stop = self.models.stop
+        self.uploads = Uploads(self)
+        self.bootstrapped = None
+        self.worker = threading.Thread(target=self.startup, name="models", daemon=True)
+
+    def startup(self):
+        self.models.restore()
+        self.loaded = True
+        if self.stop.is_set():
+            return
+        self.watch.thread.start()
+        self.bootstrap()
+        self.models.monitor(self.stop, self.bootstrap)
+
+    def bootstrap(self):
+        """Existing main users with a configured endpoint should not have to
+        re-select it manually to build their first version."""
+        model = self.models.use("embedding")
+        if (
+            not model
+            or model is self.bootstrapped
+            or self.db.active()
+            or not self.settings.cfg.embedding.endpoint
+        ):
+            return
+        self.bootstrapped = model
+        try:
+            with self.watch.lock:
+                self.index.build(self.models.progress())
+        except Cancelled:
+            return
+        except Exception:  # noqa: BLE001
+            self.db.log("首次向量索引失败，请在管理页检查模型后重建。", "ERROR")
+
+    def start(self):
+        if not self.settings.cfg.access.password_hash:
+            print("管理员一次性设置码", setup_code(self.settings), flush=True)
+        self.uploads.worker.start()
+        self.worker.start()
+
+    def close(self):
+        self.watch.stop.set()
+        self.jobs.stop()
+        self.models.abort()
+        self.uploads.close()
+        self.jobs.close()
+        if self.worker.is_alive():
+            self.worker.join()
+        self.watch.close()
+        self.models.close()
+        self.db.close()
+
+    def dispatch(self, job, kind, **kwargs):
+        if kind == "model_load":
+            return self.models.load(job, **kwargs)
+        if kind in ("index_activate", "index_build"):
+            return self.index.build(job, **kwargs)
+        if kind == "engine_install":
+            return mineru.install(self.settings.data, job)
+        if kind == "ingest":
+            with self.watch.lock:
+                job.check()
+                doc = self.watch.document(kwargs["id"])
+                return {"chunks": self.index.ingest(doc, job, kwargs["force"])}
+        return self.watch.scan(job, **kwargs)
+
+    def check_update(self):
+        if not self.control_lock.acquire(False):
+            raise Problem("服务正在处理其他操作，请稍后重试。", 409)
+        try:
+            update.progress(self.settings.data, "fetching", "正在检查远端更新", started_at=time.time())
+            self.update = update.inspect(ROOT, bool(self.nonce), True)
+            error = self.update["block_reason"] if not self.update["target_commit"] else None
+            update.progress(
+                self.settings.data, "failed" if error else "done", error or "检查完成", error=error
+            )
+        finally:
+            self.control_lock.release()
+        return self.update_status()
+
+    def update_status(self):
+        return self.update | {
+            "progress": update.read(self.settings.data / "update.json") or update.idle()
+        }
+
+    def request(self, action, expected=None, force=False, reason=None):
+        if action != "shutdown" and not self.nonce:
+            raise Problem("请使用 python supervisor.py 启动服务。", 409)
+        if not self.control_lock.acquire(False):
+            raise Problem("服务正在处理其他操作。", 409)
+        try:
+            # The background scan resumes after a restart. Explicit work does not.
+            scanning = self.watch.sync_state["running"] and not self.watch.automatic
+            if self.stopping or not force and (self.jobs.live or scanning):
+                raise Problem("有任务正在运行，请等待完成后重试。", 409)
+            if action != "shutdown":
+                previous = None
+                if action == "apply":
+                    try:
+                        previous = update.preflight(ROOT, expected)
+                    except update.UpdateError as exc:
+                        raise Problem(str(exc), 409) from None
+                request = {
+                    "nonce": self.nonce,
+                    "action": action,
+                    "from": previous,
+                    "to": expected,
+                    "port": self.settings.cfg.server.port,
+                    "models": self.models.expected(),
+                }
+                update.progress(
+                    self.settings.data,
+                    "stopping",
+                    "正在停止服务",
+                    started_at=time.time(),
+                    **{"from": previous, "to": expected},
+                )
+                update.write(self.settings.data / "control.json", request)
+            self.stopping = True
+            self.shutdown_at = time.time()
+            self.reason = reason or action
+            if self.exit:
+                self.exit()
+            return {"status": "shutting_down"}
+        finally:
+            self.control_lock.release()

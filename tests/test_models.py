@@ -1,0 +1,458 @@
+import os
+import struct
+import sys
+import threading
+import time
+
+import psutil
+import pytest
+
+from rag.catalog import encode
+from rag.config import Problem
+from rag.jobs import Cancelled, Progress
+from rag.llama import Client, cleanup, gguf
+from rag.models import external
+from rag.retrieval import search
+
+
+def test_query_prefix_and_embedding_validation(settings, monkeypatch):
+    c = Client(settings, external("embedding", "http://localhost:1234", "Qwen3-Embedding"))
+    payloads = []
+
+    def request(path, payload):
+        payloads.append(payload)
+        return {"data": [{"index": 0, "embedding": [0.8, 0.5]}]}
+
+    monkeypatch.setattr(c, "post", request)
+    c.embed(["raw"])
+    c.embed(["raw"], query=True)
+    assert payloads[0]["input"] == ["raw"]
+    assert payloads[1]["input"][0].startswith("Instruct: ")
+    assert payloads[1]["input"][0].endswith("Query: raw")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The fake binary uses a POSIX executable shebang.")
+def test_process_probe_restart_and_pid_guard(service, job, tmp_path):
+    server = tmp_path / "llama-server"
+    server.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json,sys
+from http.server import BaseHTTPRequestHandler,HTTPServer
+args=sys.argv
+def get(flag):
+    return args[args.index(flag)+1]
+assert get("--host")=="127.0.0.1"
+assert int(get("--ubatch-size"))>=int(get("--ctx-size"))//int(get("--parallel"))
+class Handler(BaseHTTPRequestHandler):
+    def reply(self,data,code=200):
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+    def do_GET(self):
+        self.reply({"status":"ok"})
+    def do_POST(self):
+        body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path=="/tokenize":
+            self.reply({"tokens":[1]*len(body["content"].split())})
+        elif any(len(t.split())>95 for t in body["input"]):
+            self.reply({},400)
+        else:
+            self.reply({"data":[dict(index=i,embedding=[0.,1.] if "banana" in t else [1.,0.])
+                               for i,t in enumerate(body["input"])]})
+HTTPServer((get("--host"),int(get("--port"))),Handler).serve_forever()
+"""
+    )
+    server.chmod(0o700)
+    path = tmp_path / "embedding name.gguf"
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+    settings = service.settings
+    settings.save(models={"llama_server_path": str(server), "directories": [str(tmp_path)]})
+    spec = service.models.select("embedding", gguf(path)["model_id"], {"parallel": 2, "n_ctx": 256})
+    result = service.models.load(job, spec)
+    assert result["state"] == "ready"
+    assert 88 <= result["profile"]["max_input_tokens"] <= 95
+    child = service.models.clients["candidate"].process
+    fake = settings.data / "llama-wrong.pid"
+    fake.write_text(
+        encode(
+            {
+                "pid": child.pid,
+                "time": psutil.Process(child.pid).create_time(),
+                "parent": 2147483647,
+                "args": [str(server), "wrong"],
+                "alias": "rag-wrong",
+            }
+        )
+    )
+    cleanup(settings.data)
+    assert child.poll() is None
+    child.kill()
+    child.wait()
+    stop = threading.Event()
+    monitor = threading.Thread(target=service.models.monitor, args=(stop,))
+    monitor.start()
+    try:
+        for _ in range(100):
+            candidate = service.models.clients.get("candidate")
+            if candidate and candidate.process.pid != child.pid:
+                break
+            time.sleep(0.05)
+        assert candidate and candidate.process.pid != child.pid
+        service.models.drop("candidate")
+        assert candidate.process.poll() is not None
+    finally:
+        stop.set()
+        monitor.join()
+
+
+class Fake:
+    """Stands in for a model process or service. Endpoints listed in `offline` cannot be reached."""
+
+    def __init__(self, settings, spec):
+        self.spec = spec
+        self.name = spec["name"]
+        self.endpoint = spec.get("endpoint", "")
+        self.process = self.down = None
+        self.profile = {"max_input_tokens": spec.get("n_ctx", 2048), "n_embd": 3, "latency_ms": 1}
+        self.texts = []
+        self.tokenized = []
+        Fake.made.append(self)
+
+    def launch(self, job):
+        job.check()
+        if self.endpoint in Fake.offline:
+            raise Problem("无法连接外部模型。", 503)
+
+    def ping(self, timeout=4):
+        down = self.endpoint in Fake.offline
+        return {"status": "offline" if down else "online", "http_status": None, "latency_ms": None}
+
+    def count(self, text):
+        self.tokenized.append(text)
+        return len(text)
+
+    def embed(self, texts, query=False):
+        self.texts += texts
+        return [[1.0, 0.5, 0.2] for _ in texts]
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    Fake.offline = set()
+    Fake.made = []
+    monkeypatch.setattr("rag.models.Client", Fake)
+    monkeypatch.setattr("rag.indexing.Client", Fake)
+    return Fake
+
+
+def point(service, **changes):
+    settings = service.settings
+    settings.save(embedding=settings.cfg.embedding.model_dump() | changes)
+
+
+def test_unreachable_model_is_retried(service, fake):
+    point(service, endpoint="http://a", model="m")
+    fake.offline = {"http://a"}
+    service.models.restore()
+    assert service.models.state("embedding")["state"] == "failed"
+    service.models.tend()
+    fake.offline = set()
+    service.models.tend()
+    assert "embedding" not in service.models.clients, "waits before the next attempt"
+    service.models.failures.clear()
+    service.models.tend()
+    assert service.models.state("embedding")["state"] == "ready" and not service.models.wanted
+    # A connected service that goes away is reported, and used again once it is back.
+    fake.offline = {"http://a"}
+    service.models.check_external()
+    assert service.models.state("embedding")["state"] == "failed"
+    assert service.models.expected() == {}
+    fake.offline = set()
+    service.models.check_external()
+    assert service.models.state("embedding")["state"] == "ready"
+    assert set(service.models.expected()) == {"embedding"}
+
+
+def test_edited_configuration_replaces_the_old_service(service, fake, books, job):
+    point(service, endpoint="http://old", model="m")
+    service.models.restore()
+    service.bootstrap()
+    (books / "a.txt").write_text("public")
+    service.watch.scan(job)
+    old = fake.made[0]
+    assert old.texts and not service.models.outdated()
+    old.texts.clear()
+
+    # Disabled: neither documents nor questions leave, but files stay searchable.
+    point(service, enabled=False)
+    (books / "b.txt").write_text("private words")
+    assert service.watch.scan(job)["indexed_files"] == 1
+    assert search(service, "private", 5)["mode"] == "keyword"
+    assert search(service, "private", 5)["count"] == 1 and not old.texts
+    assert service.models.outdated()
+
+    def restarted():
+        service.models.clients.clear()
+        service.models.restore()
+
+    restarted()
+    assert not service.models.clients
+
+    # Another address in the file wins over the remembered one and needs its own index.
+    point(service, enabled=True, endpoint="http://new")
+    restarted()
+    assert {slot: c.endpoint for slot, c in service.models.clients.items()} == {
+        "candidate": "http://new"
+    }
+    assert not old.texts
+    # Removed from the file.
+    point(service, endpoint="")
+    restarted()
+    assert not service.models.clients
+
+
+def test_queued_restart_uses_the_current_selection(service, fake, job):
+    service.models.load(job, external("reranker", "http://one", "a"))
+    service.models.load(job, external("reranker", "http://two", "b"))
+    # The request only names the role, so it cannot bring an older selection back.
+    service.models.load(job, slot="reranker")
+    assert service.models.clients["reranker"].endpoint == "http://two"
+
+
+def test_activating_old_version_honors_disabled_embedding(service, fake, books, job):
+    models = service.models
+    models.load(job, external("embedding", "http://first", "a"))
+    first = service.index.build(job, 100)["version"]
+    models.load(job, external("embedding", "http://second", "b"))
+    current = service.index.build(job, 100)["version"]
+    point(service, enabled=False)
+    models.clients.clear()
+    models.restore()
+    (books / "new.txt").write_text("private")
+    assert service.watch.scan(job)["indexed_files"] == 1
+    with pytest.raises(Problem, match="已停用"):
+        service.index.build(job, version=first)
+    assert service.db.version() == current and len(fake.made) == 2
+    assert all(not c.texts and not c.tokenized for c in fake.made)
+    assert search(service, "private", 1)["count"] == 1
+
+
+def test_disabling_embedding_stops_subsequent_batches(service, fake, books, job, monkeypatch):
+    point(service, batch_size=1)
+    (books / "a.txt").write_text("text " * 100)
+    service.watch.scan(job)
+    service.models.load(job, external("embedding", "http://new", "new"))
+    model = service.models.clients["candidate"]
+    embed = model.embed
+
+    def disable_after_request(texts):
+        result = embed(texts)
+        point(service, enabled=False)
+        return result
+
+    monkeypatch.setattr(model, "embed", disable_after_request)
+    with pytest.raises(Problem, match="已停用"):
+        service.index.build(job, 50)
+    assert len(model.texts) == 1 and service.db.version() == "keyword"
+    assert service.db.count("documents", "status='ready'") == 1
+
+
+def test_disabled_models_receive_no_status_or_background_probes(admin, fake, monkeypatch):
+    service = admin.app.state.service
+    models = service.models
+    job = Progress(service.db)
+    models.load(job, external("embedding", "http://first", "a"))
+    service.index.build(job, 100)
+    models.load(job, external("reranker", "http://second", "b"))
+    service.settings.save(embedding={"enabled": False}, reranker={"enabled": False})
+    monkeypatch.setattr(fake, "ping", lambda self: pytest.fail("contacted a disabled service"))
+    models.check_external()
+    status = admin.get("/status").json()
+    assert status["embedding"]["status"] == status["reranker"]["status"] == "disabled"
+    assert admin.post("/api/v1/manager/indexes/previous/activate").status_code == 409
+
+
+def test_disabled_folders_skip_tokenization_build_and_repair(admin, fake, books, tmp_path):
+    service = admin.app.state.service
+    job = Progress(service.db)
+    hidden = service.watch.folders()[0]["id"]
+    (books / "private.txt").write_text("restricted")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "ok.txt").write_text("visible")
+    service.watch.change(None, {"path": str(other)})
+    assert service.watch.scan(job)["indexed_files"] == 2
+    doc = service.db.one("SELECT doc_id FROM documents WHERE folder_id=?", (hidden,))
+    service.watch.change(hidden, {"enabled": False})
+    service.models.load(job, external("embedding", "http://new", "new"))
+    model = service.models.clients["candidate"]
+    assert service.index.plan()["documents"] == 1 and model.tokenized == ["visible"]
+    preview = admin.post("/api/v1/manager/chunk-preview", json=doc)
+    assert preview.status_code == 409
+    service.index.build(job, 100)
+    service.index.repair(job)
+    assert service.index.plan()["estimated_chunks"] == 1
+    assert len(model.texts) == 1 and "visible" in model.texts[0]
+    assert not any("restricted" in text for text in model.texts + model.tokenized)
+    # Enabling a folder also wakes the background repair worker. Serialize with it
+    # just like Watcher.loop does so this assertion observes a completed repair.
+    with service.watch.lock:
+        service.watch.change(hidden, {"enabled": True})
+        service.index.repair(job)
+    assert any("restricted" in text for text in model.texts)
+    assert service.index.plan()["estimated_chunks"] == 2
+    assert search(service, "restricted", 1)["items"][0]["doc_id"] == doc["doc_id"]
+
+
+def test_replaced_model_does_not_retry_over_a_new_candidate(service, fake, job):
+    models = service.models
+    models.load(job, external("embedding", "http://first", "a"))
+    service.index.build(job, 100)
+    models.clients.clear()
+    fake.offline = {"http://first"}
+    models.restore()
+    models.tend()
+    assert "embedding" in models.wanted and "embedding" in models.failures
+    models.load(job, external("embedding", "http://second", "b"))
+    service.index.build(job, 100)
+    models.load(job, external("embedding", "http://third", "c"))
+    fake.offline.clear()
+    models.tend()
+    assert models.clients["embedding"].name == "b" and models.clients["candidate"].name == "c"
+    assert not models.wanted and not models.failures
+
+
+def test_offline_models_are_skipped_until_the_next_healthy_probe(service, fake, job, books):
+    (books / "a.txt").write_text("keyword")
+    service.watch.scan(job)
+    models = service.models
+    models.load(job, external("embedding", "http://first", "a"))
+    service.index.build(job, 100)
+    embed = models.clients["embedding"]
+    embed.texts.clear()
+    models.load(job, external("reranker", "http://second", "b"))
+    fake.offline = {"http://first", "http://second"}
+    models.check_external()
+    result = search(service, "keyword", 1)
+    assert result["mode"] == "keyword" and result["count"] == 1
+    assert not embed.texts and not models.clients["reranker"].tokenized
+    fake.offline.clear()
+    models.check_external()
+    models.drop("reranker")
+    assert search(service, "keyword", 1)["mode"] == "hybrid"
+    assert embed.texts == ["keyword"]
+
+
+@pytest.mark.parametrize("outcome", ["load_error", "cancel", "drop", "build_error", "success"])
+def test_save_memory_never_needs_two_models(service, books, job, fake, monkeypatch, outcome):
+    live = set()
+
+    class Limited(fake):
+        def launch(self, job):
+            if live:
+                raise Problem("no memory")
+            live.add(self.name)
+            if self.name == "new" and outcome == "cancel":
+                raise Cancelled
+            super().launch(job)
+
+        def close(self):
+            live.discard(self.name)
+
+        def embed(self, texts, query=False):
+            if self.name == "new" and outcome == "build_error":
+                raise Problem("build failed")
+            return super().embed(texts, query)
+
+    monkeypatch.setattr("rag.models.Client", Limited)
+    models = service.models
+    (books / "doc.txt").write_text("content")
+    service.watch.scan(job)
+    original = {"role": "embedding", "runtime": "managed", "name": "old", "model_id": "old"}
+    models.load(job, original)
+    first = service.index.build(job, 100)["version"]
+    new = original | {"name": "new", "model_id": "new"}
+    if outcome == "load_error":
+        fake.offline = {"unavailable"}
+        with pytest.raises(Problem, match="无法连接"):
+            models.load(job, new | {"endpoint": "unavailable"}, strategy="save_memory")
+    elif outcome == "cancel":
+        with pytest.raises(Cancelled):
+            models.load(job, new, strategy="save_memory")
+    else:
+        models.load(job, new, strategy="save_memory")
+        assert live == {"new"} and models.state("embedding")["state"] == "stopped"
+        assert search(service, "content", 1)["mode"] == "keyword"
+        assert service.index.plan()["ready"]
+        if outcome == "drop":
+            # Restart while waiting for confirmation, then abandon the change.
+            models.close()
+            models.clients.clear()
+            models.paused = False
+            models.restore()
+            assert models.paused and live == {"new"}
+            models.drop("candidate")
+        elif outcome == "build_error":
+            with pytest.raises(Problem, match="build failed"):
+                service.index.build(job, 100)
+        else:
+            service.index.build(job, 100)
+    expected = "new" if outcome == "success" else "old"
+    assert live == {expected} and models.use("embedding").name == expected
+    assert (service.db.version() == first) == (expected == "old")
+    assert not models.paused and not models.wanted and "candidate" not in models.clients
+    assert search(service, "content", 1)["mode"] == "hybrid"
+
+
+def test_shutdown_waits_for_a_model_already_terminating(service):
+    class SlowExit:
+        signals = 0
+        done = False
+
+        def poll(self):
+            return 0 if self.done else None
+
+        def terminate(self):
+            self.signals += 1
+
+        def wait(self, timeout):
+            assert self.signals == 1
+            self.done = True
+
+    client = Client(service.settings, {"role": "embedding", "name": "slow", "runtime": "managed"})
+    client.process = SlowExit()
+    service.models.clients["embedding"] = client
+    service.models.abort()
+    assert client.process.signals == 1 and not client.process.done
+    service.models.close()
+    assert client.process.done and client.process.signals == 1
+
+
+def test_shutdown_interrupts_a_loading_model(service, tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("Needs an executable script.")
+    server = tmp_path / "llama-server"
+    server.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    server.chmod(0o700)
+    path = tmp_path / "embed.gguf"
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+    service.settings.save(models={"llama_server_path": str(server), "directories": [str(tmp_path)]})
+    spec = service.models.select("embedding", gguf(path)["model_id"], {})
+    service.db.write("INSERT INTO profiles VALUES('embedding',?,'{}')", (encode(spec),))
+    service.worker.start()
+    for _ in range(200):
+        client = service.models.starting
+        if client and client.process and client.pidfile and client.pidfile.exists():
+            break
+        time.sleep(0.02)
+    process = client.process
+    started = time.monotonic()
+    service.models.abort()
+    service.worker.join(10)
+    assert not service.worker.is_alive() and time.monotonic() - started < 8
+    assert process.poll() is not None
+    assert not list(service.settings.data.glob("llama-*.pid"))
