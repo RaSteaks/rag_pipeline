@@ -1,3 +1,5 @@
+import os
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -6,6 +8,7 @@ import yaml
 
 from rag.config import Settings
 from rag.jobs import Progress
+from rag.parsing import content_hash
 from rag.retrieval import search
 from rag.service import Service
 
@@ -75,6 +78,33 @@ def test_move_out_of_scope_during_walk_is_purged(service, job, books, monkeypatc
     service.watch.scan(job)
     assert search(service, "moved", 1)["count"] == 0
     assert (sub / "a.txt").is_file()
+
+
+def test_bulk_moves_with_same_signature_and_duplicate_contents(service, job, books, monkeypatch):
+    stamp = 1_700_000_000_000_000_000
+    for i in range(12):
+        path = books / f"before-{i}.txt"
+        path.write_text(f"Duplicate pair {i // 2}")
+        os.utime(path, ns=(stamp, stamp))
+    service.watch.scan(job)
+    before = service.db.rows("SELECT doc_id,relative_path,revision,content FROM documents")
+    for i, doc in enumerate(reversed(before)):
+        (books / doc["relative_path"]).rename(books / f"after-{i}.txt")
+    reads = Counter()
+
+    def counted(path):
+        reads[path] += 1
+        return content_hash(path)
+
+    monkeypatch.setattr("rag.watch.content_hash", counted)
+    result = service.watch.scan(job)
+    assert result["indexed_files"] == result["deleted_files"] == 0
+    # A volume without change markers also needs a final unchanged-file check.
+    assert len(reads) == len(before) and max(reads.values()) <= 2
+    after = service.db.rows("SELECT doc_id,relative_path,revision FROM documents")
+    assert {d["doc_id"]: d["revision"] for d in after} == {d["doc_id"]: d["revision"] for d in before}
+    expected = {d["doc_id"]: d["content"] for d in before}
+    assert all(content_hash(books / d["relative_path"]) == expected[d["doc_id"]] for d in after)
 
 
 def test_new_file_excluded_before_claim_never_enters_catalogue(service, books):

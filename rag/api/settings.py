@@ -60,9 +60,7 @@ def router(s):
             "port": cfg.server.port,
             "download_proxy": cfg.download_proxy,
             "deleted_retention_days": cfg.deleted_retention_days,
-            "retrieval": cfg.retrieval.model_dump(
-                include={"vector_top_k", "bm25_top_k", "rrf_top_k", "final_top_k", "max_chunks_per_doc"}
-            ),
+            "retrieval": cfg.retrieval.model_dump(include=set(Retrieval.model_fields)),
             "restart_required": cfg.server.port != settings.port
             or cfg.access.mode != settings.mode
             or s.models.outdated(),

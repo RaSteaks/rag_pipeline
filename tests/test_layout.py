@@ -122,7 +122,9 @@ def test_preview_refuses_unpublished_replacement(admin, books):
     def save(text):
         with pymupdf.open() as book:
             book.new_page().insert_text((60, 150), text)
-            path.write_bytes(book.tobytes())
+            # Random PDF trailer IDs can serialize to different lengths. This
+            # test needs identical sizes so only a content check catches the edit.
+            path.write_bytes(book.tobytes(no_new_id=True))
 
     folder = admin.get("/api/v1/manager/folders").json()["items"][0]
     assert (

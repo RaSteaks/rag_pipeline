@@ -1,14 +1,20 @@
 import { api, query } from "../api.js";
 import { h, put, num, dateTime, empty, pager } from "../dom.js";
 import { heading, action, confirm, table, cell } from "./common.js";
+import retrieval from "./retrieval.js";
 
 export default async function logs(ctx) {
-  const view = ctx.params.get("view") === "history" ? "history" : "logs";
+  const view = ctx.params.get("view") || "logs";
   const tabs = h("nav", { class: "tabs", "aria-label": "日志类型" },
     h("a", { href: "/manager/logs", "aria-current": view === "logs" ? "page" : null }, "运行日志"),
-    h("a", { href: "/manager/logs?view=history", "aria-current": view === "history" ? "page" : null }, "搜索记录"));
+    h("a", { href: "/manager/logs?view=history", "aria-current": view === "history" ? "page" : null }, "搜索记录"),
+    h("a", { href: "/manager/logs?view=retrieval", "aria-current": view === "retrieval" ? "page" : null }, "检索诊断"));
   const box = h("div");
-  if (view === "logs") {
+  if (view === "retrieval") {
+    put(ctx.main, heading("日志"), tabs, box);
+    return retrieval(ctx, box);
+  }
+  if (view !== "history") {
     let refresh = null;
     const level = h("select", { "aria-label": "级别", onchange: () => refresh() },
       [["INFO", "全部"], ["WARNING", "警告和错误"], ["ERROR", "只看错误"], ["DEBUG", "包含调试信息"]].map(([v, t]) => h("option", { value: v }, t)));

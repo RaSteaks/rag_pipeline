@@ -58,6 +58,68 @@ def test_links_are_read_in_parts(library):
     assert links_for(library)[1]
 
 
+def test_vector_batches_resume_and_match_reordered_ids(library, monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    graph = library.graph
+    rows = graph.nodes()
+    version = library.db.version()
+    collection = library.index.collection(version)
+    get = collection.get
+    calls = []
+
+    def reordered(ids, include):
+        calls.append(ids)
+        result = get(ids=ids, include=include)
+        return {key: result[key][::-1] for key in ("ids", "embeddings")}
+
+    monkeypatch.setattr(library.index, "collection", lambda version: collection)
+    monkeypatch.setattr(collection, "get", reordered)
+    monkeypatch.setattr("rag.graph.VECTOR_BATCH", 2)
+    monkeypatch.setattr("rag.graph.time", SimpleNamespace(monotonic=lambda: len(calls)))
+    assert not graph.load(rows, version, 0.5)
+    assert len(graph.vectors) == 2
+    assert graph.load(rows, version, 10)
+    assert list(map(len, calls)) == [2, 2, 1]
+    assert len({key for batch in calls for key in batch}) == 5
+    for row in rows:
+        vector = graph.vectors[row["doc_id"]][1]
+        assert np.argmax(vector) == {"a": 1, "b": 1, "c": 2, "d": 2, "e": 3}[row["title"]]
+
+
+def test_missing_sample_only_invalidates_its_document(library, job):
+    graph = library.graph
+    version = library.db.version()
+    missing = library.db.one("SELECT doc_id,chunk_id FROM chunks LIMIT 1")
+    library.index.collection(version).delete(ids=[missing["chunk_id"]])
+    library.index.suspect = False
+    rows = graph.nodes()
+    assert graph.load(rows, version, 10)
+    assert set(graph.vectors) == {d["doc_id"] for d in rows} - {missing["doc_id"]}
+    assert library.index.suspect
+    library.index.repair(job)
+    assert graph.load(rows, version, 10)
+    assert graph.vectors[missing["doc_id"]][1] is not None
+
+
+def test_long_document_samples_span_the_published_revision(books, service, job):
+    import numpy as np
+
+    # With 97 chunks the stride is three. The last sample matters, and no
+    # intervening display text should contribute to the document direction.
+    words = ["camera", "display", "display"] * 32 + ["audio"]
+    (books / "many.md").write_text("\n\n".join(f"# Part {i}\n\n{word}" for i, word in enumerate(words)))
+    service.watch.scan(job)
+    service.models.clients["candidate"] = Topics(dim=4)
+    service.index.build(job, 80)
+    (doc,) = service.graph.snapshot()["documents"]
+    vector = service.graph.vectors[doc["doc_id"]][1]
+    expected = np.array([33, 128, 0, 4])
+    np.testing.assert_allclose(vector, expected / np.linalg.norm(expected), rtol=1e-6)
+
+
 def test_links_are_optional(library, monkeypatch):
     def broken(*args):
         raise ValueError

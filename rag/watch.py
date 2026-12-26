@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import unicodedata
+from collections import defaultdict
 from pathlib import Path
 
 from . import book_views, books, legacy_indexes
@@ -318,9 +319,16 @@ class Watcher:
                 "failed_files": 0,
             }
             try:
-                folders = (
-                    self.folders(folder_id) if folder_ids is None else self.selected_folders(folder_ids)
-                )
+                if folder_ids is None:
+                    # The scanner only needs the rules, not the manager's document
+                    # counts and chapter summaries for every folder on each poll.
+                    rows = self.db.rows(
+                        "SELECT * FROM folders WHERE ? IS NULL OR id=? ORDER BY name",
+                        (folder_id, folder_id),
+                    )
+                    folders = [folder_dict(row) for row in rows]
+                else:
+                    folders = self.selected_folders(folder_ids)
                 if source_name:
                     folders = [f for f in folders if f["name"] == source_name]
                 if not folders and (folder_id or source_name):
@@ -371,18 +379,31 @@ class Watcher:
 
     def follow_moves(self, folder, files, known):
         """Keep the document, its links and its index when a file only changed its path."""
-        gone = {}
-        for rel, row in known.items():
+        # Reverse once so popping duplicate originals preserves catalogue order.
+        gone = defaultdict(dict)
+        for rel, row in reversed(known.items()):
             if rel not in files and row["revision"] and row["signature"]:
-                gone.setdefault((row["signature"], row["format"]), []).append(row)
+                group = gone[row["signature"], row["format"]]
+                group.setdefault(row["content"], []).append(row)
         if not gone:
             return
         for rel, sig in files.items():
+            if rel in known:
+                continue
             path = Path(folder["path"]) / rel
-            for row in gone.get((sig, path.suffix.lower()[1:]), []) if rel not in known else []:
-                # Size and time can coincide for unpacked archives. Compare the content too.
-                if row["content"] != content_hash(path):
-                    continue
+            candidates = gone.get((sig, path.suffix.lower()[1:]))
+            if not candidates:
+                continue
+            # Archive entries often share size and mtime. Read once per new path.
+            # Capture the marker before hashing so a concurrent edit still
+            # triggers the unchanged-file check below.
+            changed = change_time(path)
+            content = content_hash(path)
+            matches = candidates.get(content)
+            while matches:
+                row = matches.pop()
+                if not matches:
+                    del candidates[content]
                 old = row["relative_path"]
                 title = path.stem if row["title"] == Path(old).stem else row["title"]
                 # Hash outside the edit lock. A save can reclaim the old row or
@@ -397,16 +418,21 @@ class Watcher:
                         continue
                     if self.wanted(current, rel):
                         self.db.write(
-                            """UPDATE documents SET relative_path=?,title=?,status='ready',
+                            """UPDATE documents SET relative_path=?,title=?,changed=?,status='ready',
                                deleted_at=NULL,purge_at=NULL WHERE doc_id=?""",
-                            (rel, title, row["doc_id"]),
+                            (rel, title, changed, row["doc_id"]),
                         )
-                        row.update(relative_path=rel, title=title, status="ready", deleted_at=None)
+                        row.update(
+                            relative_path=rel,
+                            title=title,
+                            changed=changed,
+                            status="ready",
+                            deleted_at=None,
+                        )
                         known[rel] = row
                     else:
                         self.index.purge(row["doc_id"])
                 del known[old]
-                gone[sig, row["format"]].remove(row)
                 break
 
     def unchanged(self, folder, rel, row):

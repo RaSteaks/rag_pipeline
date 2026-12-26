@@ -18,6 +18,7 @@ import requests
 
 from .catalog import encode, uid
 from .config import Problem, atomic
+from .inference import Slots
 
 GPU_MEMORY_ERRORS = (
     b"out of memory",
@@ -230,12 +231,22 @@ def prefix(name):
     return ""
 
 
+def document_prefix(settings, name):
+    configured = settings.cfg.embedding.document_prefix
+    if configured is not None:
+        return configured
+    key = name.lower()
+    return "passage: " if "e5-" in key and "instruct" not in key else ""
+
+
 class Client:
     def __init__(self, settings, spec):
         self.spec = spec
         self.settings = settings
         self.role = spec["role"]
         self.remote = getattr(settings.cfg, self.role)
+        self.slots = Slots(spec.get("parallel", self.remote.max_in_flight))
+        self.batch_tokenize = self.remote.batch_tokenize
         self.name = spec["name"]
         self.model = self.name
         self.endpoint = spec.get("endpoint", "").removesuffix("/v1")
@@ -460,6 +471,8 @@ class Client:
         self.session.close()
 
     def post(self, path, payload):
+        if self.stopping or (self.profile and not getattr(self.settings.cfg, self.role).enabled):
+            raise Problem("模型已停用。", 409)
         try:
             response = self.session.post(
                 self.endpoint + path,
@@ -478,15 +491,43 @@ class Client:
     def count(self, text):
         if self.byte_count:
             return len(text.encode("utf-8")) + 2
-        return len(self.post("/tokenize", {"content": text, "add_special": True})["tokens"])
+        with self.slots.acquire(self.role == "reranker"):
+            return len(self.post("/tokenize", {"content": text, "add_special": True})["tokens"])
+
+    def count_many(self, texts, *, check=None):
+        # An array is an opt-in extension. Single-input servers may interpret
+        # an array as one mixed prompt, so never use a flat token list as counts.
+        if self.batch_tokenize and not self.byte_count and len(texts) > 1:
+            try:
+                with self.slots.acquire(self.role == "reranker"):
+                    if check:
+                        check()
+                    rows = self.post("/tokenize", {"content": texts, "add_special": True})["tokens"]
+                if (
+                    isinstance(rows, list)
+                    and len(rows) == len(texts)
+                    and all(isinstance(r, list) for r in rows)
+                ):
+                    return list(map(len, rows))
+            except (KeyError, TypeError, Problem) as exc:
+                if isinstance(exc, Problem) and exc.status == 409:
+                    raise
+            self.batch_tokenize = False
+        counts = []
+        for text in texts:
+            if check:
+                check()
+            counts.append(self.count(text))
+        return counts
 
     def embed(self, texts, query=False):
         if query:
-            instruction = self.remote.query_prefix
+            instruction = self.settings.cfg.embedding.query_prefix
             if instruction is None:
                 instruction = prefix(self.name)
             texts = [instruction + text for text in texts]
-        data = self.post("/v1/embeddings", {"model": self.model, "input": texts})
+        with self.slots.acquire(query):
+            data = self.post("/v1/embeddings", {"model": self.model, "input": texts})
         rows = sorted(data["data"], key=lambda x: x["index"])
         vectors = [r["embedding"] for r in rows]
         dim = self.profile["n_embd"] if self.profile else len(vectors[0]) if vectors else 0
@@ -497,9 +538,10 @@ class Client:
         return vectors
 
     def rank(self, query, texts):
-        rows = self.post("/v1/rerank", {"model": self.model, "query": query, "documents": texts})[
-            "results"
-        ]
+        with self.slots.acquire(True):
+            rows = self.post("/v1/rerank", {"model": self.model, "query": query, "documents": texts})[
+                "results"
+            ]
         scores = {row["index"]: float(row["relevance_score"]) for row in rows}
         if set(scores) != set(range(len(texts))) or not all(math.isfinite(x) for x in scores.values()):
             raise Problem("重排结果不完整，请检查重排模型。", 503)
@@ -512,7 +554,8 @@ class Client:
         checks = []
         dim = self.spec.get("n_embd")
         if self.role == "embedding":
-            left, right = self.embed(docs)
+            instruction = document_prefix(self.settings, self.name)
+            left, right = self.embed([instruction + doc for doc in docs])
             dim = len(left)
             vector = self.embed([query], True)[0]
 

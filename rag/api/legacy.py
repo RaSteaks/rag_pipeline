@@ -40,6 +40,7 @@ def router(s):
             min(1000, max(1, body.top_k or s.settings.cfg.retrieval.final_top_k)),
             body.folder_id,
             legacy=True,
+            debug=body.debug,
         )
         data["results"] = data.pop("items")
         return data

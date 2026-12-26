@@ -19,7 +19,11 @@ models:
 embedding:
   endpoint: ""
   model: ""
+  query_prefix: null       # 自动匹配模型，空字符串表示不加前缀
+  document_prefix: null    # 常规 E5 自动使用 "passage: "，更换文档前缀需构建新索引
   batch_size: 16
+  batch_tokenize: false    # 仅对 /tokenize 支持 content 数组并返回逐条 tokens 数组的服务开启
+  max_in_flight: 2         # 外部服务最大并发请求数，本地模型使用其 parallel
   timeout_seconds: 60
   api_key: ""
 reranker:
@@ -28,6 +32,8 @@ reranker:
   model: ""
   timeout_seconds: 20
   max_candidates: 20
+  batch_tokenize: false
+  max_in_flight: 2
   api_key: ""
 retrieval:
   vector_top_k: 30
@@ -36,6 +42,9 @@ retrieval:
   final_top_k: 5
   rrf_k: 60
   max_chunks_per_doc: 2
+  max_expansions: 3        # 0–6，原始问题始终保留，0 关闭额外查询
+  diversity: 0.25          # 0–1，越高越倾向于保留不同内容
+  aliases: {}              # 例如 {"光圈": ["aperture", "f-stop"]}
 
 knowledge_sources: []
 #   - name: 论文

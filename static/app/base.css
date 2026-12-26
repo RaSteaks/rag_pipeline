@@ -47,7 +47,13 @@
   --mono: "SF Mono", Menlo, "Cascadia Mono", Consolas, "PingFang SC", "Microsoft YaHei UI", monospace;
   --reading: var(--sans);
   --reading-size: 1.0625rem;
-  --topbar: 3.75rem;
+  /* 页面与画布共用含安全区的顶栏高度，横屏时让内容避开两侧缺口。 */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-side: max(env(safe-area-inset-left, 0px), env(safe-area-inset-right, 0px));
+  --bar-height: 3.75rem;
+  --topbar: calc(var(--bar-height) + var(--safe-top));
+  --gutter: clamp(1rem, 2.5vw, 2rem);
   --round: 9px;
   --round-l: 14px;
   --cut: 1.5rem;
@@ -134,6 +140,8 @@ html { scroll-padding-top: calc(var(--topbar) + 1rem); -webkit-text-size-adjust:
 body {
   margin: 0;
   min-height: 100vh;
+  min-height: 100dvh;
+  padding-inline: var(--safe-side);
   background: var(--ground);
   color: var(--ink);
   font: 400 0.9375rem/1.6 var(--sans);
@@ -161,14 +169,14 @@ mark { background: var(--lit); color: var(--lit-ink); padding: 0.05em 0.15em; bo
 .pile { width: 1.75rem; height: 1.75rem; flex: none; }
 .spacer { flex: 1; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
-.meta { color: var(--ink-2); font-size: 0.8125rem; }
+.meta { color: var(--ink-2); font-size: 0.8125rem; overflow-wrap: anywhere; }
 div.meta, span.meta { display: flex; flex-wrap: wrap; gap: 0.15rem 1rem; align-items: center; }
 .loading { padding: 4rem 1.5rem; text-align: center; color: var(--ink-2); }
 
 .topbar {
   position: sticky; top: 0; z-index: 20;
   display: flex; align-items: center; gap: 0.35rem;
-  height: var(--topbar); padding: 0 1.25rem;
+  height: var(--topbar); padding: var(--safe-top) var(--gutter) 0;
   background: var(--ground); box-shadow: 0 1px 0 var(--rule);
 }
 .topbar .brand { display: inline-flex; align-items: center; gap: 0.6rem; margin-right: 0.9rem; font-weight: 700; font-size: 1.125rem; color: var(--ink); text-decoration: none; white-space: nowrap; }
@@ -176,6 +184,11 @@ div.meta, span.meta { display: flex; flex-wrap: wrap; gap: 0.15rem 1rem; align-i
 .topbar .nav { padding: 0.4rem 0.75rem; border-radius: var(--round); color: var(--ink-2); font-weight: 550; text-decoration: none; white-space: nowrap; transition: background var(--quick), color var(--quick); }
 .topbar .nav:hover { color: var(--ink); background: var(--fill); }
 .topbar .nav[aria-current] { color: var(--ink); background: var(--fill); }
+.topbar .compact-nav { display: none; }
+.compact-links, .compact-links ul { display: grid; gap: 0.35rem; }
+.compact-links ul { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.compact-links :is(a, button) { display: flex; width: 100%; min-height: 2.8rem; align-items: center; gap: 0.55rem; padding: 0.55rem 0.65rem; border: 0; border-radius: var(--round); background: var(--ground); color: var(--ink); font: inherit; font-weight: 550; text-decoration: none; cursor: pointer; }
+.compact-links [aria-current], .compact-links :is(a, button):hover { background: var(--accent-fill); color: var(--accent); }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem;
@@ -196,16 +209,24 @@ div.meta, span.meta { display: flex; flex-wrap: wrap; gap: 0.15rem 1rem; align-i
 .btn.quiet:hover:not(:disabled) { background: var(--fill); border-color: transparent; color: var(--ink); }
 
 input:not([type=checkbox], [type=radio]), select, textarea {
-  min-height: 2.25rem; padding: 0.35rem 0.7rem; max-width: 100%;
+  min-width: 0; min-height: 2.375rem; padding: 0.35rem 0.7rem; max-width: 100%;
   border: 1px solid var(--rule); border-radius: var(--round);
   background: var(--sheet); color: var(--ink); font: inherit;
   transition: border-color var(--quick);
 }
+/* 原生菜单仍由系统打开。统一闭合时的高度，避免 WebKit 把选择框压成一行文字。 */
+select {
+  appearance: none; padding-right: 2rem; text-overflow: ellipsis;
+  background-image: linear-gradient(45deg, transparent 50%, var(--ink-2) 50%), linear-gradient(135deg, var(--ink-2) 50%, transparent 50%);
+  background-position: right 1rem center, right 0.69rem center;
+  background-size: 0.32rem 0.32rem; background-repeat: no-repeat;
+}
+@media (forced-colors: active) { select { appearance: auto; background-image: none; } }
 input:not([type=checkbox], [type=radio]):hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) { border-color: var(--ink-2); }
 input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: 0; border-color: var(--link); }
 input:disabled { color: var(--ink-2); background: var(--fill); }
 ::placeholder { color: var(--ink-2); opacity: 1; }
-.field { display: grid; gap: 0.3rem; }
+.field { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 0.3rem; }
 .field-label, legend { font-weight: 600; }
 .hint { display: block; color: var(--ink-2); font-size: 0.8125rem; font-weight: 400; }
 .check { display: flex; gap: 0.6rem; align-items: flex-start; }
@@ -224,26 +245,28 @@ input:disabled { color: var(--ink-2); background: var(--fill); }
 .tag.warn { background: var(--warn-fill); color: var(--warn); }
 .tag.bad { background: var(--bad-fill); color: var(--bad); }
 .tag.good { background: var(--good-fill); color: var(--good); }
-.notice { padding: 0.7rem 1rem; border-radius: var(--round); background: var(--fill); }
+.notice { padding: 0.7rem 1rem; border-radius: var(--round); background: var(--fill); overflow-wrap: anywhere; }
 .notice.warn { background: var(--warn-fill); color: var(--warn); }
 .notice.error { background: var(--bad-fill); color: var(--bad); }
 .empty { padding: 3.5rem 1rem; display: grid; gap: 0.6rem; justify-items: center; text-align: center; }
 .empty h2 { font-size: 1.25rem; }
 .empty p { color: var(--ink-2); max-width: 32rem; }
 .empty .btn { margin-top: 0.5rem; }
-.pager { display: flex; align-items: center; justify-content: center; gap: 1rem; padding: 1.5rem 0; font-variant-numeric: tabular-nums; }
+.pager { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 0.75rem; padding: 1.5rem 0; font-variant-numeric: tabular-nums; }
 
-dialog { color: var(--ink); background: var(--sheet); border: 0; padding: 0; box-shadow: var(--lift-2); }
+html:has(dialog[open]) { overflow: hidden; }
+dialog { color: var(--ink); background: var(--sheet); border: 0; padding: 0; box-shadow: var(--lift-2); overscroll-behavior: contain; }
 dialog::backdrop { background: rgb(26 14 44 / 0.45); }
-.dialog { width: min(30rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); border-radius: var(--round-l); overflow: auto; }
-.dialog.wide { width: min(52rem, calc(100vw - 2rem)); }
-.dialog-form { padding: 1.5rem; display: grid; gap: 1.1rem; }
+.dialog { width: 30rem; max-width: calc(100% - 2 * (var(--safe-side) + 1rem)); max-height: calc(100dvh - 2rem - var(--safe-top) - var(--safe-bottom)); border-radius: var(--round-l); overflow: auto; }
+.dialog.wide { width: 52rem; }
+.dialog-form { padding: clamp(1rem, 4vw, 1.5rem); display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.1rem; overflow-wrap: anywhere; }
 .dialog-form > h2 { font-size: 1.25rem; }
-.dialog-body { display: grid; gap: 1rem; min-width: 0; }
-.dialog-actions { display: flex; justify-content: flex-end; gap: 0.6rem; }
+.dialog-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; min-width: 0; }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.6rem; }
+.dialog-actions .btn { max-width: 100%; white-space: normal; }
 
-#toasts { position: fixed; z-index: 100; right: 1rem; bottom: 1rem; left: 1rem; display: grid; gap: 0.5rem; justify-items: end; pointer-events: none; }
-.toast { max-width: 26rem; padding: 0.7rem 1.05rem; border-radius: var(--round); background: var(--ink); color: var(--ground); box-shadow: var(--lift-2); }
+#toasts { position: fixed; z-index: 100; inset-inline: calc(1rem + var(--safe-side)); bottom: calc(1rem + var(--safe-bottom)); display: grid; gap: 0.5rem; justify-items: end; pointer-events: none; }
+.toast { max-width: min(26rem, 100%); overflow-wrap: anywhere; padding: 0.7rem 1.05rem; border-radius: var(--round); background: var(--ink); color: var(--ground); box-shadow: var(--lift-2); }
 .toast.error { background: var(--bad); color: var(--sheet); }
 
 /* 右上角切掉一块，和图标里的文档一样。不支持 corner-shape 的浏览器显示为圆角 */
@@ -251,7 +274,7 @@ dialog::backdrop { background: rgb(26 14 44 / 0.45); }
 
 /* 登录 */
 .login { background: var(--sky) fixed; }
-.login main { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: center; gap: clamp(1.5rem, 5vw, 5rem); max-width: 72rem; margin: 0 auto; padding: 2rem clamp(1.5rem, 5vw, 4rem); }
+.login main { min-height: 100vh; min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: center; gap: clamp(1.5rem, 5vw, 5rem); max-width: 72rem; margin: 0 auto; padding: calc(2rem + var(--safe-top)) clamp(1.5rem, 5vw, 4rem) calc(2rem + var(--safe-bottom)); }
 .login-art { justify-self: end; width: min(26rem, 100%); }
 .login-art img { display: block; width: 100%; height: auto; }
 .login-form { width: min(24rem, 100%); display: grid; gap: 1.1rem; }
@@ -264,10 +287,21 @@ dialog::backdrop { background: rgb(26 14 44 / 0.45); }
   .login main { grid-template-columns: minmax(0, 1fr); align-content: center; justify-items: center; }
   .login-art { justify-self: center; width: 9rem; }
 }
-@media (max-width: 40rem) {
-  .topbar { padding: 0 1rem; }
-  .btn, input:not([type=checkbox], [type=radio]), select { min-height: 2.75rem; }
+@media (max-width: 40rem), (pointer: coarse) {
+  :root { --bar-height: 3.5rem; }
+  .btn, .topbar :is(.brand, .nav), input:not([type=checkbox], [type=radio]), select { min-height: 2.75rem; }
+  .topbar .btn { min-width: 2.75rem; }
   input:not([type=checkbox], [type=radio]), select, textarea { font-size: 1rem; }
+  .segmented span { padding-block: 0.65rem; }
+  .check input { width: 1.1rem; height: 1.1rem; }
+  .login-art { width: min(7rem, 17dvh); }
+}
+@media (max-height: 30rem) {
+  :root { --bar-height: 3.125rem; }
+  .login-art { display: none; }
+  .login main { grid-template-columns: minmax(0, 1fr); justify-items: center; padding-block: calc(1rem + var(--safe-top)) calc(1rem + var(--safe-bottom)); }
+  .login-form { gap: 0.6rem; }
+  .login-form h1 { font-size: 1.6rem; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .dialog[open] { animation: rise 0.22s cubic-bezier(0.2, 0.8, 0.2, 1); }

@@ -15,10 +15,17 @@ from rag.config import Problem, Settings
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    query = commands.add_parser("search")
-    query.add_argument("query")
-    query.add_argument("--top-k", type=int, default=5)
-    query.add_argument("--debug", action="store_true")
+    for name in ("search", "context"):
+        query = commands.add_parser(name)
+        query.add_argument("query")
+        query.add_argument("--top-k", type=int, default=5)
+        query.add_argument("--folder-id")
+        query.add_argument("--debug", action="store_true")
+        if name == "context":
+            query.add_argument("--max-tokens", type=int, default=4096)
+            query.add_argument("--neighbors", type=int, choices=(0, 1, 2), default=1)
+            query.add_argument("--no-parent", action="store_false", dest="include_parent")
+            query.add_argument("--no-follow-links", action="store_false", dest="follow_links")
     sync = commands.add_parser("sync")
     sync.add_argument("--source", dest="source_name")
     sync.add_argument("--rebuild", action="store_true")
@@ -48,7 +55,8 @@ def main():
     client.trust_env = False
     if token:
         client.headers["Authorization"] = "Bearer " + token
-    url = f"http://127.0.0.1:{settings.cfg.server.port}/{command}"
+    endpoint = "api/v1/context" if command == "context" else command
+    url = f"http://127.0.0.1:{settings.cfg.server.port}/{endpoint}"
     try:
         response = client.request(
             "GET" if command == "stats" else "POST",

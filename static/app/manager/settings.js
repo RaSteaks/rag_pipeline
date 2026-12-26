@@ -64,14 +64,25 @@ export default async function settings(ctx) {
       if (job) follow(ctx, job.job_id, installBox, (j) => { if (j.state === "succeeded") reload(); });
     }))),
     panel("搜索与保留", saveForm([h("div", { class: "grid-3" },
-      number("final_top_k", "默认返回条数", r.final_top_k, 1, 50),
+      number("final_top_k", "旧版接口默认返回条数", r.final_top_k, 1, 50),
       number("max_chunks_per_doc", "每份文档最多条数", r.max_chunks_per_doc, 1, 50),
       number("deleted_retention_days", "删除后保留天数", s.deleted_retention_days, 1, 3650, "源文件删除后，内容还能搜索多久"),
       number("vector_top_k", "语义候选数", r.vector_top_k, 1, 1000),
       number("bm25_top_k", "关键词候选数", r.bm25_top_k, 1, 1000),
-      number("rrf_top_k", "参与重排的条数", r.rrf_top_k, 1, 1000))],
+      number("rrf_top_k", "融合候选数", r.rrf_top_k, 1, 1000),
+      number("max_expansions", "最多扩展查询数", r.max_expansions, 0, 6, "0 关闭额外召回，仍识别原问题里的术语"),
+      number("diversity", "内容多样性（%）", Math.round(r.diversity * 100), 0, 100, "值越高，越少展示内容相似的切片"))],
     (d) => patch({ deleted_retention_days: Number(d.get("deleted_retention_days")),
-      retrieval: Object.fromEntries(["final_top_k", "max_chunks_per_doc", "vector_top_k", "bm25_top_k", "rrf_top_k"].map((k) => [k, Number(d.get(k))])) }))),
+      retrieval: { ...Object.fromEntries(["final_top_k", "max_chunks_per_doc", "vector_top_k", "bm25_top_k", "rrf_top_k", "max_expansions"].map((k) => [k, Number(d.get(k))])),
+        diversity: Number(d.get("diversity")) / 100 } }))),
+    panel("检索术语", saveForm([
+      field("自定义别名", h("textarea", { class: "mono code", name: "aliases", rows: "5", spellcheck: false },
+        JSON.stringify(r.aliases, null, 2)), '填写 JSON 对象，例如 {"光圈": ["aperture", "f-stop"]}。清空自定义项请填 {}。'),
+    ], (d) => {
+      let aliases;
+      try { aliases = JSON.parse(d.get("aliases")); } catch { throw new Error("别名格式无效，请检查引号、逗号和括号。"); }
+      return patch({ retrieval: { aliases } });
+    })),
     panel("接口令牌", h("p", { class: "meta" }, "供 OpenClaw 等程序调用搜索和同步接口，不能进入管理页面。"),
       h("p", {}, token.configured ? "已设置令牌。" : "还没有令牌。"),
       h("div", { class: "actions" }, action(token.configured ? "重新生成" : "生成令牌", async () => {

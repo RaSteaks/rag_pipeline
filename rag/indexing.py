@@ -6,15 +6,17 @@ import sys
 import threading
 import time
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 from . import chunking
 from .catalog import encode, section_ring, uid
 from .config import Problem
+from .inference import fingerprint
 from .jobs import Cancelled
-from .llama import Client, digest
+from .llama import Client, digest, document_prefix
 from .parsing import notes, parse_file
-from .retrieval import terms
+from .queries import terms
 
 PURGE_WINDOW = 100
 
@@ -84,20 +86,31 @@ class Index:
                 "rag-" + version, metadata={"hnsw:space": "cosine"}, embedding_function=None
             )
 
-    def identity(self, model, target):
-        return digest([model.spec["model_id"], model.profile["n_embd"], target, chunking.VERSION])
+    def identity(self, model, target, prefix=None):
+        if prefix is None:
+            prefix = document_prefix(self.settings, model.name)
+        return digest(
+            [model.spec["model_id"], model.profile["n_embd"], target, chunking.VERSION, prefix]
+        )
 
     def outline(self, id):
-        items = self.db.rows("SELECT * FROM sections WHERE doc_id=? ORDER BY position", (id,))
+        # Read both lists from the same published revision, then decode outside the lock.
+        with self.db.lock:
+            items = self.db.rows("SELECT * FROM sections WHERE doc_id=? ORDER BY position", (id,))
+            blocks = self.db.rows(
+                """SELECT b.*,m.attributes FROM sections s JOIN blocks b ON b.section_id=s.section_id
+                   LEFT JOIN block_meta m ON m.block_id=b.block_id
+                   WHERE s.doc_id=? ORDER BY s.position,b.position""",
+                (id,),
+            )
+        by_id = {s["section_id"]: s for s in items}
         for s in items:
             s["path"] = json.loads(s["path"])
-            s["blocks"] = self.db.rows(
-                """SELECT b.*,m.attributes FROM blocks b LEFT JOIN block_meta m
-                ON m.block_id=b.block_id WHERE section_id=? ORDER BY position""",
-                (s["section_id"],),
-            )
-            for b in s["blocks"]:
-                b.update(json.loads(b.pop("attributes") or "{}"))
+            s["blocks"] = []
+        for b in blocks:
+            if attributes := b.pop("attributes"):
+                b.update(json.loads(attributes))
+            by_id[b["section_id"]]["blocks"].append(b)
         return items
 
     def plan(self, target=None, estimate=True):
@@ -120,7 +133,7 @@ class Index:
             and not changes
             and active["version"] != self.identity(embed, active["target_tokens"])
         ):
-            changes.append("向量维度或切片规则已更新")
+            changes.append("向量维度、文档前缀或切片规则已更新")
         counts = self.db.one(
             """SELECT count(*) docs, count(*) FILTER (WHERE d.revision IS NULL OR d.status='failed') pending
                FROM documents d JOIN folders f ON f.id=d.folder_id WHERE f.enabled"""
@@ -162,7 +175,7 @@ class Index:
                     tokens = 0
                     for row in sample:
                         self.check_embedding(row["id"])
-                        tokens += embed.count(row["body"])
+                        tokens += embed.count(document_prefix(self.settings, embed.name) + row["body"])
                     chars = sum(len(row["body"]) for row in sample)
                     estimated = max(
                         stats["sections"],
@@ -199,23 +212,67 @@ class Index:
         if folder_id and not self.db.count("folders", "id=? AND enabled", (folder_id,)):
             raise Problem("文件夹已停用或移除。", 409)
 
-    def split(self, doc, outline, model, target, job=None):
-        # Tokenization can itself send the text to an external service. Recheck
-        # the current scope even for a preview or a long-running build.
+    def split(self, doc, outline, model, target, job=None, *, spec=None, reused=None):
+        context = json.loads(doc["prefix"]) if doc.get("prefix") else None
+        # A historical collection retains its original input contract when
+        # repaired, reactivated or extended after a configuration change.
+        if spec is None:
+            spec = {
+                "chunk_version": chunking.VERSION,
+                "document_prefix": document_prefix(self.settings, getattr(model, "name", "")),
+            }
+        prefix = spec.get("document_prefix", "")
+        prefetched = {}
+        if model and getattr(model, "batch_tokenize", False):
+            # Heading paths are known before the sequential packing decisions.
+            # Do not pre-tokenize paragraphs that may never be sent individually.
+            headings = dict.fromkeys(
+                " / ".join(s["path"]) + "\n\n"
+                for s in chunking.searchable(outline, context)
+                if not reused or s["section_id"] not in reused
+            )
+            inputs = [h for h in headings if len(h) <= target * 16]
+
+            def check():
+                if job:
+                    job.check()
+                self.check_embedding(doc["folder_id"])
+
+            for pos in range(0, len(inputs), 32):
+                batch = inputs[pos : pos + 32]
+                lengths = model.count_many([prefix + h for h in batch], check=check)
+                prefetched.update(zip(batch, lengths, strict=True))
+
+        # Fitting and emitting a slice often count the same text. Keep only recent
+        # exact inputs, local to this document and tokenizer (counts are not additive).
+        @lru_cache(maxsize=16)
+        def tokens(text):
+            # Tokenization itself may send text to an external service.
+            self.check_embedding(doc["folder_id"])
+            return model.count(prefix + text)
+
         def count(text):
             if job:
                 job.check()
-            if not model:
-                return len(text)
-            self.check_embedding(doc["folder_id"])
-            return model.count(text)
+            if text in prefetched:
+                return prefetched[text]
+            return tokens(text) if model else len(text)
 
-        context = json.loads(doc["prefix"]) if doc.get("prefix") else None
-        return chunking.chunk(outline, count, target, context)
+        return chunking.chunk(
+            outline, count, target, context, adaptive=spec.get("chunk_version", 4) >= 5, reused=reused
+        )
 
     def stage(self, doc, outline, model, version, target, job):
         job.check()
-        chunks = self.split(doc, outline, model, target, job)
+        spec = None
+        reused, previous = {}, {}
+        if model:
+            spec = json.loads(
+                self.db.one("SELECT spec FROM versions WHERE version=?", (version,), True)["spec"]
+            )
+            if doc.get("previous_revision"):
+                reused, previous = self.reusable(doc, outline, version)
+        chunks = self.split(doc, outline, model, target, job, spec=spec, reused=reused)
         if not chunks:
             raise Problem("未生成有效切片，请检查源文件。")
         for c in chunks:
@@ -229,9 +286,32 @@ class Index:
                     job.check()
                     self.check_embedding(doc["folder_id"])
                     batch = chunks[i : i + size]
-                    vectors = model.embed([c["text"] for c in batch])
-                    if len(vectors) != len(batch):
+                    keys = [previous.get(fingerprint(c["text"])) if previous else None for c in batch]
+                    ids = list(dict.fromkeys(key for key in keys if key))
+                    available = {}
+                    if ids:
+                        result = collection.get(ids=ids, include=["embeddings"])
+                        found = result["embeddings"]
+                        if found is not None and len(found) == len(result["ids"]):
+                            available = dict(zip(result["ids"], found))
+                    # A partial read is normal after a repair or collection loss.
+                    # Generate only missing inputs, then publish all under fresh IDs.
+                    texts = [
+                        spec.get("document_prefix", "") + c["text"]
+                        for c, key in zip(batch, keys)
+                        if key not in available
+                    ]
+                    generated = []
+                    if texts:
+                        job.check()
+                        self.check_embedding(doc["folder_id"])
+                        generated = model.embed(texts)
+                    if len(generated) != len(texts):
                         raise Problem("向量数量不完整，请检查模型。", 503)
+                    new = iter(generated)
+                    vectors = [
+                        list(map(float, available[k])) if k in available else next(new) for k in keys
+                    ]
                     ids = [c["chunk_id"] for c in batch]
                     staged.extend(ids)
                     collection.upsert(
@@ -247,11 +327,73 @@ class Index:
                             for c in batch
                         ],
                     )
+                    self.models.inference.record(
+                        embedded=len(texts), vectors_reused=len(batch) - len(texts)
+                    )
             except Exception:
                 # A late failed batch must not crowd out published hits in Chroma.
                 self.discard(version, staged)
                 raise
         return chunks
+
+    def reusable(self, doc, outline, version):
+        """Reuse only published slices from this document and identical input format."""
+        old = self.db.rows(
+            """SELECT section_id,chunk_id,text,body,tokens,page_start,block_ids FROM chunks
+               WHERE version=? AND doc_id=? AND revision=? ORDER BY position""",
+            (version, doc["doc_id"], doc["previous_revision"]),
+        )
+        if not old:
+            return {}, {}
+        vectors = {fingerprint(c["text"]): c["chunk_id"] for c in old}
+        by_section = defaultdict(list)
+        for c in old:
+            by_section[c["section_id"]].append(c)
+        context = json.loads(doc["prefix"]) if doc["prefix"] else None
+
+        def signature(section):
+            # Block IDs are publication-local. The text, page mapping and
+            # navigation flags determine whether cuts and citations are reusable.
+            return digest(
+                [
+                    section["path"],
+                    [
+                        [
+                            b.get(k)
+                            for k in (
+                                "type",
+                                "markdown",
+                                "page",
+                                "row_pages",
+                                "caption",
+                                "navigation_only",
+                            )
+                        ]
+                        for b in section["blocks"]
+                    ],
+                ]
+            )
+
+        prior = {signature(s): s for s in chunking.searchable(self.outline(doc["doc_id"]), context)}
+        reused = {}
+        for section in chunking.searchable(outline, context):
+            before = prior.get(signature(section))
+            if not before or before["section_id"] not in by_section:
+                continue
+            ids = {
+                a["block_id"]: b["block_id"]
+                for a, b in zip(before["blocks"], section["blocks"], strict=True)
+            }
+            reused[section["section_id"]] = [
+                c
+                | {
+                    "section_id": section["section_id"],
+                    "block_ids": [ids[i] for i in json.loads(c["block_ids"])],
+                }
+                for c in by_section[before["section_id"]]
+            ]
+        self.models.inference.record(sections_reused=len(reused))
+        return reused, vectors
 
     def store(self, db, doc, version, chunks):
         args = (version, doc["doc_id"])
@@ -352,7 +494,8 @@ class Index:
                 s["size"] = sum(len(b["markdown"]) for b in s["blocks"] if b["type"] != "heading")
             ring = section_ring(outline)
             prefix = encode([doc["book_title"], doc["title"]]) if doc.get("book_id") else None
-            doc = doc | {"revision": uid(), "prefix": prefix}
+            previous = doc["revision"] if not force and doc["prefix"] == prefix else None
+            doc = doc | {"previous_revision": previous, "revision": uid(), "prefix": prefix}
             while True:
                 if not status("chunking"):
                     return 0
@@ -567,16 +710,20 @@ class Index:
 
     def verify(self, version):
         """Make the vectors match the catalogue. Only call while nothing else is staging."""
-        known = {
-            r["chunk_id"]: r["doc_id"]
-            for r in self.db.rows(
+        # Consume the Chroma IDs as we stream SQLite rows. Each chunk ID is
+        # unique, so the remainder is exactly the set of unpublished vectors.
+        unmatched = set(self.collection(version, create=True).get(include=[])["ids"])
+        lost = set()
+        with self.db.transaction() as db:
+            for chunk_id, doc_id in db.execute(
                 "SELECT chunk_id,doc_id FROM chunks WHERE version=? AND revision<>'deferred'",
                 (version,),
-            )
-        }
-        stored = set(self.collection(version, create=True).get(include=[])["ids"])
-        lost = {doc for id, doc in known.items() if id not in stored}
-        # Cleanup can remove vectors between the catalogue snapshot and get().
+            ):
+                if chunk_id in unmatched:
+                    unmatched.remove(chunk_id)
+                else:
+                    lost.add(doc_id)
+        # A folder can be detached while either store is being read.
         missing = 0
         for doc in lost:
             if self.db.write(
@@ -587,8 +734,7 @@ class Index:
                 missing += 1
         if missing:
             self.db.log(f"{missing} 份文档缺少向量，正在重新生成。", "WARNING")
-        # Left behind by a process that was killed between staging and publishing.
-        self.discard(version, stored - known.keys())
+        self.discard(version, unmatched)
 
     def missing(self, version, due=False):
         return self.db.rows(
@@ -656,8 +802,7 @@ class Index:
             for i, doc in enumerate(pending):
                 job("构建向量索引", i, len(pending), doc["relative_path"])
                 try:
-                    with self.db.lock:
-                        outline = self.outline(doc["doc_id"])
+                    outline = self.outline(doc["doc_id"])
                     if not outline:
                         continue
                     chunks = self.stage(doc, outline, model, version, target, job)
@@ -731,8 +876,9 @@ class Index:
                 model = self.models.for_build()
                 if not model:
                     raise Problem("向量模型暂不可用。", 503)
-                spec = model.spec
-                version = self.identity(model, target)
+                prefix = document_prefix(self.settings, model.name)
+                spec = model.spec | {"document_prefix": prefix, "chunk_version": chunking.VERSION}
+                version = self.identity(model, target, prefix)
                 if active and active["version"] == version:
                     raise Problem("当前索引已使用此模型和切片参数。", 409)
                 self.db.write(

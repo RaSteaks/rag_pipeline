@@ -4,7 +4,7 @@ import re
 
 from .config import Problem
 
-VERSION = 4
+VERSION = 5
 
 
 def limits(embedding, reranker, target=None):
@@ -24,7 +24,7 @@ def limits(embedding, reranker, target=None):
     }
 
 
-def pieces(text, prefix, count, limit, table=False, suffix=""):
+def pieces(text, prefix, count, limit, table=False, suffix="", linewise=False):
     # Binary search ends on a Unicode scalar, then retokenize the exact slice.
     # Splitting tokenizer IDs directly can split a UTF-8 sequence in byte-level BPE.
     header = ""
@@ -47,7 +47,7 @@ def pieces(text, prefix, count, limit, table=False, suffix=""):
         if not end:
             raise Problem("一个字符与标题已超过切片上限，请增大目标长度。")
         if pos + end < len(text):
-            pattern = r"\n" if table else r"[。！？!?\n]|\.\s|<br>"
+            pattern = r"\n" if table or linewise else r"[。！？!?\n]|\.\s|<br>"
             cuts = [
                 m.end()
                 for m in re.finditer(pattern, text[pos : pos + end])
@@ -66,13 +66,10 @@ def pieces(text, prefix, count, limit, table=False, suffix=""):
 
 def rows(item):
     """Whether the block is a pipe table, whose rows can be repeated under their header."""
+    if item["type"] != "table":
+        return False
     lines = item["markdown"].removeprefix(item.get("caption", "")).lstrip().splitlines()
-    return (
-        item["type"] == "table"
-        and len(lines) > 2
-        and "-" in lines[1]
-        and set(lines[1]) <= set("|:- \t")
-    )
+    return len(lines) > 2 and "-" in lines[1] and set(lines[1]) <= set("|:- \t")
 
 
 def table_pieces(item, prefix, count, limit):
@@ -115,7 +112,23 @@ def table_pieces(item, prefix, count, limit):
                 yield repeated + part, page
 
 
-def chunk(outline, count, limit, book_context=None):
+def searchable(outline, book_context):
+    """Keep the reader's original heading tree, including duplicate chapter H1s."""
+    duplicate = False
+    for section in outline:
+        if book_context:
+            if not section["parent_id"]:
+                duplicate = (
+                    section["level"] == 1
+                    and not section["synthetic"]
+                    and section["title"] == book_context[1]
+                )
+            path = section["path"][1:] if duplicate else section["path"]
+            section = section | {"path": [*book_context, *path]}
+        yield section
+
+
+def chunk(outline, count, limit, book_context=None, *, adaptive=True, reused=None):
     chunks = []
 
     def fits(text):
@@ -137,19 +150,11 @@ def chunk(outline, count, limit, book_context=None):
             }
         )
 
-    duplicate = False
-    for section in outline:
-        if book_context:
-            # Only the searchable copy gets the book context. Keep the reader's
-            # original heading tree, including H1s that also name a chapter.
-            if not section["parent_id"]:
-                duplicate = (
-                    section["level"] == 1
-                    and not section["synthetic"]
-                    and section["title"] == book_context[1]
-                )
-            path = section["path"][1:] if duplicate else section["path"]
-            section = section | {"path": [*book_context, *path]}
+    for section in searchable(outline, book_context):
+        if reused and section["section_id"] in reused:
+            for item in reused[section["section_id"]]:
+                chunks.append(item | {"index": len(chunks), "path": section["path"]})
+            continue
         prefix = " / ".join(section["path"]) + "\n\n"
         budget = limit - 8 if book_context else limit // 2
         if len(prefix) > limit * 16 or count(prefix) > budget:
@@ -161,13 +166,33 @@ def chunk(outline, count, limit, book_context=None):
         body = ""
         ids = []
         page = None
+        previous = None
         for b in section["blocks"]:
             text = b["markdown"]
             if not text or b.get("navigation_only"):
                 continue
+            # Preserve self-contained code, tables and step lists. A heading
+            # travels with its first block. Prose can stop at a natural break
+            # before the hard limit without splitting a fitting paragraph.
+            kind = b["type"]
+            structured = ("code", "table", "list", "formula")
+            if (
+                adaptive
+                and body
+                and previous != "heading"
+                and (
+                    (kind != previous and (kind in structured or previous in structured))
+                    or kind in ("table", "code")
+                    or (kind == "paragraph" and count(prefix + body) >= limit * 0.75)
+                )
+            ):
+                emit(section, prefix, body, ids, page)
+                body = ""
+                ids = []
+            previous = kind
             # Keep a hit on a later page addressable even when the merged table fits in one chunk.
             pages = b.get("row_pages")
-            if (pages and pages[0] != pages[-1] or not fits(prefix + text)) and rows(b):
+            if rows(b) and (pages and pages[0] != pages[-1] or not fits(prefix + text)):
                 if body:
                     emit(section, prefix, body, ids, page)
                 for part, number in table_pieces(b, prefix, count, limit):
@@ -189,7 +214,14 @@ def chunk(outline, count, limit, book_context=None):
             if fits(prefix + text):
                 body = text
                 continue
-            for body in pieces(text, prefix, count, limit, b["type"] == "table"):
+            for body in pieces(
+                text,
+                prefix,
+                count,
+                limit,
+                kind == "table",
+                linewise=adaptive and kind in ("code", "list"),
+            ):
                 emit(section, prefix, body, ids, page)
             body = ""
             ids = []

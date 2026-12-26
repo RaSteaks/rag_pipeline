@@ -101,12 +101,15 @@ def suggest(service, upload_id):
     try:
         # At most three small inputs in one model call. Byte lengths bound the
         # tokenizer input without a separate request for every split point.
-        width = min(1024, model.profile["max_input_tokens"] - 4)
+        prefix = json.loads(active["spec"]).get("document_prefix", "")
+        width = min(1024, model.profile["max_input_tokens"] - len(prefix.encode()) - 4)
+        if width < 4:
+            return unavailable("可用上下文不足，请手动选择文件夹。")
         raw = text.encode()
         pieces = []
         while raw and len(pieces) < 3:
             piece = raw[:width].decode("utf-8", "ignore")
-            pieces.append(piece)
+            pieces.append(prefix + piece)
             raw = raw[len(piece.encode()) :]
         if model is not service.models.use("embedding"):
             return unavailable("向量模型已切换，请稍后重试。")

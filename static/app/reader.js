@@ -1,5 +1,5 @@
 import { api, query, toLogin } from "./api.js";
-import { h, $, put, icon, empty } from "./dom.js";
+import { h, $, put, icon, empty, navigation } from "./dom.js";
 import { openPrefs } from "./prefs.js";
 import { results, library } from "./browse.js";
 import { network, added } from "./network.js";
@@ -18,19 +18,28 @@ export function go(url, { replace = false } = {}) {
 function topbar(session, showSearch) {
   const params = new URLSearchParams(location.search);
   const input = h("input", {
-    type: "search", name: "q", value: params.get("q") || "", placeholder: "搜索知识库", "aria-label": "搜索知识库", maxlength: "500",
+    type: "search", name: "q", value: params.get("q") || "", placeholder: "搜索知识库", "aria-label": "搜索知识库", maxlength: "1024", enterkeyhint: "search",
   });
+  const shortcuts = () => navigation("快捷操作", [
+    h("a", { href: "/library" }, icon("list"), "全部文档"),
+    isAdmin() && h("button", { type: "button", onclick: () => upload() }, icon("upload"), "上传文件"),
+    h("a", { href: "/manager" }, icon("settings"), "管理"),
+  ]);
   put($("#topbar"),
     h("a", { class: "brand", href: "/", "aria-label": "知识库" }, h("img", { src: "/static/art/reader.webp", alt: "", width: "30", height: "30" }), h("span", {}, "知识库")),
     h("a", { href: "/library", class: "nav", "aria-current": location.pathname === "/library" ? "page" : null }, "全部文档"),
     showSearch && h("form", { class: "top-search", role: "search", onsubmit: (e) => {
       e.preventDefault();
-      if (input.value.trim()) go(`/${query({ q: input.value.trim(), folder: params.get("folder") })}`);
+      const ranking = isAdmin() && params.get("ranking") === "1" ? 1 : undefined;
+      if (!input.value.trim()) return;
+      scrollTo(0, 0);
+      go(`/${query({ q: input.value.trim(), folder: params.get("folder"), ranking })}`);
     } }, icon("search"), input),
     h("span", { class: "spacer" }),
-    isAdmin() && h("button", { class: "btn quiet", onclick: () => upload(), title: "上传文件", "aria-label": "上传文件" }, icon("upload"), h("span", { class: "wide" }, "上传")),
+    isAdmin() && h("button", { class: "btn quiet upload-button", onclick: () => upload(), title: "上传文件", "aria-label": "上传文件" }, icon("upload"), h("span", { class: "wide" }, "上传")),
     h("button", { class: "btn quiet", onclick: openPrefs, title: "阅读显示", "aria-label": "阅读显示" }, icon("type")),
-    h("a", { href: "/manager", class: "nav" }, "管理"));
+    h("a", { href: "/manager", class: "nav" }, "管理"),
+    showSearch && h("button", { class: "btn quiet compact-nav", "aria-label": "快捷操作", "aria-haspopup": "dialog", onclick: shortcuts }, icon("menu")));
 }
 
 let session = null;

@@ -237,6 +237,10 @@ def router(s):
             ),
         }
 
+    @api.get("/retrieval")
+    def retrieval():
+        return models.inference.stats(models.clients)
+
     @api.get("/models")
     def list_models():
         return models.describe()

@@ -39,9 +39,8 @@ def test_access_matrix(admin, settings, mode, public_read):
                 and "frame-ancestors 'none'" in response.headers["content-security-policy"]
             )
         assert admin.get(L + "/home").status_code == (200 if read else denied)
-        assert admin.post("/api/v1/search", json={"query": "x"}).status_code == (
-            200 if read else denied
-        )
+        for path in ("/api/v1/search", "/api/v1/context"):
+            assert admin.post(path, json={"query": "x"}).status_code == (200 if read else denied)
         assert admin.get(L + "/documents/missing/original").status_code == (
             404 if role == "admin" else denied
         )
@@ -51,6 +50,7 @@ def test_access_matrix(admin, settings, mode, public_read):
             assert admin.post(path, json={"query": "x"}).status_code == (200 if legacy else denied)
         for path in (
             M + "/overview",
+            M + "/retrieval",
             M + "/models",
             M + "/logs",
             M + "/indexes/legacy",

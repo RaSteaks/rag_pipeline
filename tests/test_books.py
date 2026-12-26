@@ -411,6 +411,29 @@ def test_mixed_lists_pagination_sources_and_processing(admin, books):
     assert admin.get(M + "/uploads").json()["folders"][0]["writable"]
 
 
+def test_recent_mixed_pages_match_the_full_order_including_ties(admin, books):
+    for name in ("a", "b"):
+        mkdocs(books / name)
+    for i in range(12):
+        (books / f"note-{i}.txt").write_text(f"note {i}")
+    service = admin.app.state.service
+    service.watch.scan(Progress(service.db))
+    service.db.write("UPDATE documents SET updated_at=rowid WHERE book_id IS NULL")
+    service.db.write("UPDATE documents SET updated_at=0 WHERE book_id IS NOT NULL")
+    service.db.write(
+        "UPDATE books SET updated_at=(SELECT min(updated_at) FROM documents WHERE book_id IS NULL)"
+    )
+    for url in (L + "/documents", M + "/files"):
+        result = admin.get(url).json()
+        assert result["total"] == 14 and [item["kind"] for item in result["items"][-2:]] == [
+            "book",
+            "book",
+        ]
+        for offset in (0, 1, 6, 11, 12, 13, 14, 20):
+            page = admin.get(url, params={"offset": offset, "limit": 3}).json()
+            assert page == {"total": 14, "items": result["items"][offset : offset + 3]}
+
+
 def test_default_mkdocs_and_retained_pages(service, books, job):
     body = books / "manual"
     body.mkdir()
@@ -431,6 +454,30 @@ def test_default_mkdocs_and_retained_pages(service, books, job):
     service.watch.scan(job)
     retained = service.graph.snapshot()["books"][0]["pages"][0]
     assert retained == book["pages"][0] | {"status": "deleted"}
+
+
+def test_nested_manifests_and_retained_pages_stay_with_their_book(service, books, job):
+    for name in ("outer", "other"):
+        root = books / name
+        child = root / "child"
+        child.mkdir(parents=True)
+        (root / "mkdocs.yml").write_text("docs_dir: child" if name == "outer" else "nav: [")
+        (child / "SUMMARY.md").write_text("* [First](one.md)\n* [Second](two.md)")
+        (child / "one.md").write_text(f"first in {name}")
+        (child / "two.md").write_text(f"second in {name}")
+    assert service.watch.scan(job)["indexed_files"] == 4
+    # The valid outer manifest owns its subtree. A broken one allows the inner book.
+    found = {b["relative_path"]: b for b in service.graph.snapshot()["books"]}
+    other = os.path.join("other", "child")
+    assert set(found) == {"outer", other}
+    assert found["outer"]["source"] == "mkdocs.yml" and found[other]["source"] == "SUMMARY.md"
+    (books / "outer/child/one.md").unlink()
+    (books / "other/child/two.md").unlink()
+    assert service.watch.scan(job)["deleted_files"] == 2
+    for key, index in (("outer", 0), (other, 1)):
+        updated = book_views.detail(service.db, found[key]["book_id"])
+        assert updated["pages"][index] == found[key]["pages"][index] | {"status": "deleted"}
+        assert updated["pages"][1 - index] == found[key]["pages"][1 - index]
 
 
 def test_html_link_to_other_enabled_folder(admin, books, tmp_path):

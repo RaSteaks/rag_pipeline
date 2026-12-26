@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from rag.blocks import block, sections
 from rag.config import Problem
 from rag.retrieval import search
 
@@ -30,6 +31,66 @@ class Model:
 
     def close(self):
         pass
+
+
+def test_split_reuses_exact_counts_only_during_one_split(service, job):
+    folder = service.watch.folders()[0]["id"]
+    doc = {"folder_id": folder}
+    outline = sections([block("开头"), block("alpha"), block("beta")])
+    counted = []
+
+    class Tokenizer:
+        def count(self, text):
+            counted.append(text)
+            return len(text.encode()) + 2
+
+    model = Tokenizer()
+    (chunk,) = service.index.split(doc, outline, model, 80, job)
+    assert chunk["body"] == "开头\n\nalpha\n\nbeta"
+    assert chunk["tokens"] == len(chunk["text"].encode()) + 2
+    # One heading prefix and three combined inputs, including the emitted text.
+    assert len(counted) == len(set(counted)) == 4
+    service.watch.change(folder, {"enabled": False})
+    with pytest.raises(Problem, match="文件夹已停用"):
+        service.index.split(doc, outline, model, 80, job)
+    assert len(counted) == 4
+
+
+def test_outline_reads_sections_and_ordered_blocks_in_bulk(books, service, job):
+    (books / "parts.md").write_text(
+        "\n\n".join(f"# Part {i}\n\nline {i}\n\nend {i}" for i in range(20))
+    )
+    service.watch.scan(job)
+    doc = service.db.one("SELECT doc_id FROM documents")
+    statements = []
+    service.db.conn.set_trace_callback(statements.append)
+    try:
+        outline = service.index.outline(doc["doc_id"])
+    finally:
+        service.db.conn.set_trace_callback(None)
+    assert len(outline) == 20
+    assert len(statements) <= 2
+    for i, section in enumerate(outline):
+        assert section["path"] == [f"Part {i}"]
+        assert [b["markdown"] for b in section["blocks"]] == [f"# Part {i}", f"line {i}", f"end {i}"]
+
+
+def test_legacy_search_counts_all_chunks_for_selected_documents_in_bulk(books, service, job):
+    for i in range(24):
+        (books / f"{i}.md").write_text("# Intro\n\nshared\n\n# More\n\nshared\n\n# End\n\nother")
+    service.watch.scan(job)
+    statements = []
+    service.db.conn.set_trace_callback(statements.append)
+    try:
+        result = search(service, "shared", 48, legacy=True)
+    finally:
+        service.db.conn.set_trace_callback(None)
+    assert len(result["items"]) == 48
+    assert len({item["doc_id"] for item in result["items"]}) == 24
+    assert all(item["meta"]["total_chunks"] == 3 for item in result["items"])
+    assert all(item["snippet"][slice(*item["highlights"][0])] == "shared" for item in result["items"])
+    assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) < 10
+    assert service.db.one("SELECT query,count FROM history") == {"query": "shared", "count": 48}
 
 
 def test_identity_diversity_full_rerank_and_source(books, service, job):
@@ -231,6 +292,20 @@ def test_disabled_folder_does_not_use_up_vector_candidates(indexed, tmp_path, jo
     # No common word with any document: only vectors can find something.
     result = search(indexed, "unrelated", 2)
     assert (result["mode"], result["count"]) == ("hybrid", 2)
+
+
+def test_empty_vector_scope_skips_embedding(indexed, monkeypatch):
+    def unused(*args):
+        pytest.fail("an empty search scope cannot have any vector hits")
+
+    monkeypatch.setattr(indexed.models.clients["embedding"], "embed", unused)
+    folder = indexed.watch.folders()[0]["id"]
+    for scope in ("", "missing"):
+        assert search(indexed, "document", 2, folder=scope)["items"] == []
+    indexed.watch.change(folder, {"enabled": False})
+    for scope in (folder, None):
+        result = search(indexed, "document", 2, folder=scope)
+        assert result["items"] == [] and result["mode"] == "hybrid"
 
 
 def test_switching_back_needs_a_model_with_enough_context(indexed, job, monkeypatch):

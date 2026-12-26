@@ -164,6 +164,9 @@ class Remote(Options):
     batch_size: int = Field(16, ge=1, le=256)
     max_candidates: int = Field(20, ge=1, le=500)
     query_prefix: str | None = None
+    document_prefix: str | None = Field(None, max_length=512)
+    batch_tokenize: bool = False
+    max_in_flight: int = Field(2, ge=1, le=16)
     circuit_breaker_failures: int = Field(3, ge=1)
     circuit_breaker_cooldown_seconds: float = Field(60, ge=1)
     _validate_endpoint = field_validator("endpoint")(validate_endpoint)
@@ -181,6 +184,19 @@ class Retrieval(Options):
     final_top_k: int = Field(5, ge=1, le=50)
     rrf_k: int = Field(60, ge=1)
     max_chunks_per_doc: int = Field(2, ge=1, le=50)
+    max_expansions: int = Field(3, ge=0, le=6)
+    diversity: float = Field(0.25, ge=0, le=1)
+    aliases: dict[str, list[str]] = Field(default_factory=dict, max_length=256)
+
+    @field_validator("aliases")
+    @classmethod
+    def terminology(cls, groups):
+        for name, values in groups.items():
+            if len(values) > 12 or any(
+                not v.strip() or len(v) > 80 or "\0" in v for v in (name, *values)
+            ):
+                raise ValueError("术语和别名须为 1 到 80 个字符，每组最多 12 个别名。")
+        return groups
 
 
 class Folder(Options):

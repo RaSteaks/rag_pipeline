@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .catalog import encode
 from .config import Problem
+from .inference import Inference
 from .jobs import Cancelled, Progress
 from .llama import Client, cleanup, digest, find_server, gguf, server_process_options
 
@@ -31,6 +32,7 @@ class Models:
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.clients = {}
+        self.inference = Inference()
         self.pending = {}
         self.starting = None
         self.errors = {}
@@ -49,7 +51,14 @@ class Models:
 
     def options(self, role):
         cfg = getattr(self.settings.cfg, role)
-        return [cfg.endpoint, cfg.model, cfg.enabled, cfg.api_key]
+        return [
+            cfg.endpoint,
+            cfg.model,
+            cfg.enabled,
+            cfg.api_key,
+            cfg.max_in_flight,
+            cfg.batch_tokenize,
+        ]
 
     def outdated(self):
         """The configuration file names other models than the running ones."""
@@ -206,6 +215,11 @@ class Models:
     def swap(self, slot, client):
         """Retire retries together with their slot. Close the old process outside the catalog lock."""
         old = self.clients.pop(slot, None)
+        if slot == "reranker":
+            self.inference.scores.clear()
+        elif slot == "embedding":
+            self.inference.vectors.clear()
+            self.inference.candidates.clear()
         if client:
             self.clients[slot] = client
         self.errors.pop(slot, None)
@@ -322,7 +336,15 @@ class Models:
                 with self.db.transaction() as db:
                     self.record(db, slot, candidate)
                     if slot == "embedding" and active:
-                        db.execute("UPDATE versions SET spec=? WHERE state='active'", (encode(spec),))
+                        # Process placement can change without rebuilding the stored input format.
+                        previous = json.loads(active["spec"])
+                        fields = dict(spec)
+                        for key in ("document_prefix", "chunk_version"):
+                            if key in previous:
+                                fields[key] = previous[key]
+                            else:
+                                fields.pop(key, None)
+                        db.execute("UPDATE versions SET spec=? WHERE state='active'", (encode(fields),))
                     if selected and slot == "embedding":
                         db.execute("DELETE FROM profiles WHERE role='candidate'")
                 self.replace(slot, candidate)
@@ -366,7 +388,7 @@ class Models:
             elif getattr(self.settings.cfg, role).enabled:
                 chosen[slot] = spec
         for role in ROLES:
-            endpoint, model, enabled, _ = self.options(role)
+            endpoint, model, enabled = self.options(role)[:3]
             if (
                 enabled
                 and endpoint
@@ -466,5 +488,7 @@ class Models:
                 client.terminate()
 
     def close(self):
+        self.inference.vectors.clear()
+        self.inference.scores.clear()
         for client in self.clients.values():
             client.close()

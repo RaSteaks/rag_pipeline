@@ -3,6 +3,7 @@
 import json
 import re
 import unicodedata
+from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
@@ -265,18 +266,28 @@ def discover(folder, paths, files, previous, info, log):
     if folder["book_mode"] == "files" or ".md" not in folder["file_types"]:
         return {}, set()
     root = Path(folder["path"])
-    candidates = {p.parent for p in paths if p.name in CONTENTS}
     forced = folder["book_mode"] == "book"
-    if forced:
-        candidates = {Path(".")}
+    candidates = {Path(".")} if forced else {p.parent for p in paths if p.name in CONTENTS}
+    if not candidates:
+        return {}, set()
+    # Group by ancestor once. A nested manifest still gets a chance if the
+    # outer one is invalid or has too few pages to be a book.
+    if candidates == {Path(".")}:
+        contents = {Path("."): paths}
+    else:
+        contents = {base: set() for base in candidates}
+        for path in paths:
+            for parent in path.parents:
+                if parent in contents:
+                    contents[parent].add(path)
     books = {}
     omitted = set()
     for base in sorted(candidates, key=lambda p: (len(p.parts), str(p))):
-        if any(base.is_relative_to(parent) for parent in books):
+        if any(parent in books for parent in base.parents):
             continue
         old = previous.get(base)
         name = next((n for n in CONTENTS if base / n in paths), None)
-        inside = {p for p in paths if p.is_relative_to(base)}
+        inside = contents[base]
         try:
             data = manifest(root, base, name, paths)
             if not data:
@@ -341,21 +352,22 @@ def discover(folder, paths, files, previous, info, log):
 def publish(db, folder_id, books, known, files, now):
     """Publish membership and order together, before slow per-document indexing."""
     desired = {}
+    absent = defaultdict(list)
+    for rel, doc in known.items():
+        if doc["book_id"] and rel not in files:
+            absent[doc["book_id"]].append(doc)
     for book in books.values():
         pages = json.loads(book["layout"])
         key = book["book_id"]
-        present = {p["path"] for p in pages}
         # Keep missing chapters addressable until the existing expiry job removes them.
-        missing = [
-            d
-            for rel, d in known.items()
-            if d["book_id"] == key and rel not in present and rel not in files
-        ]
+        present = {p["path"] for p in pages}
+        missing = [d for d in absent[key] if d["relative_path"] not in present]
         if missing:
             old = db.execute("SELECT layout FROM books WHERE book_id=?", (key,)).fetchone()
             retained = {p["path"]: p for p in json.loads(old["layout"])}
             for doc in sorted(missing, key=lambda d: d["book_position"]):
                 pages.insert(doc["book_position"], retained[doc["relative_path"]])
+            book = book | {"layout": encode(pages)}
         db.execute(
             """INSERT INTO books(book_id,folder_id,relative_path,source,title,auto_title,layout,skipped,added_at,updated_at)
                VALUES(:book_id,:folder_id,:relative_path,:source,:auto_title,:auto_title,:layout,:skipped,:now,:now)
@@ -365,7 +377,7 @@ def publish(db, folder_id, books, known, files, now):
                  OR books.source IS NOT excluded.source THEN excluded.updated_at ELSE books.updated_at END
                WHERE books.layout<>excluded.layout OR books.auto_title<>excluded.auto_title
                  OR books.source IS NOT excluded.source OR books.skipped<>excluded.skipped""",
-            book | {"folder_id": folder_id, "now": now, "layout": encode(pages)},
+            book | {"folder_id": folder_id, "now": now},
         )
         for i, page in enumerate(pages):
             rel = page["path"]

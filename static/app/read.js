@@ -27,7 +27,8 @@ function savedHits(docId) {
     const saved = JSON.parse(sessionStorage.getItem("kb.hits") || "null");
     if (!saved) return null;
     return {
-      q: saved.q, folder: saved.folder, sections: new Map(saved.items.filter((i) => i[0] === docId).map((i) => [i[1], i[2]])),
+      q: saved.q, folder: saved.folder, ranking: saved.ranking,
+      sections: new Map(saved.items.filter((i) => i[0] === docId).map((i) => [i[1], i[2]])),
       docs: new Map(saved.items.map((i) => [i[0], i])), // 同一本书里其他章节的命中
     };
   } catch { return null; }
@@ -87,20 +88,22 @@ function layout(ctx, state) {
   const article = h("article", { class: "article" });
   const side = h("aside", { class: "side", id: "side", "aria-label": "原页和相关内容" });
   const edge = book ? bookEdge(book, hits, doc) : foreEdge(tree, hits, doc);
+  const sideButton = h("button", { class: "btn", hidden: !doc.has_page_images, "aria-haspopup": "dialog",
+    onclick: () => drawer(doc.has_page_images ? "原页和相关内容" : "相关内容", side) }, icon("page"), doc.has_page_images ? "原页" : "相关内容");
   const root = h("div", { class: "read-layout" }, edge.el, toc, h("div", { class: "column" },
     h("div", { class: "doc-head" },
-      found && h("a", { class: "back", href: `/${query({ q: hits.q, folder: hits.folder })}` }, `返回“${hits.q}”的搜索结果`),
+      found && h("a", { class: "back", href: `/${query({ q: hits.q, folder: hits.folder, ranking: hits.ranking })}` }, `返回“${hits.q}”的搜索结果`),
       h("p", { class: "doc-title" }, book ? book.title : doc.title),
       h("div", { class: "meta" },
         book && h("a", { href: `/library${query({ book: book.book_id })}` }, `共 ${num(book.chapters)} 章`),
         !book?.whole_folder && h("a", { href: `/library${query({ folder: doc.folder.id })}` }, doc.folder.name),
         doc.pages && h("span", {}, `${num(doc.pages)} 页`),
         doc.has_original && h("a", { href: `/api/v1/library/documents/${encodeURIComponent(doc.doc_id)}/original`, download: "" }, "下载原文件")),
-      h("div", { class: "mobile-tools" },
-        h("button", { class: "btn", onclick: () => drawer("目录", toc) }, icon("list"), "目录"),
-        h("button", { class: "btn", onclick: () => drawer(doc.has_page_images ? "原页和相关内容" : "相关内容", side) }, icon("page"), doc.has_page_images ? "原页" : "相关内容")),
       doc.status === "deleted" && h("p", { class: "notice warn" },
         `源文件已被删除。这份内容仍可阅读和搜索，${purgeText(doc.purge_at)}。`)),
+    h("div", { class: "mobile-tools" },
+      h("button", { class: "btn", "aria-haspopup": "dialog", onclick: () => drawer("目录", toc) }, icon("list"), "目录"),
+      sideButton),
     article), side);
   showToc(state, null);
 
@@ -113,7 +116,7 @@ function layout(ctx, state) {
   };
   document.addEventListener("keydown", onKey);
   state.dispose = () => document.removeEventListener("keydown", onKey);
-  return { root, toc, article, side, edge };
+  return { root, toc, article, side, sideButton, edge };
 }
 
 // 窄屏时把侧栏内容借到抽屉里，关闭后放回原处
@@ -364,10 +367,13 @@ function sidePanel(ctx, state, section, base) {
   img.addEventListener("load", () => { open.hidden = false; failed.hidden = true; });
   put(view.side, doc.has_page_images && h("section", { class: "page-view" },
     h("div", { class: "row" }, h("h2", {}, "原页"), label), open, failed), related);
+  // 相关章节按节异步加载，未命中时不显示会打开空抽屉的按钮。
+  view.sideButton.hidden = !doc.has_page_images;
 
   api(`${base}/sections/${encodeURIComponent(section.section_id)}/related?limit=5`).then((data) => {
     if (!ctx.current() || !data.items.length) return;
     related.hidden = false;
+    view.sideButton.hidden = false;
     put(related, h("h2", {}, "相关章节"), h("ul", {}, data.items.map((r) => h("li", {},
       h("a", { href: readUrl(r.doc_id, r.section_id) }, heading(r.title)),
       h("span", { class: "meta" }, from(r, doc), r.page_start && `，${pages(r.page_start)}`)))));
@@ -389,15 +395,30 @@ function zoom(start, doc, src) {
   let page = start;
   const img = h("img");
   const label = h("span", { "aria-live": "polite" });
-  const prev = h("button", { class: "btn", onclick: () => move(-1) }, "上一页");
-  const next = h("button", { class: "btn", onclick: () => move(1) }, "下一页");
+  const prev = h("button", { class: "btn", "aria-label": "上一页", onclick: () => move(-1) }, icon("back"), h("span", {}, "上一页"));
+  const next = h("button", { class: "btn forward", "aria-label": "下一页", onclick: () => move(1) }, h("span", {}, "下一页"), icon("back"));
+  const image = h("button", { class: "zoom-image", "aria-label": "按原图大小查看", "aria-pressed": "false", title: "点按切换原图大小" }, img);
+  const viewport = h("div", { class: "zoom-page", tabindex: "0" }, image);
+  image.addEventListener("click", (event) => {
+    // 放大前后保留点按处在视口内的位置，键盘激活则以可见区域中心为准。
+    const bounds = img.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    const area = viewport.getBoundingClientRect();
+    const x = event.detail ? event.clientX : area.left + area.width / 2;
+    const y = event.detail ? event.clientY : area.top + Math.min(area.height, bounds.height) / 2;
+    image.setAttribute("aria-pressed", String(image.getAttribute("aria-pressed") !== "true"));
+    const scaled = img.getBoundingClientRect();
+    viewport.scrollLeft = (x - bounds.left) * scaled.width / bounds.width - (x - area.left);
+    viewport.scrollTop = (y - bounds.top) * scaled.height / bounds.height - (y - area.top);
+  });
   const el = h("dialog", { class: "zoom", "aria-label": "原页" },
     h("div", { class: "zoom-bar" }, prev, label, next, h("span", { class: "spacer" }),
       h("button", { class: "btn", onclick: () => el.close() }, "关闭")),
-    h("div", { class: "zoom-page", tabindex: "0" }, img));
+    viewport);
   const move = (step) => {
     page = Math.min(doc.pages, Math.max(1, page + step));
     img.src = src(page, 1600);
+    viewport.scrollTo(0, 0);
     img.alt = `${doc.title}第 ${page} 页`;
     label.textContent = `第 ${page} / ${doc.pages} 页`;
     prev.disabled = page <= 1;

@@ -56,10 +56,10 @@ function mount(ctx, summary, first) {
   const canvas = h("canvas", { class: "net-marks", tabindex: "0", role: "application", "aria-label": "知识网状图。用方向键选择文档或书，按回车打开，按 Tab 进入目录预览。打开一本书后，方向键在章节之间移动。也可以切换到列表。" });
   const title = h("h1");
   const where = h("p", { class: "meta" });
+  const headingRow = h("div", { class: "net-heading" }, title, where);
   const index = h("nav", { class: "net-index", "aria-label": "文件夹和文档" });
   const panel = h("section", { class: "net-panel" },
-    h("div", { class: "net-ask" }, title, searchBox(ctx, "", () => at.folder), where,
-      !summary.index_ready && h("p", { class: "notice" }, "语义索引还没有建好，现在只按关键词搜索，图中也没有相近关系。")),
+    h("div", { class: "net-ask" }, headingRow, searchBox(ctx, { folder: () => at.folder, keywordOnly: !summary.index_ready })),
     index);
   const tools = h("div", { class: "net-tools" },
     h("div", { class: "group" },
@@ -95,7 +95,6 @@ function mount(ctx, summary, first) {
   const root = h("div", { class: "net" }, glass, panel, canvas, peek.el, legend, tools, dropHint, sheet.el);
   put(ctx.main, root);
 
-  const beside = matchMedia("(min-width: 56.01rem)"); // 目录在左侧，否则在上方
   const graph = createGraph(glass, canvas, data, {
     open: (doc) => { peek.hide(); ctx.go(url(doc)); },
     enter: (folder, book) => { peek.hide(); ctx.go(homeUrl(folder, null, null, data.books.find((b) => b.book_id === book)?.whole_folder ? null : book)); },
@@ -109,11 +108,15 @@ function mount(ctx, summary, first) {
     pan: () => peek.hide(),
     leave: (e) => { if (!peek.el.contains(e.relatedTarget)) { peek.away(); graph.blur(); } },
   }, () => {
-    // 画布一直铺到顶栏后面，切片则要避开顶栏、搜索框、按钮和弹出的正文
+    // 画布铺到顶栏后面。直接读取目录和工具栏实际占用的位置，
+    // 横屏手机的侧栏、底部安全区和换行后的图例都要留在视野外。
     const bar = $("#topbar").offsetHeight;
     if (sheet.isOpen()) return { top: bar, right: 0, bottom: sheet.el.offsetHeight, left: 0 };
-    if (beside.matches) return { top: bar + 4, right: 24, bottom: tools.offsetHeight + 20, left: panel.offsetWidth + 40 };
-    return { top: panel.offsetHeight + 16, right: 10, bottom: tools.offsetHeight + 24, left: 10 };
+    const bottom = root.clientHeight - Math.min(tools.offsetTop, legend.offsetTop || tools.offsetTop) + 8;
+    if (getComputedStyle(panel).position === "absolute") {
+      return { top: bar + 8, right: 20, bottom, left: panel.offsetLeft + panel.offsetWidth + 16 };
+    }
+    return { top: panel.offsetHeight + 8, right: 12, bottom, left: 12 };
   });
   if (!graph) { put(ctx.main); return null; }
 
@@ -143,6 +146,7 @@ function mount(ctx, summary, first) {
     colour = tints(data.folders);
     $("input", panel).placeholder = folder ? `在“${book?.whole_folder ? book.title : folder.name}”里搜索` : "输入问题或关键词";
     title.textContent = book ? book.title : folder ? folder.name : "想查点什么？";
+    headingRow.classList.toggle("root", !folder);
     title.classList.toggle("long", !!book);
     title.title = title.textContent;
     const back = (href, text) => h("a", { href, class: "back" }, icon("back"), text);
@@ -452,6 +456,7 @@ function createSheet({ close, url, part, page, bookOf }) {
   let from = null;
   grip.addEventListener("pointerdown", (e) => {
     if (e.button || e.target.closest("a, button")) return;
+    if (e.target === title && title.scrollHeight > title.clientHeight) return;
     from = e.clientY;
     grip.setPointerCapture(e.pointerId);
     el.classList.add("dragging");

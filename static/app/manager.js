@@ -1,5 +1,5 @@
 import { api, toLogin } from "./api.js";
-import { h, $, put, icon, empty, dialog, field, toast } from "./dom.js";
+import { h, $, put, icon, empty, dialog, field, toast, navigation } from "./dom.js";
 import overview from "./manager/overview.js";
 import models from "./manager/models.js";
 import folders from "./manager/folders.js";
@@ -32,7 +32,7 @@ export function go(target) {
 function nav(active) {
   put($("#sections"), h("ul", {}, SECTIONS.map(([id, label]) => h("li", {},
     h("a", { href: url(id), "aria-current": id === active ? "page" : null }, icon(id || "overview"), label)))));
-  $("[aria-current]", $("#sections"))?.scrollIntoView({ block: "nearest", inline: "center" });
+  $("[aria-current]", $("#sections"))?.scrollIntoView({ block: "nearest" });
 }
 
 // 离线提示：更新或重启期间服务会短暂断开
@@ -146,7 +146,9 @@ try {
   if (session.role !== "admin") toLogin();
   else {
     put($("#topbar"), h("a", { class: "brand", href: "/manager", "aria-label": "管理" }, h("img", { src: "/static/art/manager.webp", alt: "", width: "30", height: "30" }), h("span", {}, "管理")),
-      h("a", { class: "nav", href: "/" }, "返回知识库"), h("span", { class: "spacer" }),
+      h("button", { class: "btn quiet compact-nav", "aria-label": "管理栏目", "aria-haspopup": "dialog",
+        onclick: () => navigation("管理栏目", $("#sections ul").cloneNode(true)) }, icon("menu"), "栏目"),
+      h("a", { class: "nav", href: "/", "aria-label": "返回知识库" }, h("span", { class: "wide" }, "返回"), "知识库"), h("span", { class: "spacer" }),
       h("button", { class: "btn quiet account", title: session.username, onclick: () => account(session) }, session.username || "账户"),
       h("button", { class: "btn quiet", onclick: logout }, "退出登录"));
     await route();

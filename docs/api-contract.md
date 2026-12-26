@@ -39,7 +39,7 @@ CSP：`default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self';
 两种模式 `access.mode`：
 
 - `local`（默认）：只监听回环地址。阅读接口与 `/search` `/sync` `/status` `/stats` 可匿名使用（保持现状）。其余旧接口（`/config/*` `/logs` `/reload-config` `/shutdown`）改为需要管理员会话，或在下述范围内使用 Bearer token。
-- `public`：允许外网访问，监听 `0.0.0.0`。除 `/health`、登录、静态资源和页面外壳外都需要会话或 Bearer token。`access.public_read=true` 时阅读接口（library、`/api/v1/search`）可匿名，但不含原文件下载。不能依据来源是回环地址而放行，因为反向代理和内网穿透都表现为回环。未设置密码时拒绝启用 public，也拒绝以 public 启动。
+- `public`：允许外网访问，监听 `0.0.0.0`。除 `/health`、登录、静态资源和页面外壳外都需要会话或 Bearer token。`access.public_read=true` 时阅读接口（library、`/api/v1/search`、`/api/v1/context`）可匿名，但不含原文件下载。不能依据来源是回环地址而放行，因为反向代理和内网穿透都表现为回环。未设置密码时拒绝启用 public，也拒绝以 public 启动。
 
 身份：
 
@@ -90,7 +90,7 @@ GET /api/v1/library/documents/{doc_id}/pages/{n}?width=   PNG，width 限制 200
 GET /api/v1/library/documents/{doc_id}/assets/{name}      解析出的图片
 GET /api/v1/library/documents/{doc_id}/original           原文件；仅登录用户；Content-Disposition: attachment
 
-POST /api/v1/search {query, top_k=10(1–50), folder_id?}
+POST /api/v1/search {query, top_k=10(1–50), folder_id?, debug=false}
   -> {query,count,latency_ms,mode:"hybrid"|"keyword",reranked,notice|null,
       items:[{chunk_id,doc_id,section_id,doc_title,title,path:[...],folder:{id,name},format,
               page_start|null,snippet,highlights:[[start,end]],score,deleted,purge_at|null}]}
@@ -101,8 +101,34 @@ POST /api/v1/search {query, top_k=10(1–50), folder_id?}
 - `markdown` 中图片使用 `assets/{name}` 绝对站内地址；公式使用 `$...$` / `$$...$$`（Markdown 文件保留作者的写法，前端还识别 `\(...\)`、`\[...\]` 和写在 HTML 标签里的公式；章节 `title` 也可能带行内公式和加粗，由前端排版）；复杂表格允许受限 HTML（table/thead/tbody/tr/th/td/colspan/rowspan/br/sup/sub），前端会再次过滤。
 - `highlights` 是 `snippet` 的 Unicode 码点偏移，不返回 HTML。`snippet` 为纯文本，不超过 240 字符，不带 Markdown 标记和标题前缀。
 - `title` 是命中章节标题。向量模型不可用时降级为 `mode:"keyword"`，`notice` 说明原因。
+- `/api/v1/search` 和 `/search` 省略 `folder_id` 或传 `null` 时搜索所有已启用文件夹。传入空字符串、不存在或已停用的文件夹 ID 时，关键词和向量检索均返回空结果。
 - 源文件已删除时，解析内容仍可读，页面图片返回 404（已有缓存则正常返回）。
 - PDF 源文件与已发布版本不一致时，原页接口返回 409。跨页表格的 `row_pages` 按渲染顺序记录含表头的各行页码，`chunk_pages` 按切片 ID 给出命中原页。
+
+### 检索诊断与 Agent 上下文
+
+新版搜索、旧版 `/search` 和上下文接口支持 `debug=true`。响应增加 `diagnostics`，包含 `version`、`intent`、`subqueries`、`expansions`、`stages_ms`、各通道候选数 `candidates` 及命中项 `ranking`。每个命中提供 `chunk_id`、各路排名 `ranks`（从 1 开始）、`fusion`、`rerank`（未评分时为 null）、词项覆盖率 `coverage` 和精确命中项 `exact`。融合分数与重排分数使用不同量表，结果以返回顺序为准。并行阶段耗时会重叠。
+
+原查询始终参与检索。规则识别比较、故障、步骤、导航、事实与概念问题，扩展查询来自子问题及配置的中英文别名。正文 BM25、连续短语、双字组合、文档名和章节名与向量通道加权融合。候选被同一文档占满时会扩大召回范围，最多补充两轮，单路最多 1,000 条。常规查询使用词项集合的 Jaccard 相似度抑制重复，保留精确标识符优先级与文档条数上限。超过 50 条的旧版批量查询跳过多样性计算。
+
+```
+POST /api/v1/context
+  {query,folder_id?,top_k=5(1–20),max_tokens=4096(64–32768),neighbors=1(0–2),
+   include_parent=true,follow_links=true,debug=false}
+  -> {query,mode,reranked,notice|null,version,intent,latency_ms,diagnostics?,
+      answerable,status:"sufficient"|"partial"|"insufficient",missing:[string],
+      context,budget:{limit,used,unit:"utf8_bytes",truncated},
+      evidence:[{citation,doc_id,doc_title,file_name,book|null,folder:{id,name},
+                 section_id,path:[],page_start|null,url,deleted,chunk_ids:[],content,
+                 sources:[{chunk_id,page|null,block_ids:[],kind:"hit"|"parent"|"neighbor"|"link"|"relation",
+                           via|null,clipped}],
+                 entities:[string],relations:[{subject,predicate,object,chunk_id}]}]}
+```
+
+- `top_k` 限制初始命中数。按预算补充同章节左右各 `neighbors` 个切片、直接父章节的首个切片及一跳关联。相邻切片按原文顺序合并，最终证据数量可以与 `top_k` 不同。每个 `[编号]` 对应 `evidence[].citation`，通过 `sources` 找回具体切片、块和实际页码。
+- `follow_links` 控制知识库内 Markdown 链接及明确实体关系的一跳扩展。关系从证据文字中的型号、缩写、术语及“支持”“采用”等直接描述提取。只读当前可见目录，不访问外部网址。设置 `folder_id` 时，关联材料也必须位于该文件夹内。读取期间索引切换或命中文档失效可返回 409，调用方可以重新检索。
+- 预算只覆盖带编号的 `context`。每个 UTF-8 字节按一单位保守估算，`budget.used` 为实际字节数。预算不足时优先省略补充内容，首个命中过长时保留匹配附近的完整 Unicode 字符并标记 `clipped`。下游仍需按实际模型计入提示、输出预留和其他字段。
+- `answerable` 表示已返回材料是否通过规则检查。没有可核实的内容时返回 `insufficient`，缺少必要实体、子问题信息或正文被截短时返回 `partial`。调用方应核对引用，在证据不足时继续检索或说明缺口。该接口不调用生成模型，也不保证事实成立。
 
 ### 网状图的规则
 
@@ -176,6 +202,8 @@ Entry = DocSummary + {kind:"document"} | Book + {kind:"book", matches:[{doc_id,t
 
 ### 概览
 ```
+GET /retrieval -> {counts,window,queries_per_second,stages_ms,query_vectors,candidate_ids,
+                   rerank_scores,workers,process:{rss_bytes,cpu_percent}}
 GET /overview -> {
   service:{version,commit|null,branch|null,started_at,supervised,platform},
   models:{embedding:ModelState, reranker:ModelState},
@@ -187,6 +215,7 @@ ModelState = {state:"not_selected"|"loading"|"ready"|"failed"|"stopped"|"disable
               model_id|null,name|null,runtime:"managed"|"external",error|null,profile:Profile|null}
 ```
 - 最近一次检查发现旧版索引时，`alerts` 里有一条 `{level:"info",code:"legacy_index",message:"发现 N 处旧版索引文件，新版不再使用。",section:"indexes"}`。概览只读取缓存。
+- `/retrieval` 限管理员。统计自进程启动以来的检索、重排、向量生成和复用次数。最近 512 次检索按实际执行阶段给出毫秒 P50、P95、P99。缓存提供 `hits`、`misses` 和 `entries`，模型提供并发上限、运行和排队数量及可读取的本地进程 RSS。没有记录查询原文，搜索历史仍由 `/history` 管理。
 
 ### 模型
 ```
@@ -237,6 +266,8 @@ LegacyIndexes = {checked_at:number|null,items:[{kind:"chroma"|"bm25"|"manifest",
                  size_bytes:number|null,modified_at:number|null,folder:{id,name}|null}]}
 ```
 - `hard_max_tokens = floor(min(embedding.max_input_tokens, reranker.max_input_tokens - 查询预留 256) * 0.9)`；Reranker 停用时只看 Embedding。推荐目标默认 512，并受硬上限约束。
+- 新建索引将实际使用的 `embedding.document_prefix` 计入分词和向量输入，预览和搜索返回的文字不带该模型前缀。旧索引没有前缀和切片器版本记录时沿用原规则，修改配置不会改变已发布版本的输入格式。在同一版本内增量更新时，相同章节可复用切片边界，相同输入可复用向量。强制重新解析不复用。
+- `batch_tokenize` 默认关闭。开启时，支持该扩展的服务接受 `POST /tokenize` 的 `{content:[string],add_special:true}` 并返回 `{tokens:[[int]]}`。响应形状不符会退回单条。外部模型用 `max_in_flight` 限流，本地模型使用 `parallel`。
 - `keep_search`：构建期间旧模型继续服务。`save_memory`：先停旧模型，期间只做关键词检索，完成后恢复混合检索。
 - 当前索引和构建中的索引都必须接收构建期间的新增、修改、删除。
 - 停用 Embedding 时切换历史版本返回 409。估算、预览、构建和修复只向模型提交已启用文件夹的内容，重新启用后补齐缺失向量。
@@ -336,7 +367,8 @@ POST /service/restart     POST /service/shutdown {force=false}
 ```
 GET/PATCH /settings -> {access:{mode,public_read,trusted_proxies:[]},port,deleted_retention_days,
                         download_proxy:"auto"|"system"|"tun",
-                        retrieval:{vector_top_k,bm25_top_k,rrf_top_k,final_top_k,max_chunks_per_doc},
+                        retrieval:{vector_top_k,bm25_top_k,rrf_top_k,final_top_k,max_chunks_per_doc,
+                                   rrf_k,max_expansions,diversity,aliases},
                         restart_required}
                       启用 public 或 public_read 时 PATCH 需带 password
 GET  /config -> {yaml_text,path,version}
@@ -353,9 +385,9 @@ GET  /logs?limit=&min_level=       GET /history?limit=&offset=&keyword=   DELETE
 - 只读检查 `indexes.chroma_path`、`indexes.bm25_path`、`indexes.manifest_path`。相对路径分别以配置文件所在目录和项目根目录为起点。还检查这两处及每个已启用知识文件夹最上层的 `chromadb/`、`bm25_index/` 和 `index_manifest.json`，不递归，按实际路径去重，跳过当前数据目录。
 - Chroma 目录须有 `chroma.sqlite3`，BM25 目录须有 `bm25_index.json`。清单只检查不超过 4 MiB 的非空路径到哈希值的 JSON 映射。扫描文档时按实际路径跳过已确认的索引文件，已收录的记录立即移出检索范围，不进入源文件删除保留期。同名普通文档仍可收录。检查不会打开数据库、加载旧索引或改动旧文件。
 - 解析结果按"文件哈希 + 引擎 + 解析器版本"缓存，换模型不重新解析。
-- 索引版本由"模型身份 + 维度 + 切片参数 + 切片器版本"决定，每个版本独立集合。
+- 索引版本由模型身份、维度、切片参数、切片器版本和实际文档前缀共同决定，每个版本独立集合。
 - 切片：按章节、段落、列表、表格、代码、公式块组合；使用当前 Embedding 模型的分词器计数；超长块按句子、再按 token 边界拆分；表格按行拆分并重复表头；任何文字不得丢失或被静默截断；短章节、短文档必须入库。切片不加字符重叠，改用标题路径作为检索上下文，且计入长度。
-- Reranker 接收完整切片，不再截断到 400 字符。
+- Reranker 尽可能接收完整切片。配对超长时保留问题全文，将正文分段打分并取最大值。单条最多 8 段，无法完整评分时保留该候选的融合顺序，不给它填充重排分数。
 - 每次启动核对目录库与向量是否一致；缺少的向量自动补齐，不需要手动重建。
 - 向量化失败：文件标记 `failed` 并自动退避重试，绝不能记为已完成。更新文件时先写入新切片再移除旧切片。
 - 监听：处理新增、修改、删除、移动、重命名、目录移入；等文件大小稳定再处理；启动时及定期全量核对，弥补漏掉的事件。

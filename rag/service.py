@@ -91,6 +91,9 @@ class Service:
         self.watch.close()
         self.cleanup.close()
         self.legacy.close()
+        # Model clients may close and be restored while the service is live.
+        # The lexical executor must outlive them but stop before SQLite closes.
+        self.models.inference.close()
         self.models.close()
         self.db.close()
 

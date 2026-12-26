@@ -15,14 +15,20 @@ export const folderName = (f) => f.book?.title || f.name;
 const folderIcon = (f, colour) => (f.book ? bookIcon(colour.get(f.id)) : pile(colour.get(f.id), 3));
 const amount = (books, docs, unit = "份") => [books > 0 && `${num(books)} 本书`, (docs > 0 || !books) && `${num(docs)} ${unit}`].filter(Boolean).join("，");
 
-export function searchBox(ctx, value = "", folder = () => "") {
+export function searchBox(ctx, { folder = () => "", keywordOnly = false } = {}) {
   const input = h("input", {
-    type: "search", name: "q", value, "aria-label": "搜索知识库", placeholder: "输入问题或关键词", maxlength: "500", autocomplete: "off",
+    type: "search", name: "q", "aria-label": "搜索知识库", placeholder: "输入问题或关键词", maxlength: "1024", autocomplete: "off", enterkeyhint: "search",
   });
-  return h("form", { class: "big-search", role: "search", onsubmit: (e) => {
+  const ranking = ctx.admin ? h("input", { type: "checkbox" }) : null;
+  return h("form", { class: "home-search", role: "search", onsubmit: (e) => {
     e.preventDefault();
-    if (input.value.trim()) ctx.go(`/${query({ q: input.value.trim(), folder: folder() })}`);
-  } }, icon("search"), input, h("button", { class: "btn primary" }, "搜索"));
+    if (input.value.trim()) ctx.go(`/${query({ q: input.value.trim(), folder: folder(), ranking: ranking?.checked ? 1 : undefined })}`);
+  } },
+    h("div", { class: "big-search" }, icon("search"), input, h("kbd", { "aria-hidden": "true" }, "/"),
+      h("button", { class: "btn primary" }, "搜索")),
+    (ranking || keywordOnly) && h("div", { class: "search-options meta" },
+      ranking && h("label", { class: "rank-option" }, ranking, "显示检索排名"),
+      keywordOnly && h("span", { class: "search-mode", title: "语义索引尚未建立，暂时只按关键词搜索，图中不显示相近关系。" }, "仅关键词搜索")));
 }
 
 const deletedTag = (item) => (item.deleted || item.status === "deleted")
@@ -64,28 +70,26 @@ export async function home(ctx, notice) {
   const colour = tints(data.folders);
   put(ctx.main, h("div", { class: "home" },
     h("section", { class: "hero" },
-      h("h1", {}, "想查点什么？"),
-      searchBox(ctx),
-      hasDocs && h("div", { class: "hero-foot" },
-        h("p", { class: "meta" }, `可以搜索 ${amount(data.totals.books, data.totals.documents, "份文档")}，共 ${num(data.totals.sections)} 个章节`),
-        !notice && h("button", { class: "btn", onclick: () => { store("kb.home", "graph"); ctx.go("/"); } }, icon("net"), "网状图")),
-      notice && h("p", { class: "notice" }, notice),
-      hasDocs && !data.index_ready && h("p", { class: "notice" }, "语义索引还没有建好，现在只按关键词搜索。")),
+      h("div", { class: "row" }, h("h1", {}, "想查点什么？"),
+        hasDocs && !notice && h("button", { class: "btn", onclick: () => { store("kb.home", "graph"); ctx.go("/"); } }, icon("net"), "网状图")),
+      hasDocs && h("p", { class: "meta" }, `可以搜索 ${amount(data.totals.books, data.totals.documents, "份文档")}，共 ${num(data.totals.sections)} 个章节`),
+      searchBox(ctx, { keywordOnly: hasDocs && !data.index_ready }),
+      notice && h("p", { class: "notice" }, notice)),
     !hasDocs && (data.folders.length
       ? empty("还没有文档", ctx.admin ? "上传一份文件，或者直接把文件放进已添加的文件夹。" : "文件夹里还没有可以阅读的文档。",
         ctx.admin && h("button", { class: "btn primary", onclick: () => ctx.upload() }, "上传文件"))
       : empty("还没有文档", "在管理页面添加一个文件夹，里面的文档会自动收录进来。",
         h("a", { class: "btn primary", href: "/manager/folders" }, "添加文件夹"))),
-    history.length > 0 && h("section", {}, h("h2", {}, "继续阅读"),
+    history.length > 0 && h("section", { class: "resume" }, h("h2", {}, "继续阅读"),
       h("ul", { class: "continue" }, history.map((r, i) => h("li", {},
-        h("a", { class: "cut", href: readUrl(r.doc, r.section) }, r.book ? bookIcon(i) : pile(i, 3),
+        h("a", { class: "cut", href: readUrl(r.doc, r.section), title: [r.book?.title, r.title, r.heading].filter(Boolean).join(" / ") }, r.book ? bookIcon(i) : pile(i, 3),
           h("span", {}, h("strong", {}, r.heading), h("span", {}, [r.book?.title, r.title !== r.heading && r.title].filter(Boolean).join("，")))))))),
-    data.folders.length > 0 && h("section", {}, h("h2", {}, "文件夹"),
+    data.folders.length > 0 && h("section", { class: "home-folders" }, h("h2", {}, "文件夹"),
       h("ul", { class: "folders" }, data.folders.map((f) => h("li", {},
         h("a", { href: f.book ? bookUrl(f.book.book_id) : `/library${query({ folder: f.id })}` }, folderIcon(f, colour), h("strong", {}, folderName(f)),
           f.added_today > 0 && h("span", { class: "tag" }, `今天 +${num(f.added_today)}`),
           h("span", { class: "count" }, f.book ? `${num(f.book.chapters)} 章` : amount(f.books, f.documents))))))),
-    data.recent.length > 0 && h("section", {}, h("h2", {}, "最近更新"),
+    data.recent.length > 0 && h("section", { class: "home-recent" }, h("h2", {}, "最近更新"),
       h("ul", { class: "doc-list" }, data.recent.map((d) => docRow(d, colour))))));
   if (matchMedia("(hover: hover)").matches) $("input", ctx.main).focus();
 }
@@ -103,16 +107,30 @@ function snippet(item) {
   return h("p", { class: "snippet" }, out);
 }
 
+const channels = { vector: "向量", bm25: "关键词", heading: "章节", document: "文档", phrase: "短语", pairs: "相邻字" };
+const intents = { fact: "具体事实", concept: "概念", compare: "比较", navigate: "查找文档", procedure: "操作步骤", troubleshoot: "故障排查" };
+
+function hitRanking(row) {
+  const ranks = Object.entries(row.ranks).map(([key, rank]) => {
+    const name = channels[key] || (key.startsWith("semantic_") ? "扩展向量" : "扩展关键词");
+    return h("span", {}, `${name} #${rank}`);
+  });
+  return h("div", { class: "hit-ranking meta" }, ranks,
+    h("span", {}, `融合分数 ${row.fusion.toFixed(4)}`),
+    h("span", {}, row.rerank == null ? "未重排" : `重排分数 ${row.rerank.toFixed(4)}`));
+}
+
 export async function results(ctx) {
   const q = ctx.params.get("q").trim();
   const folder = ctx.params.get("folder") || "";
+  const ranking = ctx.admin && ctx.params.get("ranking") === "1" ? 1 : undefined;
   document.title = `${q} - 知识库`;
   const list = h("div", { class: "results-body", "aria-busy": "true" }, h("p", { class: "loading" }, "正在搜索"));
-  const select = h("select", { "aria-label": "搜索范围", disabled: true, onchange: () => ctx.go(`/${query({ q, folder: select.value })}`) },
+  const select = h("select", { "aria-label": "搜索范围", disabled: true, onchange: () => ctx.go(`/${query({ q, folder: select.value, ranking })}`) },
     h("option", { value: "" }, "全部文件夹"));
-  const summary = h("p", { class: "meta", "aria-live": "polite" });
+  const summary = h("div", { class: "meta", "aria-live": "polite" });
   put(ctx.main, h("div", { class: "results" },
-    h("div", { class: "results-head" }, h("h1", {}, q), h("div", { class: "row" }, summary, select)), list));
+    h("div", { class: "results-head" }, h("h1", {}, q), select, summary), list));
 
   const abort = new AbortController();
   ctx.onCleanup(() => abort.abort());
@@ -124,13 +142,17 @@ export async function results(ctx) {
     return tints(data.folders);
   }).catch(() => { select.hidden = true; });
 
-  const data = await api("/search", { method: "POST", body: { query: q, top_k: 20, folder_id: folder || undefined }, signal: abort.signal });
+  // 排名和正文来自同一次检索，保留当前文件夹范围，也只写入一条搜索记录。
+  const data = await api("/search", { method: "POST", body: { query: q, top_k: 20, folder_id: folder || undefined, debug: Boolean(ranking) }, signal: abort.signal });
   if (!ctx.current()) return;
+  const info = data.diagnostics;
+  put(summary, h("span", {}, `找到 ${num(data.count)} 个知识点`),
+    info && h("span", {}, `${intents[info.intent]} · ${num(data.latency_ms)} ms`),
+    info?.expansions.length > 0 && h("span", {}, `扩展查询　${info.expansions.join("、")}`));
   // 供阅读页在章节刻度上标出同一份文档的其他命中
-  try { sessionStorage.setItem("kb.hits", JSON.stringify({ q, folder, items: data.items.map((i) => [i.doc_id, i.section_id, i.chunk_id]) })); } catch { /* 忽略 */ }
+  try { sessionStorage.setItem("kb.hits", JSON.stringify({ q, folder, ranking, items: data.items.map((i) => [i.doc_id, i.section_id, i.chunk_id]) })); } catch { /* 忽略 */ }
   list.removeAttribute("aria-busy");
   if (!data.items.length) {
-    summary.textContent = "";
     put(list, data.notice && h("p", { class: "notice" }, data.notice),
       empty("没有找到相关内容", "换一种说法，或者减少关键词再试。", h("a", { class: "btn", href: "/library" }, "浏览全部文档")));
     return;
@@ -139,7 +161,6 @@ export async function results(ctx) {
   const glyph = (item, tint) => (item.book ? bookIcon(tint) : pile(tint));
   const icons = data.items.map((item) => glyph(item, 0));
   const trail = (item) => (item.book ? [item.title !== item.doc_title && item.doc_title, ...(item.path || []).slice(1, -1)] : (item.path || []).slice(0, -1)).filter(Boolean).flatMap((t, i) => (i ? [" › ", heading(t)] : [heading(t)]));
-  summary.textContent = `最相关的 ${num(data.count)} 个知识点`;
   put(list, data.notice && h("p", { class: "notice" }, data.notice),
     h("ol", { class: "hits" }, data.items.map((item, i) => h("li", { class: "hit-item cut" },
       icons[i],
@@ -148,7 +169,8 @@ export async function results(ctx) {
         snippet(item),
         h("div", { class: "meta" }, h("span", { class: "source" }, item.book?.title || item.doc_title),
           trail(item).length > 0 && h("span", {}, trail(item)),
-          item.page_start && h("span", {}, pages(item.page_start)), deletedTag(item)))))));
+          item.page_start && h("span", {}, pages(item.page_start)), deletedTag(item)),
+        info && hitRanking(info.ranking[i]))))));
   const colour = await colours;
   if (ctx.current() && colour) icons.forEach((icon, i) => icon.replaceWith(glyph(data.items[i], colour.get(data.items[i].folder.id) ?? 0)));
 }

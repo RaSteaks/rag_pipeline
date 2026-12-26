@@ -1,0 +1,152 @@
+"""Deterministic query planning shared by search and the evidence API."""
+
+import re
+import unicodedata
+from dataclasses import dataclass
+
+# ASCII boundaries keep 版本7.2.5 usable without matching 7.2.5 inside 7.2.50.
+IDENTIFIER = re.compile(
+    r"(?<![a-z0-9_.])(?:[a-z0-9]+(?:(?:[._-]|->)[a-z0-9]+)+|[a-z]+[0-9][a-z0-9]*)"
+    r"(?![a-z0-9_]|[.-][a-z0-9])"
+)
+HAN = re.compile(r"[\u3400-\u9fff]+")
+WORDS = re.compile(r"[\u3400-\u9fff]|[^\W_\u3400-\u9fff]+")
+COMMON = """
+the and for with that this from are was were does did how many what which when where who why vs versus compare difference
+is it in on of to an as at be by do or if can has have not between into about
+什么 哪些 哪个 怎么 怎样 如何 为什 是什 么是 多少 用的 的是 了哪 可以 是否
+"""
+COMMON = set(COMMON.split())
+FILLER = re.compile(
+    r"请问|请告诉我|请介绍|请解释|为什么|是什么|什么是|有什么|如何|怎样|怎么|哪些|哪个|什么|"
+    r"多少|是否|可以|能否|有关|区别|差异|不同|对比|比较|分别|以及|的|了|吗"
+)
+DEFAULT_ALIASES = {
+    "h.265": ["h265", "hevc"],
+    "h.264": ["h264", "avc"],
+    "s-log3": ["slog3", "s log 3"],
+    "色彩管理": ["color management", "colour management"],
+    "查找表": ["lut", "lookup table"],
+    "达芬奇": ["davinci resolve"],
+}
+COMPARE = re.compile(
+    r"对比|比较|区别|差异|有何不同|\b(?:versus|vs|compare|difference)\b", re.IGNORECASE
+)
+SEPARATOR = re.compile(r"\s*(?:\b(?:versus|vs\.?|and|with)\b|以及|与|和|、|跟|相比)\s*", re.IGNORECASE)
+CLAUSES = re.compile(
+    r"[？?；;]|[，,]\s*(?:并且|同时|还要|再|然后|以及|还)|并且|同时|以及|\band then\b", re.IGNORECASE
+)
+
+
+def normalize(text):
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def identifiers(text):
+    return set(IDENTIFIER.findall(normalize(text)))
+
+
+def terms(text):
+    # FTS5 would otherwise treat a continuous Chinese sentence as one term.
+    text = normalize(text)
+    words = WORDS.findall(text)
+    return words + sorted(set(IDENTIFIER.findall(text)).difference(words))
+
+
+def units(text):
+    """Use ordered Han pairs for coverage and novelty, not isolated common characters."""
+    text = normalize(text)
+    result = {w for w in WORDS.findall(text) if not HAN.fullmatch(w) and w not in COMMON}
+    for run in HAN.findall(text):
+        result.update(run[i : i + 2] for i in range(len(run) - 1) if run[i : i + 2] not in COMMON)
+    return result
+
+
+def clean(text):
+    return " ".join(FILLER.sub(" ", normalize(text)).strip(" ?？,，。!！").split())
+
+
+def contains(text, name):
+    if not name:
+        return False
+    if HAN.search(name):
+        return name in text
+    if IDENTIFIER.fullmatch(name):
+        return name in identifiers(text)
+    return bool(re.search(r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])", text))
+
+
+@dataclass(frozen=True)
+class Plan:
+    query: str
+    intent: str
+    parts: tuple[str, ...]
+    variants: tuple[str, ...]
+    aliases: tuple[tuple[str, ...], ...]
+    literals: frozenset[str]
+    phrases: tuple[str, ...]
+    concepts: frozenset[str]
+
+    def matches(self, text):
+        """Return the literal groups present, treating known aliases as alternatives."""
+        found = identifiers(text)
+        result = set(self.literals.intersection(found))
+        for group in self.aliases:
+            if any(
+                name in found if IDENTIFIER.fullmatch(name) else contains(text, name) for name in group
+            ):
+                result.add(group[0])
+        return result
+
+
+def plan_query(query, options):
+    # The legacy endpoint accepts much longer inputs. Bound optional expansions
+    # independently of the original query, which still reaches both retrievers.
+    text = normalize(query[:1024]).strip()
+    if COMPARE.search(text):
+        intent = "compare"
+        subject = re.sub(r"^(?:what is the )?(?:the )?difference between\s+", "", text)
+        pieces = [COMPARE.sub(" ", p) for p in SEPARATOR.split(subject, maxsplit=3)]
+    else:
+        pieces = CLAUSES.split(text, maxsplit=3)
+        if re.search(r"故障|报错|错误|失败|无法|异常|\b(?:error|fail\w*|troubleshoot)\b", text):
+            intent = "troubleshoot"
+        elif re.search(r"如何|怎么|步骤|设置|配置|启用|\b(?:how|steps|configure)\b", text):
+            intent = "procedure"
+        elif re.search(r"手册|文档|章节|目录|文件名|\b(?:chapter|manual)\b", text):
+            intent = "navigate"
+        elif identifiers(text) or re.search(r"参数|多少|型号|版本|帧率|规格", text):
+            intent = "fact"
+        else:
+            intent = "concept"
+    parts = tuple(dict.fromkeys(p for item in pieces if (p := clean(item))))
+    if len(parts) < 2:
+        parts = ()
+    variants = list(parts)
+    groups = []
+    literals = identifiers(text)
+    for key, values in (DEFAULT_ALIASES | options.aliases).items():
+        group = tuple(dict.fromkeys(normalize(v).strip() for v in (key, *values)))
+        matched = next((name for name in group if contains(text, name)), None)
+        if not matched:
+            continue
+        groups.append(group)
+        literals.difference_update(group)
+        variants.extend(text.replace(matched, name) for name in group if name != matched)
+        if len(groups) == 6:
+            break
+    phrases = []
+    for run in HAN.findall(clean(text)):
+        if 2 <= len(run) <= 32:
+            phrases.append(run)
+    variants = [v for v in dict.fromkeys(variants) if v and v != text and len(v) <= 1024]
+    return Plan(
+        query,
+        intent,
+        parts,
+        tuple(variants[: options.max_expansions]),
+        tuple(groups),
+        frozenset(literals),
+        tuple(dict.fromkeys(phrases))[:12],
+        frozenset(units(clean(text))),
+    )

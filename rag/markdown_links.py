@@ -140,25 +140,29 @@ def references(block):
             yield start, end, path, anchor, None
 
 
+def document_at(db, doc, path):
+    folder = doc["folder_id"]
+    if ".." in path.parts:
+        # Cross-folder links may address another enabled document, never
+        # arbitrary local files. Only compare catalogue paths here.
+        absolute = Path(os.path.normpath(Path(doc["root"]) / path))
+        for row in db.rows("SELECT id,path FROM folders WHERE enabled"):
+            if absolute.is_relative_to(row["path"]):
+                folder, path = row["id"], absolute.relative_to(row["path"])
+                break
+        else:
+            return None
+    where = "relative_path=?" + (" COLLATE NOCASE" if sys.platform == "win32" else "")
+    return db.one(
+        f"SELECT doc_id FROM documents WHERE folder_id=? AND format='md' AND {where}",
+        (folder, str(path)),
+    )
+
+
 def rewrite(db, doc, blocks):
     @lru_cache(maxsize=128)
     def destination(path):
-        folder = doc["folder_id"]
-        if ".." in path.parts:
-            # Cross-folder links may address another enabled document, never
-            # arbitrary local files. Only compare catalogue paths here.
-            absolute = Path(os.path.normpath(Path(doc["root"]) / path))
-            for row in db.rows("SELECT id,path FROM folders WHERE enabled"):
-                if absolute.is_relative_to(row["path"]):
-                    folder, path = row["id"], absolute.relative_to(row["path"])
-                    break
-            else:
-                return None
-        where = "relative_path=?" + (" COLLATE NOCASE" if sys.platform == "win32" else "")
-        return db.one(
-            f"SELECT doc_id FROM documents WHERE folder_id=? AND format='md' AND {where}",
-            (folder, str(path)),
-        )
+        return document_at(db, doc, path)
 
     @lru_cache(maxsize=32)
     def sections(doc_id):

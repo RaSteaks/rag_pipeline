@@ -272,6 +272,9 @@ export function createGraph(glass, marks, first, on, inset) {
   }
 
   /* 视野 */
+  // 缩放、键盘选择和新增文档共用未被目录与工具栏遮住的中心点。
+  const center = (box = inset()) => [(size.w + box.left - box.right) / 2, (size.h + box.top - box.bottom) / 2];
+
   function frameOf(nodes, most) {
     const [se, ce] = tilt();
     let [x1, y1, x2, y2] = [Infinity, Infinity, -Infinity, -Infinity];
@@ -300,7 +303,7 @@ export function createGraph(glass, marks, first, on, inset) {
     const [x1, x2] = [Math.min(...points.map((p) => p[0])), Math.max(...points.map((p) => p[0]))];
     const [y1, y2] = [Math.min(...points.map((p) => p[1])), Math.max(...points.map((p) => p[1]))];
     const box = inset();
-    const label = size.w > 720 ? 190 : 0; // 右边写章节名
+    const label = size.w - box.left - box.right > 680 ? 190 : 0; // 右边写章节名
     const w = Math.max(80, size.w - box.left - box.right - label - 40);
     const h = Math.max(60, size.h - box.top - box.bottom - 36);
     let k = 1;
@@ -325,7 +328,8 @@ export function createGraph(glass, marks, first, on, inset) {
       return { k, x: size.w / 2 - n.tx * k, y: box.top + h / 2 - (n.ty * se - z) * k };
     }
     if (scope.folder) return frameOf([scope.folder], 3);
-    return frameOf(model.folders.length > 1 ? [model.root, ...model.folders] : model.folders, model.folders[0]?.book ? 3 : 1.7);
+    const maximum = model.folders[0]?.book ? 3 : clamp(Math.min(size.w, size.h) / 380, 1.7, 2.6);
+    return frameOf(model.folders.length > 1 ? [model.root, ...model.folders] : model.folders, maximum);
   }
 
   function moveTo(to, time = 520) {
@@ -610,6 +614,20 @@ export function createGraph(glass, marks, first, on, inset) {
     const shared = new Set(books.map((n) => n.folder));
     const visible = named ? model.docs.filter((n) => seen(n, 80)).sort((a, b) => b.sections - a.sections) : model.docs.filter((n) => shared.has(n.folder) && seen(n, 80));
     const taken = [];
+    // 缩到看不清单份文档时，按整组预留空间，避免名牌遮住相邻底盘上的切片。
+    if (!named && !scope.node) {
+      for (const f of model.folders) {
+        const r = f.reach * k;
+        if (r < 12 || !seen(f, r)) continue;
+        const [x, y] = toScreen(f);
+        taken.push([x - r * 0.75, y - r * se, x + r * 0.75, y + r * se * 0.7]);
+      }
+      if (model.root) {
+        const [x, y] = toScreen(model.root);
+        const r = foot(model.root) * k;
+        taken.push([x - r / 2, y - r, x + r / 2, y + r * 0.4]);
+      }
+    }
     for (const n of visible) { // 名称不能压住切片
       const [x, y] = toScreen(n, DISH);
       const r = foot(n) * REACH * k * 0.8;
@@ -644,7 +662,7 @@ export function createGraph(glass, marks, first, on, inset) {
       if (x > 0 && x < size.w) x = clamp(x, Math.min(all / 2 + 14, size.w / 2), Math.max(size.w - all / 2 - 14, size.w / 2)); // 靠边时往里让
       const left = x - all / 2;
       const down = 17 * (rows.length - 1);
-      if (n.kind === "folder" && n !== hot && n.book !== hot && n !== scope.folder && !free([left - 9, top - 4, left + all + 9, top + 20 + down])) return false;
+      if ((n.kind === "folder" || !named) && n !== hot && n.book !== hot && n !== scope.folder && !free([left - 9, top - 4, left + all + 9, top + 20 + down])) return false;
       const alpha = 0.25 + 0.75 * (n.book || n).level;
       g.globalAlpha = 0.88;
       g.fillStyle = colors["scene-fog"];
@@ -682,7 +700,7 @@ export function createGraph(glass, marks, first, on, inset) {
       if (!seen(f, f.reach * k + 30)) return;
       const [x, y] = toScreen(f);
       const top = y + f.reach * se * k + 11;
-      const limit = f.book ? clamp(f.reach * k * 2.4, 160, 260) : clamp(f.reach * k * 1.7, 90, 260);
+      const limit = f.book ? clamp(f.reach * k * 2.4, 160, 260) : clamp(f.reach * k * 1.7, 60, 260);
       for (const down of shared.has(f) ? [0, 17, 34] : [0]) if (plaque(f, fonts.folder, x, top + down, limit)) return;
     };
     if (reading) {
@@ -904,11 +922,14 @@ export function createGraph(glass, marks, first, on, inset) {
         const n = order[from < 0 ? (turn > 0 ? 0 : order.length - 1) : (from + turn + order.length) % order.length];
         const [x, y] = toScreen(n);
         const box = inset();
-        if (x < box.left + 20 || x > size.w - box.right - 20 || y < box.top + 20 || y > size.h - box.bottom - 40) { view.x += (size.w + box.left - box.right) / 2 - x; view.y += size.h / 2 - y; touched = true; }
+        if (x < box.left + 20 || x > size.w - box.right - 20 || y < box.top + 20 || y > size.h - box.bottom - 40) {
+          const [cx, cy] = center(box);
+          view.x += cx - x; view.y += cy - y; touched = true;
+        }
         setHot(n);
       } else if (e.key === "Enter" && hot) activate(hot);
-      else if (e.key === "+" || e.key === "=") zoomAt(1.3, size.w / 2, size.h / 2);
-      else if (e.key === "-") zoomAt(1 / 1.3, size.w / 2, size.h / 2);
+      else if (e.key === "+" || e.key === "=") zoomAt(1.3, ...center());
+      else if (e.key === "-") zoomAt(1 / 1.3, ...center());
       else return;
       e.preventDefault();
     },
@@ -919,6 +940,12 @@ export function createGraph(glass, marks, first, on, inset) {
     const box = marks.getBoundingClientRect();
     if (!box.width || !box.height) return;
     const dpr = Math.min(2, devicePixelRatio || 1);
+    // 旧视野使用绝对像素坐标，旋转设备或调整窗口宽度后不能直接恢复。
+    if (size.w !== box.width || wide !== (box.width >= box.height)) {
+      touched = false;
+      kept.clear();
+      on.pan();
+    }
     size = { w: box.width, h: box.height };
     for (const canvas of [glass, marks]) {
       canvas.width = Math.round(box.width * dpr);
@@ -970,15 +997,15 @@ export function createGraph(glass, marks, first, on, inset) {
       const n = model.byId.get(id);
       if (!n) return;
       const k = Math.max(view.k, 1.3);
-      const box = inset();
+      const [cx, cy] = center();
       touched = true;
-      moveTo({ k, x: (size.w + box.left - box.right) / 2 - n.tx * k, y: size.h / 2 - n.ty * tilt()[0] * k }, 650);
+      moveTo({ k, x: cx - n.tx * k, y: cy - n.ty * tilt()[0] * k }, 650);
       clearTimeout(visitTimer);
       visitTimer = setTimeout(() => { if (model.byId.get(id) === n) setHot(n); }, STILL.matches ? 0 : 670);
     },
     dropAt(x, y) { const f = x === undefined ? null : folderAt(x, y); if (f !== drop) { drop = f; wake(); } return drop && { id: drop.id, name: drop.label }; },
     blur: () => setHot(null),
-    zoom(factor) { const box = inset(); zoomAt(factor, (size.w + box.left - box.right) / 2, (size.h + box.top - box.bottom) / 2); },
+    zoom(factor) { zoomAt(factor, ...center()); },
     fit() { touched = false; moveTo(target()); },
     dispose() {
       clearTimeout(visitTimer);

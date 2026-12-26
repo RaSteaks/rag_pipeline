@@ -77,7 +77,7 @@ def allowed(path, role, mode, public_read):
         return True
     if path.endswith("/original"):
         return False
-    if path == "/api/v1/search" or path.startswith("/api/v1/library/"):
+    if path in ("/api/v1/search", "/api/v1/context") or path.startswith("/api/v1/library/"):
         return role == "api" or mode == "local" or public_read
     if path in LEGACY:
         return role == "api" or mode == "local"

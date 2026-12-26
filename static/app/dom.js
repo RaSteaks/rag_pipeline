@@ -138,6 +138,14 @@ export function dialog({ title, body, submitText, cancelText = "取消", danger 
   });
 }
 
+// 窄屏共用原生对话框的焦点与 Esc 行为，链接仍交给各自页面的路由。
+export function navigation(title, items) {
+  const body = h("nav", { class: "compact-links", "aria-label": title, onclick: (event) => {
+    if (event.target.closest("a, button")) body.closest("dialog").close();
+  } }, items);
+  return dialog({ title, body, cancelText: "关闭" });
+}
+
 export function field(label, control, hint) {
   return h("label", { class: "field" }, h("span", { class: "field-label" }, label), control,
     hint && h("span", { class: "hint" }, hint));

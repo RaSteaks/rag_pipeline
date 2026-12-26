@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .. import book_views, markdown_links
 from ..config import Problem
+from ..context import build_context
 from ..indexing import change_time, signature
 from ..parsing import content_hash
 from ..pdf import PDF_LOCK, render
@@ -28,6 +29,7 @@ class Search(BaseModel):
     query: str = Field(min_length=1, max_length=1024)
     top_k: int = Field(10, ge=1, le=50)
     folder_id: str | None = None
+    debug: bool = False
 
     @field_validator("query")
     @classmethod
@@ -35,6 +37,14 @@ class Search(BaseModel):
         if not v.strip():
             raise ValueError
         return v
+
+
+class ContextRequest(Search):
+    top_k: int = Field(5, ge=1, le=20)
+    max_tokens: int = Field(4096, ge=64, le=32768)
+    neighbors: int = Field(1, ge=0, le=2)
+    include_parent: bool = True
+    follow_links: bool = True
 
 
 def documents(
@@ -53,25 +63,53 @@ def documents(
     grouped = doc_id is None and status is None and book is None
     if books is None:
         books = book_views.summaries(db, folder, manager=manager, entries=True, q=q) if grouped else []
-    where = """ FROM documents d JOIN folders f ON d.folder_id=f.id LEFT JOIN books b ON b.book_id=d.book_id
-        WHERE (? OR f.enabled=1) AND (? IS NULL OR d.book_id=?)
-        AND (? IS NULL OR f.id=?) AND (? IS NULL OR d.doc_id=?) AND (? IS NULL OR d.status=?)
-        AND (instr(lower(d.relative_path),lower(?)) OR instr(lower(d.title),lower(?)))"""
+    # Emit only active filters so SQLite can seek directly by document, book
+    # or folder, and an empty search does not lowercase every path and title.
+    filters = [] if manager else ["f.enabled=1"]
+    args = []
+    for column, value in (
+        ("book_id", book),
+        ("folder_id", folder),
+        ("doc_id", doc_id),
+        ("status", status),
+    ):
+        if value is not None:
+            filters.append(f"d.{column}=?")
+            args.append(value)
+    if q:
+        filters.append("(instr(lower(d.relative_path),lower(?)) OR instr(lower(d.title),lower(?)))")
+        args.extend((q, q))
     if grouped:
-        where += " AND d.book_id IS NULL"
-    args = (manager, book, book, folder, folder, doc_id, doc_id, status, status, q, q)
-    sql = """SELECT d.doc_id,d.title,d.format,d.relative_path,d.pages,d.added_at,d.updated_at,d.status,d.book_id,b.title book_title,
-        d.deleted_at,d.purge_at,f.name,f.id,(SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id) sections"""
-    if manager:
-        sql += ",d.engine,d.error,(SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id AND c.version=?) chunks"
+        filters.append("d.book_id IS NULL")
+    where = " FROM documents d JOIN folders f ON d.folder_id=f.id WHERE " + " AND ".join(filters)
     order = "d.title COLLATE NOCASE" if sort == "title" else "d.updated_at DESC"
     if book:
         order = "d.book_position"
-    # Only the first offset+limit standalone entries can make this mixed page.
-    bounds = (offset + limit, 0) if books else (limit, offset)
+    order = f" ORDER BY {order},d.doc_id"
+    # Each book can shift the chronological page by at most one place. Keep
+    # the full prefix for titles: SQLite NOCASE and Python lower differ on Unicode.
+    overlap = min(offset, len(books))
+    if books and sort == "title":
+        overlap = offset
+    bounds = (limit + overlap, offset - overlap)
+    # Sort narrow keys first. Count sections and chunks only for the page we read.
+    sql = f"""WITH page AS (SELECT d.rowid rid{where}{order} LIMIT ? OFFSET ?)
+        SELECT d.doc_id,d.title,d.format,d.relative_path,d.pages,d.added_at,d.updated_at,d.status,
+        d.book_id,b.title book_title,d.deleted_at,d.purge_at,f.name,f.id,
+        (SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id) sections"""
+    if manager:
+        sql += ",d.engine,d.error,(SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id AND c.version=?) chunks"
     rows = db.rows(
-        sql + where + f" ORDER BY {order},d.doc_id LIMIT ? OFFSET ?",
-        ([db.version()] if manager else []) + [*args, *bounds],
+        sql
+        + """ FROM page JOIN documents d ON d.rowid=page.rid JOIN folders f ON d.folder_id=f.id
+            LEFT JOIN books b ON b.book_id=d.book_id"""
+        + order,
+        [*args, *bounds] + ([db.version()] if manager else []),
+    )
+    total = (
+        len(rows)
+        if not offset and len(rows) < limit
+        else db.one("SELECT count(*) n" + where, args)["n"]
     )
     for row in rows:
         row["folder"] = {"id": row.pop("id"), "name": row.pop("name")}
@@ -82,8 +120,8 @@ def documents(
     if books:
         rows.extend(books)
         rows.sort(key=lambda r: r["title"].lower() if sort == "title" else -r["updated_at"])
-        rows = rows[offset : offset + limit]
-    return {"items": rows, "total": len(books) + db.one("SELECT count(*) n" + where, args)["n"]}
+        rows = rows[overlap : overlap + limit]
+    return {"items": rows, "total": len(books) + total}
 
 
 def display(text, kind, fmt):
@@ -326,6 +364,10 @@ def router(s):
 
     @api.post("/api/v1/search")
     def query(body: Search):
-        return search(s, body.query, body.top_k, body.folder_id)
+        return search(s, body.query, body.top_k, body.folder_id, debug=body.debug)
+
+    @api.post("/api/v1/context")
+    def context(body: ContextRequest):
+        return build_context(s, body)
 
     return api

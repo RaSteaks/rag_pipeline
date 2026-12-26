@@ -11,6 +11,8 @@ from .config import Problem
 
 DOCUMENTS = 2000
 SAMPLES = 48
+SAMPLE_DOCUMENTS = 128
+VECTOR_BATCH = 192
 NEIGHBOURS = 3
 ALIKE = 0.2
 
@@ -122,29 +124,61 @@ class Graph:
             (all_folders,),
         )
 
-    def vector(self, collection, args, count):
+    def sample_batches(self, version, documents):
+        """Sample each revision at the same stride as a single-document read."""
+        # Materialize one count per revision. CROSS JOIN keeps this small list
+        # outside the indexed lookup instead of scanning a whole version per batch.
+        values = ",".join(["(?,?)"] * len(documents))
+        args = [value for pair in documents for value in pair]
+        rows = self.db.rows(
+            f"""WITH wanted(doc_id,revision) AS (VALUES {values}),
+                steps AS MATERIALIZED (
+                  SELECT w.*,(SELECT (count(*)+?-1)/? FROM chunks c WHERE c.version=?
+                    AND c.doc_id=w.doc_id AND c.revision=w.revision) step FROM wanted w)
+                SELECT c.doc_id,c.chunk_id FROM steps s CROSS JOIN chunks c
+                WHERE c.version=? AND c.doc_id=s.doc_id AND c.revision=s.revision
+                  AND c.position % s.step=0 ORDER BY c.doc_id,c.position""",
+            [*args, SAMPLES, SAMPLES, version, version],
+        )
+        samples = {key: [] for key, _ in documents}
+        for row in rows:
+            ids = samples[row["doc_id"]]
+            if len(ids) < SAMPLES:
+                ids.append(row["chunk_id"])
+        # Bound the embedding response separately from the much smaller ID list.
+        # Keep each document intact so a timeout never publishes a partial mean.
+        batch = {}
+        size = 0
+        for key, ids in samples.items():
+            if not ids:
+                continue
+            if size + len(ids) > VECTOR_BATCH:
+                yield batch
+                batch = {}
+                size = 0
+            batch[key] = ids
+            size += len(ids)
+        if batch:
+            yield batch
+
+    def read_vectors(self, collection, batch, current):
         import numpy as np
 
-        # Positions start at zero. Sample across the entire document without
-        # bringing a large book's complete list of chunk IDs into Python.
-        step = math.ceil(count / SAMPLES)
-        ids = [
-            r["chunk_id"]
-            for r in self.db.rows(
-                """SELECT chunk_id FROM chunks WHERE version=? AND doc_id=? AND revision=?
-                   AND position % ?=0 ORDER BY position LIMIT ?""",
-                (*args, step, SAMPLES),
-            )
-        ]
-        if not ids:
-            return None
-        found = collection.get(ids=ids, include=["embeddings"])["embeddings"]
-        if found is None or len(found) != len(ids):
-            # Never cache a partial average. The next repair can restore missing IDs.
+        ids = [chunk for group in batch.values() for chunk in group]
+        result = collection.get(ids=ids, include=["embeddings"])
+        found = result["embeddings"]
+        if found is None or len(found) != len(result["ids"]):
             self.index.suspect = True
-            return None
-        mean = np.asarray(found, dtype="float32").mean(0)
-        return mean / max(float(np.linalg.norm(mean)), 1e-9)
+            return
+        # Chroma can reorder results or omit missing IDs. Only the affected
+        # document should wait for repair, even when its neighbours are complete.
+        by_id = dict(zip(result["ids"], found))
+        for key, group in batch.items():
+            if any(chunk not in by_id for chunk in group):
+                self.index.suspect = True
+                continue
+            mean = np.asarray([by_id[chunk] for chunk in group], dtype="float32").mean(0)
+            self.vectors[key] = (current[key], mean / max(float(np.linalg.norm(mean)), 1e-9))
 
     def load(self, rows, version, budget):
         """The graph lock protects the cache. Never hold the catalog lock while reading Chroma."""
@@ -160,28 +194,26 @@ class Graph:
         self.vectors = {
             k: v for k, v in self.vectors.items() if current.get(k) == v[0] and v[1] is not None
         }
+        pending = []
         for doc in rows:
             key = doc["doc_id"]
             if key in current and not doc["has_chunks"]:
                 self.vectors[key] = (current[key], None)
+            if key in current and key not in self.vectors:
+                pending.append((key, doc["revision"]))
         deadline = time.monotonic() + budget
         collection = None
         try:
-            for doc in rows:
-                key = doc["doc_id"]
-                if key not in current or key in self.vectors:
-                    continue
+            for start in range(0, len(pending), SAMPLE_DOCUMENTS):
                 if time.monotonic() > deadline:
                     return False
-                args = (version, key, doc["revision"])
-                count = self.db.count("chunks", "version=? AND doc_id=? AND revision=?", args)
-                if not count:
-                    continue
-                if collection is None:
-                    collection = self.index.collection(version)
-                vector = self.vector(collection, args, count)
-                if vector is not None:
-                    self.vectors[key] = (current[key], vector)
+                documents = pending[start : start + SAMPLE_DOCUMENTS]
+                for batch in self.sample_batches(version, documents):
+                    if collection is None:
+                        collection = self.index.collection(version)
+                    elif time.monotonic() > deadline:
+                        return False
+                    self.read_vectors(collection, batch, current)
         except (ChromaError, Problem, OSError, RuntimeError, ValueError, TypeError):
             # The links are optional. The nodes and reader work without them.
             return True

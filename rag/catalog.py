@@ -8,6 +8,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 
+from . import labels
 from .config import Problem
 
 # A single large document can hold the WAL write lock throughout its cascade.
@@ -114,6 +115,24 @@ class Catalog:
         self.conn.execute("CREATE INDEX IF NOT EXISTS chapters ON documents(book_id,book_position)")
         if not any(row["name"] == "size" for row in self.conn.execute("PRAGMA table_info(sections)")):
             self.conn.execute("ALTER TABLE sections ADD COLUMN size INTEGER")
+        if {"relative_path", "title"} <= columns:
+            labels.install(self.conn)
+        self.search_generation = 0
+        # Only changes affecting candidate membership or names invalidate ID
+        # caches. History/log writes and watcher heartbeats occur on every poll.
+        # The background cleanup writer only sees already detached documents.
+        self.conn.create_function("rag_changed", 0, self.search_changed)
+        for table, events in (
+            ("chunks", ("INSERT", "DELETE", "UPDATE OF revision")),
+            ("documents", ("UPDATE OF folder_id,title,relative_path,book_id",)),
+            ("books", ("UPDATE OF title",)),
+            ("folders", ("INSERT", "DELETE", "UPDATE OF enabled")),
+        ):
+            for event in events:
+                name = f"changed_{table}_{event.split()[0]}"
+                self.conn.execute(
+                    f"CREATE TEMP TRIGGER {name} AFTER {event} ON {table} BEGIN SELECT rag_changed(); END"
+                )
         # NULL is also the restart marker if a migration is interrupted midway.
         for doc in self.rows("SELECT doc_id FROM documents WHERE ring IS NULL"):
             outline = self.rows(
@@ -135,6 +154,10 @@ class Catalog:
             "UPDATE documents SET status='queued' WHERE status IN ('parsing','chunking','embedding')"
         )
         self.write("UPDATE folders SET status='ok' WHERE status='scanning'")
+
+    def search_changed(self):
+        # A rolled-back write can cause a harmless cache miss, never a stale hit.
+        self.search_generation += 1
 
     @contextmanager
     def transaction(self):

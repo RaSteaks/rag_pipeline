@@ -39,7 +39,8 @@ export default async function overview(ctx) {
         panel("模型", facts([
           ["Embedding", [modelTag(d.models.embedding), " ", d.models.embedding.name]],
           ["Reranker", [modelTag(d.models.reranker), " ", d.models.reranker.name]],
-        ]), h("a", { href: "/manager/models" }, "查看模型与切片")),
+        ]), h("a", { href: "/manager/models" }, "查看模型与切片"),
+        h("a", { href: "/manager/logs?view=retrieval" }, "查看检索诊断")),
         panel("服务", facts([
           ["版本", [d.service.version, d.service.commit && ` (${d.service.commit.slice(0, 7)})`]],
           d.jobs.failed > 0 && ["失败任务", h("a", { href: "/manager/jobs?state=failed" }, `${num(d.jobs.failed)} 个`)],
