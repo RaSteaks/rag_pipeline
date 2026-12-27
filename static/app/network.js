@@ -1,16 +1,32 @@
 import { api, query } from "./api.js";
-import { h, $, put, icon, num, pages, purgeText, empty, toast } from "./dom.js";
+import { h, $, put, icon, ago, num, pages, purgeText, empty, toast } from "./dom.js";
 import { recents, store } from "./prefs.js";
 import { createGraph } from "./graph.js";
+import { createFinder } from "./find.js";
+import { createMarks } from "./marks.js";
 import { contents, spots, STATE } from "./books.js";
 import { heading, plain } from "./markdown.js";
 import { book as bookIcon, layers, pile, slice, tints } from "./glass.js";
-import { home, readUrl, searchBox } from "./browse.js";
+import { home, readUrl, results, searchBox } from "./browse.js";
 import { buildTree, chapters, drawer, from, remember, renderToc, sectionContent } from "./read.js";
 
-const homeUrl = (folder, doc, section, book) => `/${query({ folder, book, doc, section })}`;
+const homeUrl = (folder, doc, section, book, rest) => `/${query({ folder, book, doc, section, ...rest })}`;
 const LISTED = 200; // 左侧目录最多列出的文档数
 let mounted = null;
+
+/* 屏幕够大、能画网状图时，搜索结果直接留在首页上。小屏和列表模式用单独的结果页 */
+const ROOMY = matchMedia("(min-width: 56.01rem) and (min-height: 30rem)");
+let drawable = null;
+function canDraw() {
+  if (drawable === null) {
+    const gl = document.createElement("canvas").getContext("webgl2");
+    drawable = !!gl;
+    gl?.getExtension("WEBGL_lose_context")?.loseContext();
+  }
+  return drawable;
+}
+export const searchInPlace = () => store("kb.home") !== "list" && ROOMY.matches && canDraw();
+export const onResize = (change) => ROOMY.addEventListener("change", change);
 
 function leave() {
   mounted?.dispose();
@@ -28,9 +44,9 @@ const empties = (data) => !data.documents.length && !data.books.length;
 
 /* 首页：默认是网状图，也可以换成列表。范围和正在读的文档都写在地址里，可以后退和分享 */
 export async function network(ctx) {
-  const at = Object.fromEntries(["folder", "book", "doc", "section"].map((k) => [k, ctx.params.get(k)]));
+  const at = Object.fromEntries(["folder", "book", "doc", "section", "chunk", "q", "ranking"].map((k) => [k, ctx.params.get(k)?.trim() || null]));
   if (store("kb.home") === "list" && !at.doc && !at.folder && !at.book) { leave(); return home(ctx); }
-  ctx.onCleanup(() => { if (location.pathname !== "/" || new URLSearchParams(location.search).get("q")) leave(); });
+  ctx.onCleanup(() => { if (location.pathname !== "/" || (new URLSearchParams(location.search).get("q") && !searchInPlace())) leave(); });
   if (!mounted || !ctx.main.contains(mounted.root)) {
     leave();
     document.title = "知识库";
@@ -39,6 +55,7 @@ export async function network(ctx) {
     if (!ctx.current()) return;
     if (!empties(data)) mounted = mount(ctx, summary, data);
     if (!mounted) { // 浏览器或显卡不支持 WebGL，改用列表和阅读页，功能不受影响
+      if (at.q) return results(ctx);
       if (at.doc) return ctx.go(readUrl(at.doc, at.section), { replace: true });
       const book = at.book || data.folders.find((f) => f.id === at.folder)?.book?.book_id;
       if (book || at.folder) return ctx.go(`/library${query({ book, folder: book ? "" : at.folder })}`, { replace: true });
@@ -56,11 +73,12 @@ function mount(ctx, summary, first) {
   const canvas = h("canvas", { class: "net-marks", tabindex: "0", role: "application", "aria-label": "知识网状图。用方向键选择文档或书，按回车打开，按 Tab 进入目录预览。打开一本书后，方向键在章节之间移动。也可以切换到列表。" });
   const title = h("h1");
   const where = h("p", { class: "meta" });
-  const headingRow = h("div", { class: "net-heading" }, title, where);
+  const headingRow = h("div", { class: "net-heading", "aria-live": "polite" }, title, where);
   const index = h("nav", { class: "net-index", "aria-label": "文件夹和文档" });
   const panel = h("section", { class: "net-panel" },
     h("div", { class: "net-ask" }, headingRow, searchBox(ctx, { folder: () => at.folder, keywordOnly: !summary.index_ready })),
     index);
+  const input = $("input[type=search]", panel);
   // 用 aria-disabled 而不是 disabled：连按到头时焦点还留在按钮上
   const tool = (run, attrs, ...content) => h("button", { class: "btn", ...attrs, onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") run(); } }, ...content);
   const closer = tool(() => graph.zoom(1.5), { "aria-label": "放大", dataset: { tip: "放大　+", side: "up" } }, icon("plus"));
@@ -74,11 +92,23 @@ function mount(ctx, summary, first) {
   const arcLegend = h("li", { hidden: !data.links.length }, arcMark(), "弧线连接内容相近的文档");
   const legend = h("ul", { class: "net-legend" },
     h("li", {}, pile(sample, 4), "一摞是一份文档，一层是一章"),
-    bookLegend, arcLegend);
+    bookLegend, arcLegend,
+    h("li", { class: "found" }, pile(sample, 4, 1), "抽出来的是命中的章节，数字是名次"));
   const dropHint = h("p", { class: "net-drop", role: "status", hidden: true });
   // 书占满整个文件夹时，地址里只写文件夹
   const shelf = () => data.books.find((b) => b.book_id === at.book);
-  const url = (doc, section) => homeUrl(at.folder, doc, section, shelf()?.whole_folder ? null : at.book);
+  // 正在搜索时地址里一直带着搜索词，看完正文还能回到同一组结果
+  const url = (doc, section, chunk) => homeUrl(at.folder, doc, section, shelf()?.whole_folder ? null : at.book, { chunk, q: at.q, ranking: at.q && at.ranking });
+  const clearUrl = () => homeUrl(at.folder, null, null, shelf()?.whole_folder ? null : at.book);
+  const searchUrl = (folder, ranking = at.ranking) => homeUrl(folder, null, null, null, { q: at.q, ranking });
+  const bookUrl = (b) => homeUrl(b.folder.id, null, null, b.whole_folder ? null : b.book_id);
+  // 只有一个普通文件夹时，首页不再多隔一层，直接列出文档
+  const solo = () => data.folders.length === 1 && !data.folders[0].book;
+  const outlines = new Map();
+  const outline = (id) => {
+    if (!outlines.has(id)) outlines.set(id, api(`/library/documents/${encodeURIComponent(id)}`).then((doc) => doc.outline).catch((e) => { outlines.delete(id); throw e; }));
+    return outlines.get(id);
+  };
   // 文档在图中的位置。章节算在它的书上
   const locate = (id) => {
     const doc = data.documents.find((d) => d.doc_id === id);
@@ -90,17 +120,19 @@ function mount(ctx, summary, first) {
   const sheet = createSheet({
     close: up, url, bookOf: (id) => locate(id)?.book,
     part: (i, names) => graph.part(i, names), page: (id, name) => graph.page(id, name),
+    words: () => (at.q ? finder.words() : []), hits: (id) => (at.q ? finder.hits(id) : null),
   });
   const peek = createPeek({
     url, blur: () => graph.blur(), back: () => canvas.focus({ preventScroll: true }),
-    point: (i) => graph.peek(i),
+    point: (i) => graph.peek(i), outline, forget: (id) => outlines.delete(id), hits: (id) => (finder.done() ? finder.hits(id) : null),
   });
   const root = h("div", { class: "net" }, glass, panel, canvas, peek.el, legend, tools, dropHint, sheet.el);
   put(ctx.main, root);
 
   const graph = createGraph(glass, canvas, data, {
-    open: (doc) => { peek.hide(); ctx.go(url(doc)); },
-    enter: (folder, book) => { peek.hide(); ctx.go(homeUrl(folder, null, null, data.books.find((b) => b.book_id === book)?.whole_folder ? null : book)); },
+    open: (doc) => { peek.hide(); ctx.go(hitUrl(doc) || url(doc)); },
+    // 搜索时点文件夹是只看这个文件夹里的结果
+    enter: (folder, book) => { peek.hide(); ctx.go((book ? hitUrl(book) : at.q && searchUrl(folder)) || homeUrl(folder, null, null, data.books.find((b) => b.book_id === book)?.whole_folder ? null : book)); },
     part: (i, doc) => { const id = !doc && sheet.chapter(i); if (doc || id) ctx.go(doc ? url(doc) : url(at.doc, id)); },
     finger: (doc) => { if (!sheet.isOpen()) mark(doc, true); },
     hover(node, place, quiet) {
@@ -128,18 +160,43 @@ function mount(ctx, summary, first) {
   });
   if (!graph) { put(ctx.main); return null; }
 
+  const finder = createFinder({
+    graph, index, title, where, url, clearUrl, bookUrl, outline,
+    docUrl: (doc) => homeUrl(at.folder, doc), wideUrl: () => searchUrl(null),
+    data: () => data, colour: () => colour, folder: () => data.folders.find((f) => f.id === at.folder),
+    describe: () => describe(), again: () => finder.set(at.q, at.folder, at.ranking),
+  });
+  // 搜索时点图上的一摞，直接打开它最相关的那一处
+  const hitUrl = (id) => { const hit = finder.best(id); return hit && url(hit.doc_id, hit.section_id, hit.chunk_id); };
+  const typed = () => { if (!input.value.trim() && at.q) ctx.go(clearUrl()); else finder.type(input.value); };
+  input.addEventListener("input", (e) => { if (!e.isComposing) typed(); });
+  input.addEventListener("compositionend", typed); // 输入法选定之后再匹配
+  // 正看着结果时，勾选或取消“显示检索排名”马上生效
+  const ranks = $(".rank-option input", panel);
+  ranks?.addEventListener("change", () => { if (at.q) ctx.go(searchUrl(at.folder, ranks.checked ? 1 : null), { replace: true }); });
+  // 在输入框里按下键进入左侧列表，到最上面再按就回到输入框
+  panel.addEventListener("keydown", (e) => {
+    if ((e.key !== "ArrowDown" && e.key !== "ArrowUp") || e.isComposing || e.keyCode === 229) return; // 输入法选字时也用上下键
+    const rows = [...index.querySelectorAll("a[href]")].filter((a) => a.offsetParent);
+    const now = rows.indexOf(document.activeElement);
+    if (now < 0 && document.activeElement !== input) return;
+    e.preventDefault();
+    const next = now + (e.key === "ArrowDown" ? 1 : -1);
+    if (next < rows.length) (next < 0 ? input : rows[next]).focus();
+  });
+
   /* 左侧目录和网状图互相对应：指着一行，图中的那一摞就亮起来，反过来也一样 */
   let marked = null;
   function mark(id, reveal) {
-    marked?.classList.remove("on");
-    marked = id ? [...index.querySelectorAll("a[data-id]")].find((a) => a.dataset.id === id) : null;
-    marked?.classList.add("on");
-    if (reveal) marked?.scrollIntoView({ block: "nearest" });
+    marked?.forEach((a) => a.classList.remove("on"));
+    marked = id ? [...index.querySelectorAll("a[data-id]")].filter((a) => a.dataset.id === id) : [];
+    marked.forEach((a) => a.classList.add("on"));
+    if (reveal) marked[0]?.scrollIntoView({ block: "nearest" });
   }
   const row = (id, href, glyph, name, note, cls) => h("li", { class: cls },
     h("a", { href, dataset: { id } }, glyph, h("span", { class: "name" }, name), note != null && h("span", { class: "count" }, note)));
   // 书在目录里始终只占一行，写全书名
-  const bookRow = (b, cls = "") => row(b.book_id, homeUrl(b.folder.id, null, null, b.whole_folder ? null : b.book_id), bookIcon(colour.get(b.folder.id), b), b.title,
+  const bookRow = (b, cls = "") => row(b.book_id, bookUrl(b), bookIcon(colour.get(b.folder.id), b), b.title,
     STATE[b.status] || `${num(b.chapters)} 章`, `book ${cls}`);
   const by = (a, b) => a.title.localeCompare(b.title, "zh-CN");
   for (const [on, off] of [["pointerover", "pointerleave"], ["focusin", "focusout"]]) {
@@ -152,18 +209,22 @@ function mount(ctx, summary, first) {
     const book = shelf();
     const counts = (books, docs) => [books > 0 && `${num(books)} 本书`, (docs > 0 || !books) && `${num(docs)} 份文档`].filter(Boolean).join("，");
     colour = tints(data.folders);
-    $("input", panel).placeholder = folder ? `在“${book?.whole_folder ? book.title : folder.name}”里搜索` : "输入问题或关键词";
+    input.placeholder = folder && !solo() ? `在“${book?.whole_folder ? book.title : folder.name}”里搜索` : "输入问题或关键词";
+    const found = finder.draw(); // 正在输入或搜索时，左侧列表由它画
+    legend.classList.toggle("searching", finder.done());
+    if (found && !finder.typing()) return;
     title.textContent = book ? book.title : folder ? folder.name : "想查点什么？";
     headingRow.classList.toggle("root", !folder);
     title.classList.toggle("long", !!book);
     title.title = title.textContent;
     const back = (href, text) => h("a", { href, class: "back" }, icon("back"), text);
     const shelves = data.folders.filter((f) => !f.book).length;
-    put(where, book ? [book.whole_folder ? back("/", "全部文件夹") : back(homeUrl(folder.id), folder.name),
+    put(where, book ? [book.whole_folder || solo() ? back("/", solo() ? "全部文档" : "全部文件夹") : back(homeUrl(folder.id), folder.name),
       h("span", {}, `共 ${num(book.chapters)} 章`), book.failed > 0 && h("span", {}, `${num(book.failed)} 章没有处理成功`)]
       : folder ? [back("/", "全部文件夹"), h("span", {}, counts(folder.books, folder.documents))]
-        : [h("span", {}, [counts(data.books.length, data.total), shelves > 0 && `${num(shelves)} 个文件夹`].filter(Boolean).join("，")),
+        : [h("span", {}, [counts(data.books.length, data.total), shelves > 1 && `${num(shelves)} 个文件夹`].filter(Boolean).join("，")),
           data.total > data.documents.length && h("span", {}, `图中是最近更新的 ${num(data.documents.length)} 份`)]);
+    if (found) return;
     const seen = new Set();
     const last = recents().map((r) => ({ ...r, at: locate(r.doc) })).filter((r) => {
       const key = r.at?.book?.book_id || r.doc; // 一本书只留最近读的一章
@@ -189,6 +250,8 @@ function mount(ctx, summary, first) {
       list = [books.length > 0 && h("section", {}, h("h2", {}, "书"), h("ul", {}, books.map((b) => bookRow(b)))),
         (docs.length > 0 || !books.length) && h("section", {}, h("h2", {}, "文档"), h("ul", {}, docs.slice(0, LISTED).map((d) => row(d.doc_id, homeUrl(folder.id, d.doc_id), pile(colour.get(folder.id), layers(d.sections)), d.title, STATE[d.status]))),
           folder.documents > Math.min(docs.length, LISTED) && h("a", { class: "more", href: `/library${query({ folder: folder.id, sort: "title" })}` }, `查看全部 ${num(folder.documents)} 份`))];
+    } else if (solo()) {
+      list = everything(new Set(last.map((r) => r.at.book?.book_id || r.doc)));
     } else {
       list = h("section", {}, h("h2", {}, "文件夹"), h("ul", {}, data.folders.map((f) => {
         const books = data.books.filter((b) => b.folder.id === f.id).sort(by);
@@ -199,7 +262,25 @@ function mount(ctx, summary, first) {
           some.length < books.length && h("li", { class: "inner" }, h("a", { href: homeUrl(f.id) }, `还有 ${num(books.length - some.length)} 本`))];
       })));
     }
-    put(index, book ? [recent, list] : [list, recent]);
+    put(index, book || solo() ? [recent, list] : [list, recent]);
+  }
+
+  /* 只有一个文件夹时的首页：最近更新的几份，然后是全部文档。读过的已经列在“继续阅读”里，不重复 */
+  function everything(read) {
+    const tint = colour.get(data.folders[0].id);
+    const when = new Map(summary.recent.map((d) => [d.doc_id, d.updated_at]));
+    const line = (d, note) => row(d.doc_id, url(d.doc_id), pile(tint, layers(d.sections)), d.title, STATE[d.status] || note);
+    const fresh = data.documents.filter((d) => d.status === "ready" && !read.has(d.doc_id)).slice(0, 5); // 后端按更新时间排好了
+    const recent = store("kb.sort") === "recent";
+    const docs = recent ? data.documents : [...data.documents].sort(by);
+    const sorter = (value, text) => h("button", { type: "button", "aria-pressed": String(recent === (value === "recent")), onclick: () => { store("kb.sort", value); describe(); } }, text);
+    return [
+      fresh.length > 0 && docs.length > 12 && h("section", { class: "net-fresh" }, h("h2", {}, "最近更新"), h("ul", {}, fresh.map((d) => line(d, ago(when.get(d.doc_id)) || null)))),
+      data.books.length > 0 && h("section", {}, h("h2", {}, "书"), h("ul", {}, [...data.books].sort(by).map((b) => bookRow(b)))),
+      docs.length > 0 && h("section", {}, h("div", { class: "net-all" }, h("h2", {}, "全部文档"), h("div", { class: "sorts", role: "group", "aria-label": "排序" }, sorter("title", "按名称"), sorter("recent", "按更新"))),
+        h("ul", {}, docs.slice(0, LISTED).map((d) => line(d, null))),
+        data.total > Math.min(docs.length, LISTED) && h("a", { class: "more", href: "/library" }, `查看全部 ${num(data.total)} 份`)),
+    ];
   }
 
   /* 有文档在处理，或相近关系还没读完时，定时刷新 */
@@ -227,6 +308,7 @@ function mount(ctx, summary, first) {
       else {
         bookLegend.hidden = !next.books.length;
         peek.hide();
+        finder.stale();
         if (at.book && !shelf()) { ctx.go(homeUrl(at.folder, at.doc, at.section), { replace: true }); at.book = null; } // 这本书已经不在了
         graph.load(next);
         describe();
@@ -296,6 +378,8 @@ function mount(ctx, summary, first) {
     if (e.key !== "Escape") return;
     if (peek.isOpen()) peek.hide(true);
     else if (sheet.isOpen()) up();
+    else if (finder.typing()) { input.value = at.q || ""; finder.type(input.value); }
+    else if (at.q) ctx.go(clearUrl());
     else if (at.book && !shelf()?.whole_folder) ctx.go(homeUrl(at.folder));
     else if (at.folder) ctx.go("/");
     else return;
@@ -308,18 +392,25 @@ function mount(ctx, summary, first) {
     added(saved) { for (const s of saved) waiting.add(s.doc_id); refresh(); },
     async show(now, next) {
       const book = data.books.find((b) => (next.book ? b.book_id === next.book : b.whole_folder && b.folder.id === next.folder));
-      at = { ...next, folder: book?.folder.id || (data.folders.some((f) => f.id === next.folder) ? next.folder : null), book: book?.book_id || null };
+      const from = at.doc && url(at.doc, at.section, at.chunk);
+      at = { ...next, folder: book?.folder.id || (!solo() && data.folders.some((f) => f.id === next.folder) ? next.folder : null), book: book?.book_id || null };
       peek.hide();
+      if (input.value.trim() !== (at.q || "")) input.value = at.q || "";
+      if (ranks && at.q) ranks.checked = !!at.ranking;
+      finder.set(at.q, at.folder, at.ranking);
       describe();
       const opening = !sheet.isOpen();
       if (at.doc) sheet.show();
-      else if (!opening) { sheet.hide(); canvas.focus({ preventScroll: true }); }
       root.classList.toggle("reading", !!at.doc);
+      if (!at.doc && !opening) { // 关掉正文，回到打开它的那一行
+        sheet.hide();
+        (from && at.q && [...index.querySelectorAll("a[href]")].find((a) => a.getAttribute("href") === from && a.offsetParent) || canvas).focus({ preventScroll: true });
+      }
       graph.scope(at.folder, at.doc ? locate(at.doc)?.book?.book_id || at.doc : at.book, !!at.doc);
-      if (at.doc) await sheet.load(now, at.doc, at.section, opening);
-      else document.title = book ? `${book.title} - 知识库` : "知识库";
+      if (at.doc) await sheet.load(now, at.doc, at.section, opening, at.chunk);
+      else document.title = at.q ? `${at.q} - 知识库` : book ? `${book.title} - 知识库` : "知识库";
     },
-    dispose() { gone = true; clearTimeout(timer); peek.hide(); document.removeEventListener("keydown", onKey); graph.dispose(); },
+    dispose() { gone = true; clearTimeout(timer); finder.dispose(); sheet.dispose(); peek.hide(); document.removeEventListener("keydown", onKey); graph.dispose(); },
   };
 }
 
@@ -339,9 +430,8 @@ function arcMark() {
 }
 
 /* 指着节点时出现的卡片：文档显示目录，几份文档挤在一起时列出名称 */
-function createPeek({ url, blur, back, point }) {
+function createPeek({ url, blur, back, point, outline, forget, hits }) {
   const el = h("div", { class: "peek cut", hidden: true });
-  const outlines = new Map();
   let timer = null;
   let turn = 0;
   let shown = null;
@@ -384,7 +474,8 @@ function createPeek({ url, blur, back, point }) {
     const tree = contents(book);
     put(el, title, h("span", { class: "meta" }, [!book.whole_folder && book.folder.name, `${num(book.chapters)} 章`, book.failed > 0 && `${num(book.failed)} 章没有处理成功`]
       .filter(Boolean).map((t) => h("span", {}, t))), toc);
-    renderToc({ tree, open: new Set(tree.nodes.keys()), bars: true, page: (id) => url(id) }, toc);
+    const found = hits(null); // 搜索时，命中的章节点上金点，点进去直接到命中的那一段
+    renderToc({ tree, open: new Set(tree.nodes.keys()), bars: true, hits: found, page: (id) => url(...(found?.docs.get(id) || [id])) }, toc);
     const over = (e) => point($("[data-doc]", e.target.closest(".toc-row") || toc)?.dataset.doc || -1);
     toc.addEventListener("pointerover", over);
     toc.addEventListener("focusin", over);
@@ -402,14 +493,13 @@ function createPeek({ url, blur, back, point }) {
       { processing: "正在处理", failed: "处理失败", deleted: `源文件已删除，${purgeText(doc.purge_at)}` }[doc.status]].filter(Boolean);
     const toc = h("nav", { class: "toc peek-toc", "aria-label": `“${doc.title}”的目录` });
     put(el, title, h("span", { class: "meta" }, facts.map((t) => h("span", {}, t))), toc);
-    try {
-      if (!outlines.has(doc.doc_id)) outlines.set(doc.doc_id, (await api(`/library/documents/${encodeURIComponent(doc.doc_id)}`)).outline);
-    } catch { outlines.delete(doc.doc_id); }
+    const sections = await outline(doc.doc_id).catch(() => []);
     if (mine !== turn) return;
-    const tree = buildTree(outlines.get(doc.doc_id) || []);
+    const tree = buildTree(sections);
     if (tree.nodes.size > 1) {
       const roots = chapters(tree);
-      renderToc({ tree, roots, open: new Set(), bars: true, url: (id) => url(doc.doc_id, id) }, toc);
+      const found = hits(doc.doc_id);
+      renderToc({ tree, roots, open: new Set(), bars: true, hits: found, url: (id) => url(doc.doc_id, id, found?.sections.get(id)) }, toc);
       // 指着某一章，图中对应的那一片就抽出来
       const over = (e) => {
         const top = [...(toc.firstChild?.children || [])].findIndex((li) => li.contains(e.target));
@@ -419,7 +509,7 @@ function createPeek({ url, blur, back, point }) {
       toc.addEventListener("focusin", over);
       toc.addEventListener("pointerleave", () => point(-1));
     } else toc.remove();
-    if (!tree.nodes.size) outlines.delete(doc.doc_id);
+    if (!tree.nodes.size) forget(doc.doc_id);
     el.hidden = false;
     place(at);
   }
@@ -430,7 +520,7 @@ function createPeek({ url, blur, back, point }) {
   return {
     el, hide, away,
     isOpen: () => !el.hidden,
-    forget: (doc) => outlines.delete(doc),
+    forget,
     over(node, at) {
       clearTimeout(timer);
       if (node === shown && !el.hidden) return;
@@ -448,7 +538,7 @@ function createPeek({ url, blur, back, point }) {
 }
 
 /* 从下方弹出的正文 */
-function createSheet({ close, url, part, page, bookOf }) {
+function createSheet({ close, url, part, page, bookOf, words, hits }) {
   const title = h("p", { class: "doc-title" });
   const meta = h("div", { class: "meta" });
   const toc = h("nav", { class: "toc", "aria-label": "目录" });
@@ -457,6 +547,9 @@ function createSheet({ close, url, part, page, bookOf }) {
   const article = h("article", { class: "article" });
   const related = h("section", { class: "related", hidden: true });
   const body = h("div", { class: "sheet-body", tabindex: "-1" }, h("div", { class: "sheet-column" }, article, related));
+  let muted = null; // 用户关掉了这次搜索的标记
+  const marks = createMarks(article, { scroller: body, ondismiss: () => { muted = words(); } });
+  body.append(marks.el);
   const side = h("div", { class: "sheet-side" }, toc);
   const grip = h("div", { class: "sheet-head" }, h("span", { class: "grip", "aria-hidden": "true" }),
     h("div", { class: "sheet-title" }, title, meta),
@@ -511,9 +604,12 @@ function createSheet({ close, url, part, page, bookOf }) {
     isOpen: () => shown,
     chapter: (i) => cached && chapters(cached.tree)[i]?.section_id,
     show() { shown = true; el.inert = false; el.style.transitionDuration = ""; el.classList.add("open"); },
-    hide() { shown = false; cached = null; el.inert = true; el.classList.remove("open"); }, // 文档可能已更新，下次打开重新读取
-    async load(ctx, docId, sectionId, opening) {
+    hide() { shown = false; cached = null; el.inert = true; el.classList.remove("open"); marks.clear(); }, // 文档可能已更新，下次打开重新读取
+    dispose: () => marks.dispose(),
+    // chunkId 是搜索命中的切片，打开后滚到那一段
+    async load(ctx, docId, sectionId, opening, chunkId) {
       article.setAttribute("aria-busy", "true");
+      marks.clear();
       const book = bookOf(docId);
       const same = book && cached?.book?.book_id === book.book_id ? cached : null; // 在同一本书里换一章，标题和目录不动
       if (cached?.doc.doc_id !== docId) cached = null;
@@ -530,7 +626,7 @@ function createSheet({ close, url, part, page, bookOf }) {
           const doc = await api(base);
           if (!ctx.current()) return;
           const tree = buildTree(doc.outline);
-          cached = { doc, tree, book, all: book ? contents(book, doc, tree) : tree, open: same?.open || new Set(), url: (id, other) => url(other || docId, id) };
+          cached = { doc, tree, book, all: book ? contents(book, doc, tree) : tree, open: same?.open || new Set(), url: (id, other) => url(other || docId, id, hits(other || docId)?.sections.get(id)) };
           put(title, book ? book.title : doc.title);
           title.classList.toggle("long", !!book);
           if (book) page(docId, doc.title);
@@ -543,7 +639,8 @@ function createSheet({ close, url, part, page, bookOf }) {
           const here = node ? (all.find ? all.find(node.section_id) : node) : all.nodes.get(`doc:${docId}`);
           cached.current = here?.section_id;
           for (let p = here; p; p = all.nodes.get(p.parent_id)) if (p.children.length) cached.open.add(p.section_id);
-          renderToc({ ...cached, tree: all, page: (id) => url(id) }, toc);
+          const found = hits(docId);
+          renderToc({ ...cached, tree: all, hits: found, page: (id) => url(...(found?.docs.get(id) || [id])) }, toc);
           $("[aria-current]", toc)?.scrollIntoView({ block: "nearest" });
         };
         if (!doc.outline.length) {
@@ -568,12 +665,14 @@ function createSheet({ close, url, part, page, bookOf }) {
         if (!ctx.current()) return;
         document.title = `${plain(section.title)} - ${book?.title || doc.title}`;
         remember(doc, section);
-        full.href = readUrl(docId, node.section_id);
+        const { content, firstHit } = sectionContent(doc, tree, node, section, chunkId, cached.url);
+        full.href = readUrl(docId, node.section_id, firstHit && chunkId);
         full.hidden = false;
-        put(article, sectionContent(doc, tree, node, section, null, cached.url).content);
+        put(article, content);
         related.hidden = true;
         body.scrollTop = 0;
         $("h1", article)?.focus({ preventScroll: true });
+        if (!marks.show(words() === muted ? [] : words(), firstHit)) firstHit?.scrollIntoView({ block: "center" });
         api(`${path}/related?limit=5`).then((data) => {
           if (!ctx.current() || !data.items.length) return;
           related.hidden = false;

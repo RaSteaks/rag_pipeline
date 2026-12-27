@@ -13,6 +13,11 @@ let recentKey = "kb.recent";
 export const browseAsGuest = () => { recentKey = "kb.recent.guest"; };
 export const recents = (list) => store(recentKey, list) || [];
 
+// 搜索、收集和读过的章节也是个人记录，同样分开。访客用另一套键名
+let suffix = "";
+export const separate = (guest) => { suffix = guest ? ".guest" : ""; };
+export const personal = (key) => key + suffix;
+
 function apply(prefs) {
   const root = document.documentElement;
   const set = (key, value) => { if (value) root.dataset[key] = value; else delete root.dataset[key]; };

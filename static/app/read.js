@@ -3,8 +3,9 @@ import { h, $, put, icon, num, pages, present, purgeText, empty, toast } from ".
 import { contents, spots, STATE, trail } from "./books.js";
 import { css as tintOf } from "./glass.js";
 import { heading, plain, renderMarkdown } from "./markdown.js";
-import { recents } from "./prefs.js";
+import { personal, recents } from "./prefs.js";
 import { readUrl } from "./browse.js";
+import { createMarks } from "./marks.js";
 
 export function buildTree(outline) {
   const nodes = new Map(outline.map((s, i) => [s.section_id, { ...s, index: i, children: [] }]));
@@ -24,10 +25,10 @@ export function chapters(tree) {
 
 function savedHits(docId) {
   try {
-    const saved = JSON.parse(sessionStorage.getItem("kb.hits") || "null");
+    const saved = JSON.parse(sessionStorage.getItem(personal("kb.hits")) || "null");
     if (!saved) return null;
     return {
-      q: saved.q, folder: saved.folder, ranking: saved.ranking,
+      q: saved.q, folder: saved.folder, ranking: saved.ranking, words: saved.words || [],
       sections: new Map(saved.items.filter((i) => i[0] === docId).map((i) => [i[1], i[2]])),
       docs: new Map(saved.items.map((i) => [i[0], i])), // 同一本书里其他章节的命中
     };
@@ -58,7 +59,7 @@ export async function read(ctx, docId) {
       : await api(`/library/books/${encodeURIComponent(doc.book.book_id)}`).catch(() => null));
     if (!ctx.current()) return;
     const tree = buildTree(doc.outline);
-    cached = { doc, tree, book, open: old?.open || new Set(), view: null, url: (id, other) => readUrl(other || doc.doc_id, id) };
+    cached = { doc, tree, book, open: old?.open || new Set(), marking: old?.marking, view: null, url: (id, other) => readUrl(other || doc.doc_id, id) };
     cached.all = book ? contents(book, doc, tree) : tree;
     cached.view = layout(ctx, cached);
     const at = old?.view.toc.scrollTop;
@@ -86,6 +87,7 @@ function layout(ctx, state) {
   const found = hits && (hits.sections.size > 0 || book?.pages.some((p) => hits.docs.has(p.doc_id)));
   const toc = h("nav", { class: "toc", id: "toc", "aria-label": "目录" });
   const article = h("article", { class: "article" });
+  const marks = createMarks(article, { ondismiss: () => { state.marking = false; } });
   const side = h("aside", { class: "side", id: "side", "aria-label": "原页和相关内容" });
   const edge = book ? bookEdge(book, hits, doc) : foreEdge(tree, hits, doc);
   const sideButton = h("button", { class: "btn", hidden: !doc.has_page_images, "aria-haspopup": "dialog",
@@ -104,7 +106,7 @@ function layout(ctx, state) {
     h("div", { class: "mobile-tools" },
       h("button", { class: "btn", "aria-haspopup": "dialog", onclick: () => drawer("目录", toc) }, icon("outline"), "目录"),
       sideButton),
-    article), side);
+    article, marks.el), side);
   showToc(state, null);
 
   const onKey = (event) => {
@@ -115,8 +117,8 @@ function layout(ctx, state) {
     if (target) { event.preventDefault(); target.click(); }
   };
   document.addEventListener("keydown", onKey);
-  state.dispose = () => document.removeEventListener("keydown", onKey);
-  return { root, toc, article, side, sideButton, edge };
+  state.dispose = () => { document.removeEventListener("keydown", onKey); marks.dispose(); };
+  return { root, toc, article, side, sideButton, edge, marks };
 }
 
 // 窄屏时把侧栏内容借到抽屉里，关闭后放回原处
@@ -328,8 +330,10 @@ async function showSection(ctx, state, node, chunkId) {
   view.article.removeAttribute("aria-busy");
 
   const preview = sidePanel(ctx, state, section, base);
-  if (firstHit) firstHit.scrollIntoView({ block: "center" });
-  else scrollTo(0, 0);
+  if (!firstHit) scrollTo(0, 0);
+  // 从搜索结果打开后开始标，翻到别的小节也接着标，直到用户关掉
+  if (chunkId) state.marking = true;
+  if (!view.marks.show((state.marking && state.hits?.words) || [], firstHit)) firstHit?.scrollIntoView({ block: "center" });
   if (!doc.has_page_images) return;
 
   // 原页随正文滚动而切换

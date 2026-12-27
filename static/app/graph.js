@@ -213,7 +213,8 @@ export function createGraph(glass, marks, first, on, inset) {
   const view = { x: 0, y: 0, k: 1 };
   let minZoom = 0.05;
   // node 是凑近看的那一份；reading 表示正文已经弹出，书也可以只翻开、还没读
-  const scope = { folder: null, node: null, reading: false, part: -1, names: [] };
+  // found 是搜索命中的文档，Map(编号 → { place: 名次, layers: [命中的层] })，没有名次的只是标题相符
+  const scope = { folder: null, node: null, reading: false, part: -1, names: [], found: null, seeking: false };
   let hot = null; // 鼠标、键盘或左侧目录指着的节点
   let finger = -1; // 指着正在读的文档的哪一层
   let peeked = -1; // 目录预览里指着的那一章
@@ -225,6 +226,8 @@ export function createGraph(glass, marks, first, on, inset) {
   let glide = null; // 松手后的惯性
   let spread = null;
   let touched = false; // 用户移动过画面后，不再自动调整视野
+  let closeUp = false; // 镜头推近在命中的那一片
+  let origin = null; // 搜索之前用户自己调整过的视野
   let frame = 0;
   let visitTimer = null;
   let restTimer = null;
@@ -254,7 +257,7 @@ export function createGraph(glass, marks, first, on, inset) {
 
   function palette() {
     const css = getComputedStyle(document.documentElement);
-    for (const name of ["ground", "sheet", "ink", "ink-2", "accent", "bad", "scene-fog", "scene-plate", "scene-shade", "scene-glow", "scene-arc", "scene-idle", "scene-pale"]) colors[name] = css.getPropertyValue(`--${name}`).trim();
+    for (const name of ["ground", "sheet", "ink", "ink-2", "accent", "bad", "lit", "lit-ink", "scene-fog", "scene-plate", "scene-shade", "scene-glow", "scene-arc", "scene-idle", "scene-pale"]) colors[name] = css.getPropertyValue(`--${name}`).trim();
     colors.font = css.getPropertyValue("--sans");
     colors.dark = css.getPropertyValue("color-scheme").trim() === "dark";
     for (const name of ["fog", "plate", "shade", "glow", "arc", "idle", "pale"]) colors[name] = rgb(colors[`scene-${name}`]);
@@ -399,6 +402,17 @@ export function createGraph(glass, marks, first, on, inset) {
     return frameOf(model.folders.length > 1 ? [model.root, ...model.folders] : model.folders, maximum);
   }
 
+  // 命中集中在一片时镜头推近，分散时保持全览
+  function aim() {
+    const all = target();
+    const hits = [...(scope.found || [])].filter(([, mark]) => mark.place).map(([id]) => model.byId.get(id)).filter(Boolean);
+    closeUp = false;
+    if (scope.node || !hits.length) return all;
+    const close = frameOf(hits.map((n) => ({ tx: n.tx, ty: n.ty, size: 58, h: full(n) * 1.2 + 30 })), all.k * 2.2); // 上方留出写名次的地方
+    closeUp = close.k > all.k * 1.3;
+    return closeUp ? close : all;
+  }
+
   function moveTo(to, time = 520) {
     glide = null;
     if (STILL.matches) { Object.assign(view, to); tween = null; }
@@ -504,25 +518,31 @@ export function createGraph(glass, marks, first, on, inset) {
     };
     const focus = scope.node || (single(hot) ? hot : null);
     const kin = focus && new Set(focus.near.flatMap((l) => [l.a, l.b]));
+    const found = scope.node ? null : scope.found;
     for (const n of all()) {
+      const mark = found?.get(n.id);
       let level = 1;
-      if (n.kind === "library") level = scope.folder || scope.node ? 0.4 : 1;
+      if (n.kind === "library") level = scope.folder || scope.node || found ? 0.4 : 1;
       else {
         const folder = n.kind === "folder" ? n : n.folder;
         if (scope.node) level = n === scope.node || n === scope.node.folder ? 1 : 0.3;
         else if (drop) level = folder === drop ? 1 : 0.45;
+        else if (found) {
+          if (n.kind === "folder") level = n.docs.some((d) => found.has(d.id)) ? 1 : 0.5;
+          else level = n === hot ? 1 : !mark ? 0.24 : single(hot) ? 0.7 : 1;
+        } else if (scope.seeking) level = n.kind === "folder" ? 1 : 0.5;
         else if (focus) level = n === focus || kin.has(n) || n.kind === "folder" ? 1 : folder === focus.folder ? 0.62 : 0.5;
         else if (scope.folder) level = folder === scope.folder ? 1 : 0.3;
         else if (hot?.kind === "folder") level = folder === hot ? 1 : 0.6;
       }
       near(n, "level", level);
-      near(n, "open", n === focus || (n.kind === "library" && hot === n) ? 1 : 0);
+      near(n, "open", n === focus || mark?.place || (n.kind === "library" && hot === n) ? 1 : 0);
       near(n, "lit", n === hot || n === drop || n === focus ? 1 : 0);
       near(n, "press", n === pressed ? 1 : 0);
-      if (n.kind === "book") near(n, "hinge", n === scope.node ? OPEN[1] : n === hot ? OPEN[0] : 0);
-      if (n === focus || n.slide.some((v) => v > 0)) {
+      if (n.kind === "book") near(n, "hinge", n === scope.node ? OPEN[1] : n === hot || mark?.place ? OPEN[0] : 0);
+      if (n === focus || mark || n.slide.some((v) => v > 0)) {
         for (let i = 0; i < n.parts.length; i++) {
-          const on = n === scope.node ? (hasChapters(n) && i === scope.part ? 1 : i === finger ? (scope.reading ? 0.3 : 1) : 0) : n === hot && i === peeked ? 1 : 0;
+          const on = n === scope.node ? (hasChapters(n) && i === scope.part ? 1 : i === finger ? (scope.reading ? 0.3 : 1) : 0) : n === hot && peeked >= 0 ? +(i === peeked) : mark?.layers.includes(i) ? 1 : 0;
           near(n.slide, i, on);
         }
       }
@@ -602,7 +622,7 @@ export function createGraph(glass, marks, first, on, inset) {
         // 被指着或正在读的那一片向右前方抽出来
         const out = slide * s * 0.36;
         list.add(at.x + COS * out, at.y + SIN * out, z, th, s, TURN, slide, n.level, ...colour(i), i === 0 ? 1 : 0);
-        if (slide > 0.05 && single(n)) lamps.push({ at: [at.x + COS * out, at.y + SIN * out, z + th / 2, s * 0.95], power: slide * 0.95 });
+        if (slide > 0.05 && single(n)) lamps.push({ at: [at.x + COS * out, at.y + SIN * out, z + th / 2, s * 0.95], power: slide * 0.95, order: scope.found?.get(n.id)?.place || 0 });
       }
     };
     const last = (n) => Math.max(1, n.parts.length - 1);
@@ -643,6 +663,9 @@ export function createGraph(glass, marks, first, on, inset) {
       } else if (state === "failed") stack(n, n, () => grey, true);
       else stack(n, n, (i) => shade(n.folder.tint, n.parts.length > 1 ? i / last(n) : 0.05), state !== "deleted");
       if (n === focus && n.lit > 0.05) lamps.push({ at: [n.x + s * 0.5, n.y + s * 0.7, DISH + 2, s * 1.5], power: n.lit * 0.4 });
+      // 命中的文档还不知道是哪一层时，先整份亮着
+      const mark = scope.node ? null : scope.found?.get(n.id);
+      if (mark?.place && !mark.layers.length) lamps.push({ at: [n.x, n.y, tall(n) + 4, s * 1.2], power: n.open * 0.6, order: mark.place });
     }
     const root = model.root;
     if (root && seen(root, 120 * k)) {
@@ -652,8 +675,9 @@ export function createGraph(glass, marks, first, on, inset) {
       stack(root, root, (i) => shade(model.folders[i].tint, 0.12), true);
     }
 
-    // 空中：内容相近的文档
-    if (!spread && !scope.node) {
+    lamps.sort((a, b) => (a.order || 0) - (b.order || 0)); // 同时最多亮八盏，名次靠前的优先
+    // 空中：内容相近的文档。搜索时不画，免得和命中的混在一起
+    if (!spread && !scope.node && !scope.found) {
       const glow = colors.glow;
       if (focus) for (const l of focus.near) {
         const e = clamp(focus.lit * 1.15, 0, 1);
@@ -762,7 +786,7 @@ export function createGraph(glass, marks, first, on, inset) {
       });
       return true;
     };
-    const fonts = { root: `700 15px ${colors.font}`, folder: `650 14px ${colors.font}`, doc: `520 12.5px ${colors.font}`, book: `650 13px ${colors.font}`, small: `450 12.5px ${colors.font}`, part: `650 13.5px ${colors.font}` };
+    const fonts = { root: `700 15px ${colors.font}`, folder: `650 14px ${colors.font}`, doc: `520 12.5px ${colors.font}`, book: `650 13px ${colors.font}`, small: `450 12.5px ${colors.font}`, part: `650 13.5px ${colors.font}`, place: `700 11.5px ${colors.font}` };
     // 文件夹的名牌：名称和数量写在一行，垫一层底色，连线从下面穿过。书名写全，写不下就换行
     const plaque = (n, font, x, top, limit) => {
       const cut = n.book ? wrap(n, font, limit) : short(n, font, limit);
@@ -820,6 +844,43 @@ export function createGraph(glass, marks, first, on, inset) {
       chapter(fonts.part);
       return;
     }
+    // 搜索时只写命中的：名次加名称。排在后面的、放不下的只写名次，指着时再写全
+    if (scope.found) {
+      const hits = [...scope.found].map(([id, mark]) => [model.byId.get(id), mark]).filter(([n]) => n && seen(n, 80));
+      const floor = size.h - inset().bottom; // 再往下是图例和按钮
+      const up = (n) => (tall(n) - DISH) * tilt()[1] * k;
+      taken.length = 0;
+      for (const [n] of hits) {
+        const [x, y] = toScreen(n, DISH);
+        const r = foot(n) * REACH * k * 0.8;
+        taken.push([x - r, y - up(n) - front(n) * 0.5, x + r, y + front(n) * 0.7]);
+      }
+      const tag = (n, place, full, must) => {
+        const cut = full ? short(n, n.kind === "book" ? fonts.book : fonts.doc, 210) : { text: "", width: 0 };
+        const wide = place ? (place > 9 ? 23 : 17) : 0;
+        const lead = wide && cut.width ? wide + 6 : wide;
+        const all = lead + cut.width;
+        const [x, y] = toScreen(n, DISH);
+        const left = clamp(x - all / 2, 6, Math.max(6, size.w - all - 6));
+        const below = y + front(n) + 4;
+        const top = [below, y - up(n) - front(n) - 20].find((t) => t + 17 < floor && free([left - 5, t - 1, left + all + 5, t + 17])) ?? (must ? below : null);
+        if (top === null) return false;
+        taken.push([left - 5, top - 1, left + all + 5, top + 17]);
+        if (wide) { // 名次和左侧列表里的一样，是一小块金色
+          g.fillStyle = colors.lit;
+          g.beginPath(); g.roundRect(left, top - 1, wide, 17, 5); g.fill();
+          write(`${place}`, wide, left + wide / 2, top + 1.5, fonts.place, colors["lit-ink"], 1, true);
+        }
+        if (cut.width) write(cut.text, cut.width, left + lead + cut.width / 2, top, n.kind === "book" ? fonts.book : fonts.doc, colors.ink, 1, true, colors["scene-plate"]);
+        return true;
+      };
+      hits.sort(([a], [b]) => (b === hot) - (a === hot));
+      hits.forEach(([n, { place }], i) => { if (!tag(n, place, n === hot || i < 8, n === hot) && place) tag(n, place, false, true); });
+      if (single(hot) && !scope.found.has(hot.id)) name(hot, true);
+      if (model.root) for (const f of model.folders) if (toScreen(f)[1] + f.reach * se * k + 34 < floor) label(f);
+      g.globalAlpha = 1;
+      return;
+    }
     for (const f of model.folders) if (f.book) label(f);
     if (k * GAP >= 14) for (const n of books) if (n !== focus && n.level > 0.45) name(n); // 再小就会写到别的文件夹上
     for (const f of model.folders) if (!f.book) label(f);
@@ -863,7 +924,7 @@ export function createGraph(glass, marks, first, on, inset) {
     const busy = model3d(now);
     captions();
     // 到头了的缩放按钮、已经在全览时的“全部显示”都不必再点
-    const state = { closer: view.k < NEAREST * 0.999, farther: view.k > minZoom * 1.001, moved: touched };
+    const state = { closer: view.k < NEAREST * 0.999, farther: view.k > minZoom * 1.001, moved: touched || closeUp };
     const text = JSON.stringify(state);
     if (text !== told) { told = text; on.view(state); }
     if (busy && !STILL.matches) wake();
@@ -961,6 +1022,7 @@ export function createGraph(glass, marks, first, on, inset) {
   const under = (p, slack) => {
     const found = hits(...p, slack)[0] || (model.root && away(model.root, ...p) < slack ? model.root : null) || folderAt(...p);
     const n = found?.book?.kind === "book" ? found.book : found;
+    if (n?.kind === "folder" && !model.root) return null; // 只有一个文件夹时，底盘不是可以进出的一层
     return n === scope.folder || n === scope.node ? null : n; // 已经在这个文件夹或这本书里，空白处不再响应
   };
   const events = {
@@ -1114,7 +1176,7 @@ export function createGraph(glass, marks, first, on, inset) {
     }
     if (wide !== size.w >= size.h) { wide = !wide; load(source); touched = false; }
     choose();
-    if (scope.node || !touched) { tween = null; Object.assign(view, target()); }
+    if (scope.node || !touched) { tween = null; Object.assign(view, aim()); }
     draw(performance.now()); // 改变画布大小会清空内容，立即重画以免闪烁
   });
   const themes = new MutationObserver(palette);
@@ -1122,7 +1184,22 @@ export function createGraph(glass, marks, first, on, inset) {
 
   const api = {
     links(pairs) { source.links = pairs; links(pairs); wake(); },
-    load(data) { load(data); if (!touched || scope.node) moveTo(target()); },
+    load(data) { load(data); if (!touched || scope.node) moveTo(aim()); },
+    // 搜索结果出来或清除时调用。still 为真时镜头不动
+    found(marks, { still } = {}) {
+      const was = scope.found;
+      scope.found = marks?.size ? marks : null;
+      setHot(null);
+      if (scope.node || still) { wake(); return; }
+      if (scope.found && !was) origin = touched && { ...view };
+      if (scope.found) { touched = false; moveTo(aim()); }
+      else if (was) { touched = !!origin; closeUp = false; moveTo(origin || target()); origin = null; }
+      wake();
+    },
+    lit: () => wake(), // 命中的层补上了
+    seek(on) { scope.seeking = on; wake(); }, // 正在搜索，画面先暗下来
+    layers: (id) => model.byId.get(id)?.parts.length || 0,
+    leaf: (book, doc) => model.byId.get(book)?.leafOf?.get(doc) ?? -1,
     // 当前浏览的范围：全库、某个文件夹，或凑近看的一份文档、一本书。reading 表示正文已经弹出
     scope(folder, id, reading) {
       clearTimeout(visitTimer);
@@ -1137,7 +1214,7 @@ export function createGraph(glass, marks, first, on, inset) {
       setHot(null);
       setFinger(-1);
       choose();
-      if (!same) { touched = !!back; entered = performance.now(); moveTo(back || target()); }
+      if (!same) { touched = !!back; entered = performance.now(); moveTo(back || aim()); }
       wake();
     },
     part(i, names) { Object.assign(scope, { part: i, names }); wake(); }, // 正在读第几章
@@ -1167,7 +1244,7 @@ export function createGraph(glass, marks, first, on, inset) {
     dropAt(x, y) { const f = x === undefined ? null : folderAt(x, y); if (f !== drop) { drop = f; wake(); } return drop && { id: drop.id, name: drop.label }; },
     blur: () => setHot(null),
     zoom(factor) { zoomTo(factor, ...center(), 260); },
-    fit() { touched = false; moveTo(target()); },
+    fit() { touched = closeUp = false; moveTo(target()); },
     dispose() {
       clearTimeout(visitTimer);
       clearTimeout(restTimer);

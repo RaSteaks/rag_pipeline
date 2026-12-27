@@ -1,8 +1,8 @@
 import { api, loginUrl, query, toLogin } from "./api.js";
 import { h, $, put, icon, empty, navigation } from "./dom.js";
-import { browseAsGuest, openPrefs } from "./prefs.js";
+import { browseAsGuest, openPrefs, separate } from "./prefs.js";
 import { results, library } from "./browse.js";
-import { network, added } from "./network.js";
+import { network, added, onResize, searchInPlace } from "./network.js";
 import { uploadFiles } from "./upload.js";
 import { read } from "./read.js";
 
@@ -67,7 +67,7 @@ async function route() {
   const url = new URL(location.href);
   const params = url.searchParams;
   const match = url.pathname.match(/^\/read\/([^/]+)$/);
-  const isHome = !match && url.pathname !== "/library" && !params.get("q");
+  const isHome = !match && url.pathname !== "/library" && (!params.get("q")?.trim() || searchInPlace());
   topbar(session, !isHome);
   document.body.dataset.view = match ? "read" : isHome ? "home" : "browse";
   const ctx = {
@@ -80,7 +80,7 @@ async function route() {
   try {
     if (match) await read(ctx, decodeURIComponent(match[1]));
     else if (url.pathname === "/library") await library(ctx);
-    else if (params.get("q")) await results(ctx);
+    else if (!isHome) await results(ctx);
     else await network(ctx);
   } catch (e) {
     if (e.name === "AbortError" || !ctx.current()) return;
@@ -100,6 +100,7 @@ document.addEventListener("click", (event) => {
   go(a.pathname + a.search);
 });
 addEventListener("popstate", route);
+onResize(() => { if (location.pathname === "/" && new URLSearchParams(location.search).get("q")) route(); }); // 结果留在首页，还是用单独的结果页
 document.addEventListener("keydown", (event) => {
   if (event.key !== "/" || event.target.closest("input, textarea, select, dialog")) return;
   const input = $("input[type=search]");
@@ -109,6 +110,7 @@ document.addEventListener("keydown", (event) => {
 try {
   session = await api("/auth/session", { redirect: false });
   if (session.guest) browseAsGuest();
+  separate(session.guest);
   if (!session.can_read) toLogin();
   else await route();
 } catch (e) {

@@ -1,6 +1,7 @@
 import { api, loginUrl, query } from "./api.js";
 import { h, $, put, icon, num, ago, pages, purgeText, empty, pager } from "./dom.js";
 import { spots, STATE } from "./books.js";
+import { search } from "./find.js";
 import { heading } from "./markdown.js";
 import { book as bookIcon, layers, pile, slice, tints } from "./glass.js";
 import { recents, store } from "./prefs.js";
@@ -97,7 +98,7 @@ export async function home(ctx, notice) {
   if (matchMedia("(hover: hover)").matches) $("input", ctx.main).focus();
 }
 
-function snippet(item) {
+export function snippet(item) {
   const chars = Array.from(item.snippet || "");
   const out = [];
   let at = 0;
@@ -111,9 +112,9 @@ function snippet(item) {
 }
 
 const channels = { vector: "向量", bm25: "关键词", heading: "章节", document: "文档", phrase: "短语", pairs: "相邻字" };
-const intents = { fact: "具体事实", concept: "概念", compare: "比较", navigate: "查找文档", procedure: "操作步骤", troubleshoot: "故障排查" };
+export const intents = { fact: "具体事实", concept: "概念", compare: "比较", navigate: "查找文档", procedure: "操作步骤", troubleshoot: "故障排查" };
 
-function hitRanking(row) {
+export function hitRanking(row) {
   const ranks = Object.entries(row.ranks).map(([key, rank]) => {
     const name = channels[key] || (key.startsWith("semantic_") ? "扩展向量" : "扩展关键词");
     return h("span", {}, `${name} #${rank}`);
@@ -154,14 +155,12 @@ export async function results(ctx) {
   }).catch(() => { select.hidden = true; });
 
   // 排名和正文来自同一次检索，保留当前文件夹范围，也只写入一条搜索记录。
-  const data = await api("/search", { method: "POST", body: { query: q, top_k: 20, folder_id: folder || undefined, debug: Boolean(ranking) }, signal: abort.signal });
+  const data = await search(q, { folder, ranking, signal: abort.signal });
   if (!ctx.current()) return;
   const info = data.diagnostics;
   put(summary, h("span", {}, `找到 ${num(data.count)} 个知识点`),
     info && h("span", {}, `${intents[info.intent]} · ${num(data.latency_ms)} ms`),
     info?.expansions.length > 0 && h("span", {}, `扩展查询　${info.expansions.join("、")}`));
-  // 供阅读页在章节刻度上标出同一份文档的其他命中
-  try { sessionStorage.setItem("kb.hits", JSON.stringify({ q, folder, ranking, items: data.items.map((i) => [i.doc_id, i.section_id, i.chunk_id]) })); } catch { /* 忽略 */ }
   list.removeAttribute("aria-busy");
   if (!data.items.length) {
     put(list, data.notice && h("p", { class: "notice" }, data.notice),
