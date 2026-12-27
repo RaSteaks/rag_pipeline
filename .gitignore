@@ -33,3 +33,13 @@ install_services.bat
 .DS_Store
 Thumbs.db
 start-rag-api.ps1
+
+!tests/test_*.py
+!tests/**/test_*.py
+data/
+config.yaml.bak*
+.pytest_cache/
+.ruff_cache/
+
+# Python package build output
+/build/

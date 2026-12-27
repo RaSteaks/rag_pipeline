@@ -1,32 +1,43 @@
-# RAG Pipeline Configuration Example
-# Copy to config.yaml and modify for your environment
-
+# 首次运行可直接生成 config.yaml。相对 data_dir 以配置文件所在目录为准。
 server:
-  host: "127.0.0.1"
   port: 8900
+access:
+  # 首次在本机创建管理员后再切换访问模式，保存并重启服务。示例见 docs/reverse-proxy.md。
+  # local 仅本机（匿名阅读，请勿转发），proxy 同机反向代理，public 局域网或跨机代理。
+  mode: local
+  public_read: false       # proxy 和 public 可启用访客模式，只开放设有 guest_access: true 的文件夹
+  trusted_proxies: []      # 受控代理的 IP 或 CIDR 列表。proxy 模式额外信任回环地址
+  proxy_url: ""            # 可信代理的固定外部地址，如 https://kb.example.com:8901/rag，留空按转发头识别
+data_dir: data
+download_proxy: auto       # auto 自动，system 系统代理，tun 交给系统路由（需自行开启 TUN）
+deleted_retention_days: 3
+uploads:
+  max_mb: 512              # 单个文件的上传上限（MiB，1–16384）
 
+models:
+  llama_server_path: ""    # llama.cpp 安装目录或程序路径，相对路径以配置文件为准。留空时从 PATH 查找
+  directories: []          # 也可在管理页设置 GGUF 目录
+
+# 可选。已有外部 llama.cpp 服务可填写服务根地址与模型名。
 embedding:
-  endpoint: "http://127.0.0.1:8080"
-  model: "Qwen3-Embedding-8B"
+  endpoint: ""
+  model: ""
+  query_prefix: null       # 自动匹配模型，空字符串表示不加前缀
+  document_prefix: null    # 常规 E5 自动使用 "passage: "，更换文档前缀需构建新索引
+  batch_size: 16
+  batch_tokenize: false    # 仅对 /tokenize 支持 content 数组并返回逐条 tokens 数组的服务开启
+  max_in_flight: 2         # 外部服务最大并发请求数，本地模型使用其 parallel
   timeout_seconds: 60
-  batch_size: 32
-
+  api_key: ""
 reranker:
   enabled: true
-  endpoint: "http://127.0.0.1:8081"
-  model: "Qwen3-Reranker-4B-Q6_K"
+  endpoint: ""
+  model: ""
   timeout_seconds: 20
   max_candidates: 20
-  fallback_to_rrf: true
-  skip_if_unavailable:
-  circuit_breaker_failures: 3
-  circuit_breaker_cooldown_seconds: 60
-
-indexes:
-  chroma_path: "C:\\Openclaw\\chromadb"
-  bm25_path: "C:\\Openclaw\\rag_pipeline\\bm25_index"
-  manifest_path: "C:\\Openclaw\\rag_pipeline\\index_manifest.json"
-
+  batch_tokenize: false
+  max_in_flight: 2
+  api_key: ""
 retrieval:
   vector_top_k: 30
   bm25_top_k: 30
@@ -34,62 +45,37 @@ retrieval:
   final_top_k: 5
   rrf_k: 60
   max_chunks_per_doc: 2
+  max_expansions: 3        # 0–6，原始问题始终保留，0 关闭额外查询
+  diversity: 0.25          # 0–1，越高越倾向于保留不同内容
+  aliases: {}              # 例如 {"光圈": ["aperture", "f-stop"]}
 
-chunking:
-  chunk_size_tokens: 800
-  chunk_overlap_tokens: 120
-  min_chunk_tokens: 80
-
-knowledge_sources:
-  - name: "documents"
-    path: "/path/to/documents"
-    enabled: true
-    recursive: true
-    weight: 1.0
-    file_types: [".md", ".pdf", ".docx", ".html", ".htm", ".txt"]
-
-  
-  - name: "workspace_memory"
-    path: "/path/to/workspace/memory"
-    enabled: true
-    recursive: true
-    weight: 0.9
-    file_types: [".md", ".txt", ".json", ".yaml", ".yml"]
-
+knowledge_sources: []
+#   - name: 论文
+#     path: '/absolute/path/to/papers'
+#     enabled: true
+#     guest_access: false  # 对访客开放。默认不开放，停用的文件夹始终不可见
+#     recursive: true
+#     auto_index: true
+#     book_mode: auto     # auto 自动识别书，book 整个文件夹作为一本书，files 逐个文件收录
+#     weight: 1.0
+#     file_types: [.pdf, .md, .docx, .html, .txt]
 exclude:
-  dirs:
-    - ".git"
-    - "__pycache__"
-    - "node_modules"
-    - ".venv"
-    - "venv"
-    - "dist"
-    - "build"
-    - "chromadb"
-    - "models"
-  files:
-    - "*.tmp"
-    - "*.log"
-    - "*.lock"
-    - "~$*.docx"
-
+  dirs: [.git, .venv, venv, __pycache__, node_modules]
+  files: ['~$*', '*.tmp', '*.lock']
 watchdog:
   enabled: true
-  debounce_seconds: 2
-  batch_interval_seconds: 10
+  debounce_seconds: 1
+  batch_interval_seconds: 5
 
+pdf_engine: auto
 image_description:
   enabled: false
-  backend: "local"  # "local" / "server" / "api"
-  endpoint: "http://127.0.0.1:8082"
-  model_path: "/path/to/InternVL2.5-4B.Q5_K_M.gguf"
+  backend: local         # local 需要 llama-cpp-python；也可用 server 或 api
+  endpoint: http://127.0.0.1:8082
+  model_path: ""
   dpi: 150
   max_pages_per_pdf: 50
-  max_workers: 4
-  # API backend (only used when backend="api")
-  # api_key: OpenRouter sk-or-v1-xxx or OpenAI sk-xxx
+  prompt: ""
   api_key: ""
-  # api_model: openai/gpt-4o, google/gemini-2.5-flash, qwen/qwen-2.5-vl-72b-instruct
-  api_model: "openai/gpt-4o"
-  # api_base_url: https://openrouter.ai/api/v1 or https://api.openai.com/v1
-  api_base_url: "https://openrouter.ai/api/v1"
+  api_model: openai/gpt-4o
+  api_base_url: https://openrouter.ai/api/v1
