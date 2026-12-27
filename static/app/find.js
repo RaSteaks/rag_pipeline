@@ -1,12 +1,14 @@
 // 在首页上找东西：边输入边对标题；按回车后，搜索结果留在左侧，命中的切片在网状图里亮起来。
 
-import { api } from "./api.js";
-import { h, put, icon, num, pages, purgeText } from "./dom.js";
+import { api, query } from "./api.js";
+import { h, put, icon, num, pages, purgeText, toast } from "./dom.js";
 import { hitRanking, intents, snippet } from "./browse.js";
 import { buildTree, chapters } from "./read.js";
 import { book as bookIcon, layers, pile } from "./glass.js";
 import { heading } from "./markdown.js";
 import { personal } from "./prefs.js";
+import { flat } from "./quote.js";
+import { collectHit, keepButton } from "./tray.js";
 
 /* ---------- 标题匹配。不发请求，在已经拿到的标题里找 ---------- */
 
@@ -170,27 +172,99 @@ export function createFinder(host) {
   const row = (hit, group, place) => {
     const info = run.data.diagnostics?.ranking[hit.rank];
     const under = [group.hits[0] === hit && (hit.book?.title || hit.doc_title), hit.book && hit.title !== hit.doc_title && hit.doc_title, hit.page_start && pages(hit.page_start)].filter(Boolean).join("，");
-    return h("a", { href: host.url(hit.doc_id, hit.section_id, hit.chunk_id), dataset: { id: group.id } },
+    return [h("a", { href: host.url(hit.doc_id, hit.section_id, hit.chunk_id), dataset: { id: group.id } },
       place && h("span", { class: "seat" }, glyph(group), h("b", {}, num(place))),
       h("span", { class: "name" }, h("strong", {}, heading(hit.title || hit.doc_title)), under && h("span", { class: "under" }, under), place && snippet(hit),
-        hit.deleted && h("span", { class: "tag warn" }, `源文件已删除，${purgeText(hit.purge_at)}`), info && hitRanking(info)));
+        hit.deleted && h("span", { class: "tag warn" }, `源文件已删除，${purgeText(hit.purge_at)}`), info && hitRanking(info))), keepButton(hit, run.data.words)];
   };
 
   const clear = () => h("a", { href: host.clearUrl(), class: "back" }, icon("back"), "清除搜索");
 
+  /* ---------- 整理成证据：让服务挑出一组材料，并检查还缺什么。只核对材料，不生成回答 ---------- */
+
+  const VERDICT = { sufficient: ["够了", "good"], partial: ["不完整", "warn"], insufficient: ["不够", "bad"] };
+  const PART = { neighbor: "上下文", parent: "上级章节", link: "文中链接到的", relation: "提到同一对象的" };
+  // 缺的是某个词时可以接着搜，是一句说明时只写出来
+  const isTerm = (text) => !/[。，？?]/.test(text) && text.length <= 40;
+  const asHit = (e) => {
+    const main = e.sources.find((s) => s.kind === "hit") || e.sources[0];
+    return { doc_id: e.doc_id, section_id: e.section_id, chunk_id: main.chunk_id, snippet: e.content, extra: e.chunk_ids };
+  };
+
+  async function organize() {
+    const mine = run;
+    mine.proof = { state: "busy" };
+    host.describe();
+    try {
+      const data = await api("/context", { method: "POST", body: { query: mine.q, folder_id: host.folder()?.id, top_k: 8, max_tokens: 16384 } });
+      mine.proof = { state: "done", data, picked: new Set(data.evidence.map((e) => e.citation)) };
+    } catch (error) { mine.proof = { state: "done", error }; }
+    if (run !== mine) return;
+    host.describe();
+    light(mine);
+  }
+  const leaveProof = () => { run.proof = null; host.describe(); light(run); };
+
+  function showProof() {
+    const { state, data, error, picked } = run.proof;
+    const back = h("button", { type: "button", class: "back", onclick: leaveProof }, icon("back"), "回到搜索结果");
+    say("证据");
+    put(host.where, back);
+    if (state === "busy") { put(host.index, ghosts()); return; }
+    if (error) { put(host.index, h("p", { class: "note" }, error.message), h("p", { class: "note" }, h("button", { class: "btn", onclick: organize }, "重试"))); return; }
+    const [word, kind] = VERDICT[data.status];
+    const terms = data.missing.filter(isTerm);
+    const notes = data.missing.filter((m) => !isTerm(m));
+    const take = h("button", { type: "button", class: "btn primary", onclick: async () => {
+      take.ariaBusy = "true";
+      // 一条一条收，次序和编号一致
+      let count = 0;
+      for (const e of data.evidence) if (picked.has(e.citation)) { try { await collectHit(asHit(e), run.data.words, take); count += 1; } catch { /* 这一条已经不在了，接着收下一条 */ } }
+      take.ariaBusy = null;
+      toast(count ? `已收进 ${num(count)} 条证据` : "没有收进来，请重新整理一次。", count ? "info" : "error");
+    } });
+    const tally = () => { put(take, icon("plus"), `收进证据 ${num(picked.size)} 条`); take.disabled = !picked.size; };
+    tally();
+    put(host.index,
+      h("section", { class: `verdict ${kind}` },
+        h("p", {}, "材料", h("strong", {}, word)),
+        h("p", { class: "note" }, "这里只核对材料能不能覆盖问题，不生成回答。"),
+        terms.length > 0 && h("ul", { class: "lacks" }, terms.map((t) => h("li", {}, "还缺 ", h("b", {}, t), h("a", { href: `/${query({ q: t, folder: host.folder()?.id })}` }, "再搜这个")))),
+        notes.map((t) => h("p", { class: "note" }, t))),
+      data.evidence.length > 0 && h("ol", { class: "net-hits proofing" }, data.evidence.map((e) => {
+        const hit = asHit(e);
+        const box = h("input", { type: "checkbox", checked: true, "aria-label": `采用第 ${e.citation} 条`, onchange: () => { box.checked ? picked.add(e.citation) : picked.delete(e.citation); item.classList.toggle("out", !box.checked); tally(); } });
+        const kinds = [...new Set(e.sources.map((s) => PART[s.kind]).filter(Boolean))];
+        const alone = !e.sources.some((s) => s.kind === "hit");
+        const id = e.book?.book_id || e.doc_id;
+        const item = h("li", {}, box, h("a", { href: host.url(e.doc_id, e.section_id, hit.chunk_id), dataset: { id } },
+          h("span", { class: "seat" }, glyph({ id, hits: [{ ...e, folder: e.folder }] }), h("b", {}, num(e.citation))),
+          h("span", { class: "name" }, h("strong", {}, heading(e.path.at(-1) || e.doc_title)),
+            h("span", { class: "under" }, [e.book?.title, e.doc_title, e.page_start && pages(e.page_start)].filter(Boolean).join("，")),
+            h("span", { class: "snippet" }, flat(e.content)),
+            kinds.length > 0 && h("span", { class: "under" }, alone ? `补充：${kinds.join("、")}` : `连同${kinds.join("、")}`),
+            e.deleted && h("span", { class: "tag warn" }, "源文件已删除"))));
+        return item;
+      })),
+      data.evidence.length > 0 && h("div", { class: "proof-take" }, take));
+  }
+
+  const say = (text) => { host.title.textContent = host.title.title = text; };
+  const ghosts = () => h("ul", { class: "ghosts", "aria-hidden": "true" }, [0, 1, 2, 3].map(() => h("li", {}, h("i"), h("span", {}, h("i"), h("i"), h("i")))));
+
   /* 画出这次搜索的状态：正在找、没找到、找到了 */
   function show() {
-    if (drawn.run === run && drawn.state === run.state) return;
-    drawn = { run, state: run.state };
+    if (drawn.run === run && drawn.state === run.state && drawn.proof === run.proof) return;
+    drawn = { run, state: run.state, proof: run.proof };
     const { state, data, groups, error } = run;
     const folder = host.folder();
     const wider = folder && h("a", { href: host.wideUrl() }, "搜索全部文件夹");
-    const say = (text) => { host.title.textContent = host.title.title = text; };
     host.title.classList.remove("long");
+    if (run.proof) { showProof(); return; }
     if (state === "busy") {
       say("正在找");
       put(host.where, clear());
-      put(host.index, h("ul", { class: "ghosts", "aria-hidden": "true" }, [0, 1, 2, 3].map(() => h("li", {}, h("i"), h("span", {}, h("i"), h("i"), h("i"))))));
+      put(host.index, ghosts());
       return;
     }
     if (error) {
@@ -214,6 +288,7 @@ export function createFinder(host) {
     const inside = [groups.length > books && `${num(groups.length - books)} 份文档`, books > 0 && `${num(books)} 本书`].filter(Boolean).join("、");
     put(host.where, clear(), h("span", {}, folder ? `在“${folder.book?.title || folder.name}”的 ${inside}里` : `在 ${inside}里`), wider, info && h("span", {}, `${intents[info.intent]}，${num(data.latency_ms)} ms`));
     put(host.index, data.notice && h("p", { class: "note" }, data.notice),
+      h("button", { type: "button", class: "organize", onclick: organize }, icon("models"), h("span", {}, h("b", {}, "整理成证据"), "挑出要用的材料，检查还缺什么")),
       info?.expansions.length > 0 && h("p", { class: "note" }, `扩展查询　${info.expansions.join("、")}`),
       h("ol", { class: "net-hits" }, groups.map((group, i) => {
         const [first, ...rest] = group.hits;
@@ -229,9 +304,12 @@ export function createFinder(host) {
 
   /* 先点亮整份文档，读到各自的目录后再抽出命中的那几层 */
   async function light(mine) {
-    const marks = new Map(mine.groups.map((g, i) => [g.id, { place: i + 1, layers: [] }]));
+    // 整理好的证据按编号标，平时按名次标
+    const proof = mine.proof?.data?.evidence;
+    const shown = proof ? groupHits(proof.map((e) => ({ ...asHit(e), book: e.book, folder: e.folder }))) : mine.groups;
+    const marks = new Map(shown.map((g) => [g.id, { place: proof ? g.hits[0].rank + 1 : mine.groups.indexOf(g) + 1, layers: [] }]));
     host.graph.found(marks);
-    await Promise.all(mine.groups.map(async (group) => {
+    await Promise.all(shown.map(async (group) => {
       const mark = marks.get(group.id);
       const count = host.graph.layers(group.id);
       try {
@@ -297,6 +375,7 @@ export function createFinder(host) {
     },
     stale() { entries = null; drawn = {}; }, // 文档名单变了
     done: () => !typed && run.groups?.length > 0, // 左侧和图上正显示着结果
+    organized: () => !!run.proof?.data, // 显示的是整理好的证据
     // 一份文档里命中的章节，和一本书里命中的各章。目录用它点出命中的位置
     hits(id) {
       const items = run.data?.items || [];

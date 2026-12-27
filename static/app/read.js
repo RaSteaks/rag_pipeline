@@ -6,6 +6,8 @@ import { heading, plain, renderMarkdown } from "./markdown.js";
 import { personal, recents } from "./prefs.js";
 import { readUrl } from "./browse.js";
 import { createMarks } from "./marks.js";
+import { createBubble } from "./quote.js";
+import { keep } from "./tray.js";
 
 export function buildTree(outline) {
   const nodes = new Map(outline.map((s, i) => [s.section_id, { ...s, index: i, children: [] }]));
@@ -88,6 +90,7 @@ function layout(ctx, state) {
   const toc = h("nav", { class: "toc", id: "toc", "aria-label": "目录" });
   const article = h("article", { class: "article" });
   const marks = createMarks(article, { ondismiss: () => { state.marking = false; } });
+  const bubble = { now: () => state.section && { doc, section: state.section }, keep };
   const side = h("aside", { class: "side", id: "side", "aria-label": "原页和相关内容" });
   const edge = book ? bookEdge(book, hits, doc) : foreEdge(tree, hits, doc);
   const sideButton = h("button", { class: "btn", hidden: !doc.has_page_images, "aria-haspopup": "dialog",
@@ -108,6 +111,7 @@ function layout(ctx, state) {
       sideButton),
     article, marks.el), side);
   showToc(state, null);
+  const picked = createBubble(article, bubble);
 
   const onKey = (event) => {
     if (!document.contains(root) || event.target.closest("input, textarea, select, dialog, .table-scroll")) return;
@@ -117,7 +121,7 @@ function layout(ctx, state) {
     if (target) { event.preventDefault(); target.click(); }
   };
   document.addEventListener("keydown", onKey);
-  state.dispose = () => { document.removeEventListener("keydown", onKey); marks.dispose(); };
+  state.dispose = () => { document.removeEventListener("keydown", onKey); marks.dispose(); picked.dispose(); };
   return { root, toc, article, side, sideButton, edge, marks };
 }
 
@@ -259,7 +263,7 @@ export function sectionContent(doc, tree, node, section, chunkId, url) {
       page = block.page;
       body.push(h("div", { class: "page-mark" }, `第 ${page} 页`));
     }
-    const el = h("div", { class: `block ${block.type}`, dataset: { page: block.page || page || "" } }, renderMarkdown(block.markdown));
+    const el = h("div", { class: `block ${block.type}`, dataset: { page: block.page || page || "", chunk: block.chunk_ids?.[0] || "" } }, renderMarkdown(block.markdown));
     // 正文里指向其他文档的链接，在首页弹出的正文里点开时也留在首页
     for (const a of el.querySelectorAll('a[href^="/read/"]')) {
       const to = new URL(a.href);
@@ -324,6 +328,7 @@ async function showSection(ctx, state, node, chunkId) {
   if (!ctx.current()) return;
   document.title = `${plain(section.title)} - ${doc.book?.title || doc.title}`;
   remember(doc, section);
+  state.section = section;
 
   const { content, firstHit } = sectionContent(doc, tree, node, section, chunkId, state.url);
   put(view.article, content);
@@ -381,7 +386,8 @@ function sidePanel(ctx, state, section, base) {
     view.sideButton.hidden = false;
     put(related, h("h2", {}, "相关章节"), h("ul", {}, data.items.map((r) => h("li", {},
       h("a", { href: readUrl(r.doc_id, r.section_id) }, heading(r.title)),
-      h("span", { class: "meta" }, from(r, doc), r.page_start && `，${pages(r.page_start)}`)))));
+      h("span", { class: "meta" }, from(r, doc), r.page_start && `，${pages(r.page_start)}`),
+      h("a", { class: "btn quiet beside", href: `/${query({ doc: doc.doc_id, section: section.section_id, doc2: r.doc_id, section2: r.section_id })}`, "aria-label": `和“${plain(r.title)}”并排读`, dataset: { tip: "并排读", side: "left" } }, icon("columns"))))));
   }).catch(() => { /* 相关章节是附加信息，失败时不打扰阅读 */ });
 
   ctx.onCleanup(() => clearTimeout(timer));

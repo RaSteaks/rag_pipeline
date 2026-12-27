@@ -214,7 +214,8 @@ export function createGraph(glass, marks, first, on, inset) {
   let minZoom = 0.05;
   // node 是凑近看的那一份；reading 表示正文已经弹出，书也可以只翻开、还没读
   // found 是搜索命中的文档，Map(编号 → { place: 名次, layers: [命中的层] })，没有名次的只是标题相符
-  const scope = { folder: null, node: null, reading: false, part: -1, names: [], found: null, seeking: false };
+  // beside 是并排读时右边那一份
+  const scope = { folder: null, node: null, beside: null, reading: false, part: -1, names: [], found: null, seeking: false };
   let hot = null; // 鼠标、键盘或左侧目录指着的节点
   let finger = -1; // 指着正在读的文档的哪一层
   let peeked = -1; // 目录预览里指着的那一章
@@ -298,6 +299,7 @@ export function createGraph(glass, marks, first, on, inset) {
     }
     scope.folder = model.byFolder.get(scope.folder?.id) || null;
     scope.node = model.byId.get(scope.node?.id) || null;
+    scope.beside = model.byId.get(scope.beside?.id) || null;
     setHot(null);
     setFinger(-1);
     drop = null;
@@ -395,7 +397,7 @@ export function createGraph(glass, marks, first, on, inset) {
       const deep = FOOT * (0.5 * Math.abs(SIN) + (PAGE / 2) * COS) * se * 2;
       const k = clamp((h - 34) / ((full(n) * ce + deep) * 0.8), 0.8, 4.2);
       const z = (DISH + full(n) * grow(k) / 2) * ce;
-      return { k, x: size.w / 2 - n.tx * k, y: box.top + h / 2 - (n.ty * se - z) * k };
+      return { k, x: center(box)[0] - n.tx * k, y: box.top + h / 2 - (n.ty * se - z) * k };
     }
     if (scope.folder) return frameOf([scope.folder], 3);
     const maximum = model.folders[0]?.book ? 3 : clamp(Math.min(size.w, size.h) / 380, 1.7, 2.6);
@@ -525,7 +527,7 @@ export function createGraph(glass, marks, first, on, inset) {
       if (n.kind === "library") level = scope.folder || scope.node || found ? 0.4 : 1;
       else {
         const folder = n.kind === "folder" ? n : n.folder;
-        if (scope.node) level = n === scope.node || n === scope.node.folder ? 1 : 0.3;
+        if (scope.node) level = n === scope.node || n === scope.beside || n === scope.node.folder ? 1 : 0.3;
         else if (drop) level = folder === drop ? 1 : 0.45;
         else if (found) {
           if (n.kind === "folder") level = n.docs.some((d) => found.has(d.id)) ? 1 : 0.5;
@@ -536,7 +538,7 @@ export function createGraph(glass, marks, first, on, inset) {
         else if (hot?.kind === "folder") level = folder === hot ? 1 : 0.6;
       }
       near(n, "level", level);
-      near(n, "open", n === focus || mark?.place || (n.kind === "library" && hot === n) ? 1 : 0);
+      near(n, "open", n === focus || (n === scope.beside && scope.node) || mark?.place || (n.kind === "library" && hot === n) ? 1 : 0);
       near(n, "lit", n === hot || n === drop || n === focus ? 1 : 0);
       near(n, "press", n === pressed ? 1 : 0);
       if (n.kind === "book") near(n, "hinge", n === scope.node ? OPEN[1] : n === hot || mark?.place ? OPEN[0] : 0);
@@ -1201,7 +1203,7 @@ export function createGraph(glass, marks, first, on, inset) {
     layers: (id) => model.byId.get(id)?.parts.length || 0,
     leaf: (book, doc) => model.byId.get(book)?.leafOf?.get(doc) ?? -1,
     // 当前浏览的范围：全库、某个文件夹，或凑近看的一份文档、一本书。reading 表示正文已经弹出
-    scope(folder, id, reading) {
+    scope(folder, id, reading, other) {
       clearTimeout(visitTimer);
       const f = model.byFolder.get(folder) || null;
       const d = model.byId.get(id) || null;
@@ -1210,7 +1212,7 @@ export function createGraph(glass, marks, first, on, inset) {
       if (!same && !scope.node) kept.set(place(scope.folder), touched && { ...view });
       const back = !same && !d && (scope.node || !f) && kept.get(place(f));
       if (d !== scope.node || !reading) Object.assign(scope, { part: -1, names: d?.names || [] });
-      Object.assign(scope, { folder: f, node: d, reading: !!reading });
+      Object.assign(scope, { folder: f, node: d, reading: !!reading, beside: model.byId.get(other) || null });
       setHot(null);
       setFinger(-1);
       choose();
@@ -1245,6 +1247,7 @@ export function createGraph(glass, marks, first, on, inset) {
     blur: () => setHot(null),
     zoom(factor) { zoomTo(factor, ...center(), 260); },
     fit() { touched = closeUp = false; moveTo(target()); },
+    room() { if (!touched || scope.node) moveTo(aim()); }, // 旁边的面板打开或收起，留给图的地方变了
     dispose() {
       clearTimeout(visitTimer);
       clearTimeout(restTimer);

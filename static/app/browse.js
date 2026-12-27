@@ -2,6 +2,7 @@ import { api, loginUrl, query } from "./api.js";
 import { h, $, put, icon, num, ago, pages, purgeText, empty, pager } from "./dom.js";
 import { spots, STATE } from "./books.js";
 import { search } from "./find.js";
+import { keepButton } from "./tray.js";
 import { heading } from "./markdown.js";
 import { book as bookIcon, layers, pile, slice, tints } from "./glass.js";
 import { recents, store } from "./prefs.js";
@@ -126,7 +127,7 @@ export function hitRanking(row) {
 
 // 整张结果卡片都能点。正在选文字或点在链接上时不管
 function openHit(e) {
-  const link = !e.target.closest("a") && !String(getSelection()) && e.target.closest(".hit-item")?.querySelector("h2 a");
+  const link = !e.target.closest("a, button") && !String(getSelection()) && e.target.closest(".hit-item")?.querySelector("h2 a");
   if (!link) return;
   if (e.metaKey || e.ctrlKey) open(link.href, "_blank", "noopener");
   else link.click();
@@ -181,7 +182,7 @@ export async function results(ctx) {
         h("div", { class: "meta" }, h("span", { class: "source" }, item.book?.title || item.doc_title),
           trail(item).length > 0 && h("span", {}, trail(item)),
           item.page_start && h("span", {}, pages(item.page_start)), deletedTag(item)),
-        info && hitRanking(info.ranking[i]))))));
+        info && hitRanking(info.ranking[i]), keepButton(item, data.words, true))))));
   const colour = await colours;
   if (ctx.current() && colour) icons.forEach((icon, i) => icon.replaceWith(glyph(data.items[i], colour.get(data.items[i].folder.id) ?? 0, i)));
 }

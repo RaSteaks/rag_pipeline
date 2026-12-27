@@ -131,6 +131,19 @@ export function slice(tint, at) {
   return g.svg;
 }
 
+/* 收在一起的证据：一条是一片，颜色取自来源文件夹，从上到下排好。越高画面越高，宽度不变 */
+export function heap(colours) {
+  const n = Math.min(9, colours.length);
+  const g = canvas();
+  const [thick, gap] = [2.5, 0.85];
+  const high = n * thick + (n - 1) * gap;
+  g.svg.setAttribute("viewBox", `0 ${(-8.4 - high).toFixed(2)} 28 ${(16.8 + high).toFixed(2)}`);
+  g.svg.setAttribute("class", "heap-pile");
+  const at = lens(15.2, [14, 0]);
+  for (let i = n - 1; i >= 0; i--) slab(g, at, (n - 1 - i) * (thick + gap), thick, 0, shade(colours[i], 0.16 + (i % 2) * 0.14), !i);
+  return g.svg;
+}
+
 /* 书的封面颜色。同一个文件夹里有很多本书时，在这个文件夹的色带上各取一处，便于区分 */
 export function cover(tint, item) {
   if (!item || item.whole_folder) return shade(tint, 1);

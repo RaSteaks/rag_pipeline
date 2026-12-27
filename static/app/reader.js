@@ -5,6 +5,7 @@ import { results, library } from "./browse.js";
 import { network, added, onResize, searchInPlace } from "./network.js";
 import { uploadFiles } from "./upload.js";
 import { read } from "./read.js";
+import { mountTray } from "./tray.js";
 
 const main = $("#main");
 let cleanup = null;
@@ -111,6 +112,7 @@ try {
   session = await api("/auth/session", { redirect: false });
   if (session.guest) browseAsGuest();
   separate(session.guest);
+  if (session.can_read) mountTray();
   if (!session.can_read) toLogin();
   else await route();
 } catch (e) {

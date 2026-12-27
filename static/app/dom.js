@@ -92,8 +92,8 @@ export function retire(el) {
   return Promise.race([done, new Promise((resolve) => { setTimeout(resolve, 600); })]).then(() => el.remove());
 }
 
-/* 提示条。同一句话连着出现时只留一条，重新计时 */
-export function toast(message, kind = "info") {
+/* 提示条。同一句话连着出现时只留一条，重新计时。action 是 { text, run }，用来撤销刚才的操作 */
+export function toast(message, kind = "info", action) {
   let box = $("#toasts");
   if (!box) {
     box = h("div", { id: "toasts", role: "status", "aria-live": "polite", popover: "manual" });
@@ -103,10 +103,11 @@ export function toast(message, kind = "info") {
   if (box.showPopover) { if (box.matches(":popover-open")) box.hidePopover(); box.showPopover(); }
   const last = box.lastElementChild;
   const again = last && !last.hidden && last.textContent === message;
-  const item = again ? last : h("div", { class: `toast ${kind}` }, message);
+  const item = again ? last : h("div", { class: `toast ${kind}` }, message,
+    action && h("button", { type: "button", onclick: () => { item.hidden = true; retire(item); action.run(); } }, action.text));
   if (!again) box.append(item);
   clearTimeout(item.timer);
-  item.timer = setTimeout(() => { item.hidden = true; retire(item); }, kind === "error" ? 7000 : 3500);
+  item.timer = setTimeout(() => { item.hidden = true; retire(item); }, kind === "error" || action ? 7000 : 3500);
 }
 
 /* 对话框。submit 返回 false 或抛错时保持打开。 */
@@ -183,6 +184,19 @@ export function navigation(title, items) {
   return dialog({ title, body, cancelText: "关闭" });
 }
 
+/* 在输入框里按下键进入下面的列表，上下键在各行之间走，到最上面再按就回到输入框 */
+export function roam(box, input, list) {
+  box.addEventListener("keydown", (e) => {
+    if ((e.key !== "ArrowDown" && e.key !== "ArrowUp") || e.isComposing || e.keyCode === 229) return; // 输入法选字时也用上下键
+    const rows = [...list.querySelectorAll("a[href]")].filter((a) => a.offsetParent);
+    const now = rows.indexOf(document.activeElement);
+    if (now < 0 && document.activeElement !== input) return;
+    e.preventDefault();
+    const next = now + (e.key === "ArrowDown" ? 1 : -1);
+    if (next < rows.length) (next < 0 ? input : rows[next]).focus();
+  });
+}
+
 export function field(label, control, hint) {
   return h("label", { class: "field" }, h("span", { class: "field-label" }, label), control,
     hint && h("span", { class: "hint" }, hint));
@@ -223,6 +237,15 @@ const ICONS = {
   back: "M14.5 6l-6 6 6 6",
   plus: "M12 5.5v13M5.5 12h13",
   minus: "M5.5 12h13",
+  check: "M5 12.75l4.5 4.5L19 7.5",
+  copy: "M10.5 7.5h4.75L19.5 11.75V18a1.5 1.5 0 0 1-1.5 1.5h-7.5A1.5 1.5 0 0 1 9 18V9a1.5 1.5 0 0 1 1.5-1.5zM6 16.5a1.5 1.5 0 0 1-1.5-1.5V6A1.5 1.5 0 0 1 6 4.5h6.5",
+  quote: "M10 7.25c-3 .9-4.5 3-4.5 6.25v3h4.75v-4.75H7.5M19 7.25c-3 .9-4.5 3-4.5 6.25v3h4.75v-4.75H16.5",
+  link: "M10 13.75a3.75 3.75 0 0 0 5.3 0l3.1-3.1a3.75 3.75 0 0 0-5.3-5.3l-1 1M14 10.25a3.75 3.75 0 0 0-5.3 0l-3.1 3.1a3.75 3.75 0 0 0 5.3 5.3l1-1",
+  download: "M12 4.5v11M7.5 11l4.5 4.5 4.5-4.5M4.5 15.5V18a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2.5",
+  trash: "M4.5 7h15M9.5 7V5.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V7M6.5 7l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4L17.5 7M10.25 10.5v5.5M13.75 10.5v5.5",
+  columns: "M5.5 4.5h13A1.5 1.5 0 0 1 20 6v12a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18V6a1.5 1.5 0 0 1 1.5-1.5zM12 4.5v15",
+  swap: "M5.5 8.5h13M15 5l3.5 3.5L15 12M18.5 15.5h-13M9 12l-3.5 3.5L9 19",
+  sync: "M12 4.25v15.5M8.5 7.75 12 4.25l3.5 3.5M8.5 16.25l3.5 3.5 3.5-3.5",
   fit: "M4.5 9V6.5a2 2 0 0 1 2-2H9M15 4.5h2.5a2 2 0 0 1 2 2V9M19.5 15v2.5a2 2 0 0 1-2 2H15M9 19.5H6.5a2 2 0 0 1-2-2V15",
   net: "M12 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM5.5 20a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18.5 20a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM10.8 7.7l-4.1 7.6M13.2 7.7l4.1 7.6M8 17.5h8",
   user: "M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM4.5 20c.6-3.4 3.6-5 7.5-5s6.9 1.6 7.5 5",

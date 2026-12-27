@@ -344,6 +344,7 @@ dialog.leaving { display: block; position: fixed; z-index: 90; inset: 0; box-sha
 .toast[hidden] { opacity: 0; translate: 0 8px; }
 @starting-style { .toast { opacity: 0; translate: 0 12px; } }
 .toast.error { background: var(--bad); color: var(--sheet); }
+.toast button { margin-left: 1rem; padding: 0.1rem 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 0.2em; cursor: pointer; pointer-events: auto; }
 
 /* 只有图标的地方，指着时马上说明用途。系统的提示要等一两秒 */
 @media (hover: hover) {
@@ -355,8 +356,9 @@ dialog.leaving { display: block; position: fixed; z-index: 90; inset: 0; box-sha
   }
   [data-tip][data-side=up]::after { top: auto; bottom: calc(100% + 0.5rem); translate: -50% 4px; }
   [data-tip][data-side=right]::after { left: calc(100% + 0.6rem); top: 50%; translate: -4px -50%; }
+  [data-tip][data-side=left]::after { left: auto; right: calc(100% + 0.5rem); top: 50%; translate: 4px -50%; }
   [data-tip]:is(:hover, :focus-visible)::after { opacity: 1; visibility: visible; translate: -50% 0; transition-delay: 0.3s; }
-  [data-tip][data-side=right]:is(:hover, :focus-visible)::after { translate: 0 -50%; transition-delay: 0.06s; }
+  [data-tip]:is([data-side=right], [data-side=left]):is(:hover, :focus-visible)::after { translate: 0 -50%; transition-delay: 0.06s; }
 }
 
 /* 右上角切掉一块，和图标里的文档一样。不支持 corner-shape 的浏览器显示为圆角 */
