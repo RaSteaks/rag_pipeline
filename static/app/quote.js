@@ -135,10 +135,10 @@ function selected(range, article) {
 /* ---------- 一条引文 ---------- */
 
 // 去掉空白后的开头一段，用来判断原文还在不在、是不是收过同一段
-export const squash = (text) => text.replace(/\s+/g, "").slice(0, 400);
+const squash = (text) => text.replace(/\s+/g, "").slice(0, 400);
 
 /* doc 是文档，section 是章节，都是接口返回的样子 */
-export const about = (doc, section) => ({
+const about = (doc, section) => ({
   doc: doc.doc_id, section: section.section_id, title: doc.title, folder: doc.folder.id, book: doc.book || null,
   path: section.path.map(plain).filter((t, i) => i || t !== doc.title),
 });
@@ -183,7 +183,7 @@ export const link = (item) => new URL(readUrl(item.doc, item.section, item.chunk
 const credit = (item) => `[${source(item).replace(/[[\]]/g, "\\$&")}](${link(item)})`;
 
 /* 单独一条：引用块，最后一行是出处 */
-export const cite = (item) => `${quoted(item.md)}\n>\n> — ${credit(item)}`;
+const cite = (item) => `${quoted(item.md)}\n>\n> — ${credit(item)}`;
 
 /* 编号的一组。放进文档或笔记里用 */
 export const numbered = (items) => items.map((item, i) => [`**[${i + 1}]** ${credit(item)}`, quoted(item.md), item.note && `备注：${item.note}`].filter(Boolean).join("\n\n")).join("\n\n");

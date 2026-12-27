@@ -59,7 +59,7 @@ export function matchTitles(entries, text) {
 }
 
 /* 全文没找到时退一步：沾边的标题也算，对上的越多越靠前。连续的汉字按两字一组 */
-export function nearTitles(entries, text) {
+function nearTitles(entries, text) {
   const words = [...new Set((text.match(/[A-Za-z0-9]+(?:[.\-_][A-Za-z0-9]+)*|[\u3400-\u9fff]{2,}/g) || [])
     .flatMap((w) => (/[\u3400-\u9fff]/.test(w) ? Array.from({ length: w.length - 1 }, (_, i) => w.slice(i, i + 2)) : fold(w).s)))].filter((w) => w.length > 1);
   return entries.map((entry) => {
@@ -70,7 +70,7 @@ export function nearTitles(entries, text) {
 }
 
 // 标出标题里对上的部分，挨着的并成一段
-function strong(title, spans) {
+export function strong(title, spans) {
   const runs = [];
   for (const [a, b] of [...spans].sort((x, y) => x[0] - y[0])) {
     if (runs.length && a <= runs.at(-1)[1]) runs.at(-1)[1] = Math.max(runs.at(-1)[1], b);
@@ -90,9 +90,16 @@ const wordsOf = (items) => [...new Set(items.flatMap((item) => {
 }))].filter((w) => w.length > 1).sort((a, b) => b.length - a.length);
 
 /* 首页和单独的结果页共用。结果记在会话里，阅读页据此标出命中的词和同一份文档里的其他命中 */
-export async function search(q, { folder, ranking, signal } = {}) {
-  const data = await api("/search", { method: "POST", body: { query: q, top_k: 20, folder_id: folder || undefined, debug: Boolean(ranking) }, signal });
+/* within 是一组编号，只留这几份里的命中（圈选用） */
+export async function search(q, { folder, ranking, signal, within } = {}) {
+  const data = await api("/search", { method: "POST", body: { query: q, top_k: within ? 50 : 20, folder_id: folder || undefined, debug: Boolean(ranking) }, signal });
+  if (within) {
+    const kept = data.items.map((item, i) => [item, data.diagnostics?.ranking[i]]).filter(([item]) => within.has(item.book?.book_id || item.doc_id));
+    data.items = kept.map(([item]) => item);
+    if (data.diagnostics) data.diagnostics.ranking = kept.map(([, rank]) => rank);
+  }
   data.words = wordsOf(data.items);
+  dispatchEvent(new CustomEvent("searched", { detail: [...new Set(data.items.map((i) => i.book?.book_id || i.doc_id))] }));
   try {
     sessionStorage.setItem(personal("kb.hits"), JSON.stringify({ q, folder: folder || "", ranking, words: data.words, items: data.items.map((i) => [i.doc_id, i.section_id, i.chunk_id]) }));
   } catch { /* 隐私模式下存不了，搜索照常 */ }
@@ -100,7 +107,7 @@ export async function search(q, { folder, ranking, signal } = {}) {
 }
 
 /* 按图上的节点归组，次序跟着各自最靠前的那一处。同一节里的几处命中只留第一处 */
-export function groupHits(items) {
+function groupHits(items) {
   const groups = new Map();
   items.forEach((item, rank) => {
     const id = item.book?.book_id || item.doc_id;
@@ -112,7 +119,7 @@ export function groupHits(items) {
 }
 
 /* 章节在图上是第几层。只画示意层的文档按先后位置取个大概 */
-export function layerOf(outline, section, count) {
+function layerOf(outline, section, count) {
   if (count < 2) return 0;
   const tree = buildTree(outline);
   const node = tree.nodes.get(section);
@@ -288,7 +295,7 @@ export function createFinder(host) {
     say(`${num(hits)} 处命中`);
     const books = groups.filter((g) => g.hits[0].book).length;
     const inside = [groups.length > books && `${num(groups.length - books)} 份文档`, books > 0 && `${num(books)} 本书`].filter(Boolean).join("、");
-    put(host.where, clear(), h("span", {}, folder ? `在“${folder.book?.title || folder.name}”的 ${inside}里` : `在 ${inside}里`), wider, info && h("span", {}, `${intents[info.intent]}，${num(data.latency_ms)} ms`));
+    put(host.where, clear(), h("span", {}, run.within ? `只在圈出的 ${num(run.within.size)} 份里找` : folder ? `在“${folder.book?.title || folder.name}”的 ${inside}里` : `在 ${inside}里`), wider, info && h("span", {}, `${intents[info.intent]}，${num(data.latency_ms)} ms`));
     put(host.index, data.notice && h("p", { class: "note" }, data.notice),
       h("button", { type: "button", class: "organize", onclick: organize }, icon("models"), h("span", {}, h("b", {}, "整理成证据"), "挑出要用的材料，检查还缺什么")),
       info?.expansions.length > 0 && h("p", { class: "note" }, `扩展查询　${info.expansions.join("、")}`),
@@ -324,16 +331,16 @@ export function createFinder(host) {
     }));
   }
 
-  async function start(q, folder, ranking) {
+  async function start(q, folder, ranking, within) {
     abort?.abort();
     abort = new AbortController();
-    const mine = { key: keyOf(q, folder, ranking), q, state: "busy" };
+    const mine = { key: keyOf(q, folder, ranking, within), q, within, state: "busy" };
     run = mine;
     host.graph.found(null);
     host.graph.seek(true);
     show();
     try {
-      mine.data = await search(q, { folder, ranking, signal: abort.signal });
+      mine.data = await search(q, { folder, ranking, signal: abort.signal, within });
       mine.groups = groupHits(mine.data.items);
     } catch (e) {
       if (e.name === "AbortError") return;
@@ -347,16 +354,16 @@ export function createFinder(host) {
   }
   // 不再按标题匹配，恢复成这次搜索的样子
   const relight = () => { if (run.groups?.length) light(run); else host.graph.found(null, { still: true }); };
-  const keyOf = (q, folder, ranking) => (q ? JSON.stringify([q, folder || "", ranking ? 1 : 0]) : "");
+  const keyOf = (q, folder, ranking, within) => (q ? JSON.stringify([q, folder || "", ranking ? 1 : 0, within ? [...within] : 0]) : "");
 
   return {
     // 地址里的搜索变了就重新找，没变就保持原样。返回后左侧显示什么由 describe 决定
-    set(q, folder, ranking) {
+    set(q, folder, ranking, within) {
       const was = typed;
       typed = "";
-      const key = keyOf(q, folder, ranking);
+      const key = keyOf(q, folder, ranking, within);
       if (key === run.key && !run.error) { if (was) relight(); return; }
-      if (q) { start(q, folder, ranking); return; }
+      if (q) { start(q, folder, ranking, within); return; }
       abort?.abort();
       run = { key: "" };
       host.graph.seek(false);

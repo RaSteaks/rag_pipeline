@@ -7,7 +7,7 @@ import { chapters } from "./read.js";
 
 /* 每份文档一条：{ n: 共几章, c: [第几章], s: [章节编号], t: 时间 } */
 export const progress = () => store(personal("kb.read")) || {};
-export function setProgress(records) {
+function setProgress(records) {
   store(personal("kb.read"), records);
   dispatchEvent(new Event("progress"));
 }

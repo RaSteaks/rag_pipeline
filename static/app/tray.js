@@ -23,7 +23,7 @@ const tint = (folder) => colour.get(folder) ?? tints([{ id: folder }]).get(folde
 /* ---------- 收进来 ---------- */
 
 /* 收一条，返回要告诉用户的话。from 是点的按钮，新的一片从那里飞过来 */
-export function collect(item, from) {
+function collect(item, from) {
   const same = items.find((i) => i.doc === item.doc && i.mark === item.mark);
   if (same) { ui.nudge(same.id); return "已经收过了"; }
   const next = { ...item, id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: Math.floor(Date.now() / 1000), note: "" };
@@ -35,6 +35,7 @@ export function collect(item, from) {
   ui.added(next, from);
   return "已收进";
 }
+export const evidence = () => [...items];
 export const keep = (item, button) => tell(button, collect(item, button));
 
 /* 按命中的切片收。取的是整段原文，不是摘要 */

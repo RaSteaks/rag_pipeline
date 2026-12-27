@@ -243,6 +243,7 @@ export function createGraph(glass, marks, first, on, inset) {
   let entered = 0; // 上次切换浏览范围的时间
   let told = ""; // 上次告诉工具栏的缩放状态
   let before = 0;
+  const followers = new Set();
   const kept = new Map(); // 用户调整过的视野，退回上一层时还原
   const colors = {};
   const batch = { tracks: new Lines(), floor: new Pile(), plates: new Pile(), shadows: new Pile(), slabs: new Pile(), boards: new Pile(), spines: new Pile(), ghosts: new Pile(), arcs: new Lines() };
@@ -1090,6 +1091,7 @@ export function createGraph(glass, marks, first, on, inset) {
     const state = { closer: view.k < NEAREST * 0.999, farther: view.k > minZoom * 1.001, moved: touched || closeUp };
     const text = JSON.stringify(state);
     if (text !== told) { told = text; on.view(state); }
+    for (const fn of followers) fn();
     if (busy && !STILL.matches) wake();
   }
 
@@ -1195,6 +1197,30 @@ export function createGraph(glass, marks, first, on, inset) {
     else on.enter(n.kind === "library" || n === scope.folder ? null : n.id);
   }
   const turnTo = (i) => on.part(i, scope.node.heads?.[i]);
+
+  /* 方向键：从现在这一份走到那个方向上最近的一份。搜索时只在命中的几份之间走 */
+  function beside(key) {
+    const [dx, dy] = { ArrowRight: [1, 0], ArrowLeft: [-1, 0], ArrowDown: [0, 1], ArrowUp: [0, -1] }[key];
+    const all = scope.found ? [...scope.found.keys()].map((id) => model.byId.get(id)).filter(Boolean) : scope.folder ? scope.folder.docs : model.docs;
+    const spots = all.map((n) => [n, ...toScreen(n)]);
+    if (!single(hot)) { // 还没有选中的，从画面中间开始
+      const [cx, cy] = center();
+      return spots.sort((a, b) => Math.hypot(a[1] - cx, a[2] - cy) - Math.hypot(b[1] - cx, b[2] - cy))[0]?.[0];
+    }
+    const [x, y] = toScreen(hot);
+    for (const wide of [1.2, 4]) { // 先找正对着的，没有再放宽角度
+      let best = null;
+      for (const [n, u, v] of spots) {
+        const along = (u - x) * dx + (v - y) * dy;
+        const off = Math.abs((u - x) * dy - (v - y) * dx);
+        if (n === hot || along < 3 || off > along * wide) continue;
+        const cost = along + off * 1.6;
+        if (!best || cost < best[0]) best = [cost, n];
+      }
+      if (best) return best[1];
+    }
+    return null;
+  }
 
   const pointers = new Map();
   const rolling = { at: -1e3, notched: false, scale: 1 }; // 滚轮和触控板正在进行的那一次
@@ -1337,17 +1363,17 @@ export function createGraph(glass, marks, first, on, inset) {
         setFinger(from < 0 ? (turn > 0 ? 0 : count - 1) : (from + turn + count) % count);
       } else if (e.key === "Enter" && finger >= 0) turnTo(finger);
       else if (turn) {
-        const order = (scope.folder ? [scope.folder] : model.folders).flatMap((f) => [...f.docs].sort((a, b) => a.label.localeCompare(b.label, "zh-CN")));
-        if (!order.length) return;
-        const from = order.indexOf(hot);
-        const n = order[from < 0 ? (turn > 0 ? 0 : order.length - 1) : (from + turn + order.length) % order.length];
+        const n = beside(e.key);
+        if (!n) { e.preventDefault(); return; } // 这个方向上没有了，留在原处
         const [x, y] = toScreen(n);
         const box = inset();
         if (x < box.left + 20 || x > size.w - box.right - 20 || y < box.top + 20 || y > size.h - box.bottom - 40) {
           const [cx, cy] = center(box);
           view.x += cx - x; view.y += cy - y; touched = true;
         }
+        pointAt();
         setHot(n);
+        on.say(n);
       } else if (e.key === "Enter" && hot) activate(hot);
       else return;
       e.preventDefault();
@@ -1444,6 +1470,10 @@ export function createGraph(glass, marks, first, on, inset) {
     fresh(ids) { const more = ids.some((id) => !news.has(id)); news = new Set(ids); if (more) newsUntil = performance.now() + 9000; wake(); }, // 新增、还没看过的
     traces(records) { history = records; retrace(); wake(); }, // 读过的章节，见 progress.js
     themes: () => model.topics.map((t) => t.name),
+    approach(id) { const t = model.topics.find((x) => x.id === id); if (t) approach(t); },
+    // 每份文档现在画在哪里：正中、脚下和半宽。follow 在每次重画之后调用，返回的函数用来停止。给 lab.js 用
+    spots: () => model.docs.map((n) => { const [x, y] = toScreen(n, tall(n) / 2); return { id: n.id, x, y, foot: toScreen(n, DISH)[1], r: foot(n) * REACH * view.k }; }),
+    follow(fn) { followers.add(fn); return () => followers.delete(fn); },
     room() { if (!touched || scope.node) moveTo(aim()); }, // 旁边的面板打开或收起，留给图的地方变了
     dispose() {
       clearTimeout(visitTimer);

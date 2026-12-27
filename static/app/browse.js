@@ -1,7 +1,7 @@
 import { api, loginUrl, query } from "./api.js";
-import { h, $, put, icon, num, ago, pages, purgeText, empty, pager } from "./dom.js";
+import { h, $, put, icon, num, ago, pages, purgeText, empty, pager, roam } from "./dom.js";
 import { spots, STATE } from "./books.js";
-import { search } from "./find.js";
+import { matchTitles, search, strong, titlesOf } from "./find.js";
 import { keepButton } from "./tray.js";
 import { heading } from "./markdown.js";
 import { book as bookIcon, layers, pile, slice, tints } from "./glass.js";
@@ -63,21 +63,26 @@ function docRow(doc, colour) {
       h("time", {}, ago(doc.updated_at))));
 }
 
-/* 列表式首页。notice 用来说明为什么没有显示网状图 */
-export async function home(ctx, notice) {
+/* 列表式首页。notice 用来说明为什么没有显示网状图，card 在手机上给出网状图的卡片 */
+export async function home(ctx, notice, card) {
   document.title = "知识库";
   const data = await api("/library/home");
   if (!ctx.current()) return;
   const history = recents().slice(0, 4);
   const hasDocs = data.totals.documents + data.totals.books > 0;
   const colour = tints(data.folders);
+  const solo = data.folders.length === 1 && !data.folders[0].book; // 只有一个文件夹时直接列文档，不多隔一层
+  const all = h("ul", { class: "doc-list plain" });
+  const map = h("section", { class: "home-map", hidden: true });
+  const matches = h("section", { class: "home-matches", hidden: true });
   put(ctx.main, h("div", { class: "home" },
     h("section", { class: "hero" },
       h("div", { class: "row" }, h("h1", {}, "想查点什么？"),
-        hasDocs && !notice && h("button", { class: "btn", onclick: () => { store("kb.home", "graph"); ctx.go("/"); } }, icon("net"), "网状图")),
+        hasDocs && !notice && !card && h("button", { class: "btn", onclick: () => { store("kb.home", "graph"); ctx.go("/"); } }, icon("net"), "网状图")),
       hasDocs && h("p", { class: "meta" }, `可以搜索 ${amount(data.totals.books, data.totals.documents, "份文档")}，共 ${num(data.totals.sections)} 个章节`),
       searchBox(ctx, { keywordOnly: hasDocs && !data.index_ready }),
       notice && h("p", { class: "notice" }, notice)),
+    matches,
     !hasDocs && (ctx.guest
       ? empty("暂时没有对访客开放的内容", "登录后可以查看完整的知识库。", h("a", { class: "btn primary", href: loginUrl() }, "登录"))
       : data.folders.length
@@ -89,14 +94,43 @@ export async function home(ctx, notice) {
       h("ul", { class: "continue" }, history.map((r, i) => h("li", {},
         h("a", { class: "cut", href: readUrl(r.doc, r.section), title: [r.book?.title, r.title, r.heading].filter(Boolean).join(" / ") }, r.book ? bookIcon(i) : pile(i, 3),
           h("span", {}, h("strong", {}, r.heading), h("span", {}, [r.book?.title, r.title !== r.heading && r.title].filter(Boolean).join("，")))))))),
-    data.folders.length > 0 && h("section", { class: "home-folders" }, h("h2", {}, "文件夹"),
+    map,
+    solo && hasDocs && h("section", { class: "home-folders" }, h("h2", {}, "全部文档"), all,
+      h("a", { class: "more", href: "/library" }, `查看全部 ${amount(data.totals.books, data.totals.documents)}`)),
+    data.folders.length > 0 && !(solo && hasDocs) && h("section", { class: "home-folders" }, h("h2", {}, "文件夹"),
       h("ul", { class: "folders" }, data.folders.map((f) => h("li", {},
         h("a", { href: f.book ? bookUrl(f.book.book_id) : `/library${query({ folder: f.id })}` }, folderIcon(f, colour), h("strong", {}, folderName(f)),
           f.added_today > 0 && h("span", { class: "tag" }, `今天 +${num(f.added_today)}`),
           h("span", { class: "count" }, f.book ? `${num(f.book.chapters)} 章` : amount(f.books, f.documents))))))),
     data.recent.length > 0 && h("section", { class: "home-recent" }, h("h2", {}, "最近更新"),
       h("ul", { class: "doc-list" }, data.recent.map((d) => docRow(d, colour))))));
-  if (matchMedia("(hover: hover)").matches) $("input", ctx.main).focus();
+  const input = $("input[type=search]", ctx.main);
+  if (matchMedia("(hover: hover)").matches) input.focus();
+  if (!hasDocs) return;
+
+  // 全部标题晚一步到。有了它才能边输入边对标题，也才画得出网状图的卡片
+  const graph = await api("/library/graph").catch(() => null);
+  if (!ctx.current() || !graph) return;
+  const entries = titlesOf(graph);
+  const line = (e, title) => h("li", {}, h("a", { href: e.page ? readUrl(e.page.doc_id) : e.book ? bookUrl(e.book.book_id) : readUrl(e.doc.doc_id) },
+    e.book ? bookIcon(colour.get(e.book.folder.id) ?? 0, e.book) : pile(colour.get(e.doc.folder_id) ?? 0, layers(e.doc.sections)),
+    h("span", { class: "text" }, h("strong", {}, title), e.page && h("span", { class: "meta" }, e.book.title))));
+  put(all, entries.filter((e) => !e.page).sort((a, b) => a.title.localeCompare(b.title, "zh-CN")).slice(0, 12).map((e) => line(e, e.title)));
+  const page = $(".home", ctx.main);
+  const suggest = () => {
+    const found = input.value.trim() ? matchTitles(entries, input.value).slice(0, 6) : [];
+    matches.hidden = !found.length;
+    page.classList.toggle("typing", !!found.length);
+    put(matches, h("h2", {}, "标题相符"), h("ul", { class: "doc-list plain" }, found.map((e) => line(e, strong(e.title, e.spans)))));
+  };
+  input.addEventListener("input", (e) => { if (!e.isComposing) suggest(); });
+  input.addEventListener("compositionend", suggest);
+  roam(page, input, matches);
+  if (!card) return;
+  const mini = card(graph);
+  put(map, mini.el);
+  map.hidden = false;
+  if (mini.start()) ctx.onCleanup(mini.dispose); else map.hidden = true;
 }
 
 export function snippet(item) {

@@ -53,12 +53,23 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .folders .count { color: var(--ink-2); font-size: 0.875rem; font-variant-numeric: tabular-nums; text-align: right; }
 @media (min-width: 56rem) {
   .home:has(.home-recent) { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
-  .home :is(.hero, .resume, .empty) { grid-column: 1 / -1; }
+  .home :is(.hero, .resume, .empty, .home-matches) { grid-column: 1 / -1; }
   .home .folders { grid-template-columns: minmax(0, 1fr); }
   .home-recent { border-left: 1px solid var(--rule); padding-left: var(--gutter); }
 }
 
 .doc-list { margin-inline: -0.75rem; }
+.doc-list.plain a { display: flex; align-items: center; gap: 0.9rem; padding: 0.55rem 0.75rem; border-radius: var(--round); color: var(--ink); text-decoration: none; transition: background var(--quick); }
+.doc-list.plain a:is(:hover, :focus-visible) { background: color-mix(in oklab, var(--ink) 7%, transparent); }
+.doc-list.plain .pile { width: 2.1rem; height: 2.1rem; }
+.doc-list.plain strong { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.doc-list.plain b { border-radius: 3px; background: color-mix(in oklab, var(--lit) 34%, transparent); font-weight: inherit; }
+.home .more { display: inline-block; margin-top: 0.5rem; }
+.home.typing > :not(.hero, .home-matches) { display: none; }
+/* 手机首页上的网状图卡片 */
+.map-card { position: relative; display: block; height: min(62vw, 17rem); overflow: hidden; border-radius: var(--round-l); background: color-mix(in oklab, var(--sheet) 55%, transparent); box-shadow: var(--lift-1); }
+.map-card canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.map-card > span { position: absolute; right: 0.6rem; top: 0.6rem; display: grid; place-content: center; width: 2.25rem; height: 2.25rem; border-radius: 50%; background: var(--glass); color: var(--ink); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
 .doc-row a { display: flex; align-items: center; gap: 0.9rem; padding: 0.65rem 0.75rem; border-radius: var(--round); color: var(--ink); text-decoration: none; transition: background var(--quick); }
 .doc-row a:hover { background: color-mix(in oklab, var(--ink) 7%, transparent); }
 .doc-row .pile { width: 2.1rem; height: 2.1rem; }
@@ -315,7 +326,8 @@ body[data-view="home"] #toasts { bottom: calc(var(--gutter) + var(--safe-bottom)
 .divider::after { content: ""; position: absolute; top: calc(50% - 1.25rem); left: 5px; width: 4px; height: 2.5rem; border-radius: 2px; background: color-mix(in oklab, var(--ink-2) 55%, var(--sheet)); transition: background var(--quick), scale var(--quick); }
 .divider:is(:hover, :focus-visible)::after, .sizing .divider::after { background: var(--ink); scale: 1.25 1.15; }
 .divider:focus-visible { outline: none; }
-.btn.quiet[aria-pressed=true] { background: var(--accent-fill); color: var(--accent); }
+.btn.quiet[aria-pressed=true] { background: var(--accent-fill); color: var(--ink); }
+.btn.quiet[aria-pressed=true] .icon { color: var(--accent); }
 .choosing .chooser { display: block; max-width: 34rem; margin: 0 auto; }
 .choosing .sheet-body.right .sheet-column { display: none; }
 .chooser h2 { margin-bottom: 0.75rem; }
@@ -655,6 +667,8 @@ body:has(.heap:not([hidden])) #toasts { right: calc(var(--gutter) + var(--safe-s
   .hero { padding-top: clamp(1rem, 3vh, 1.75rem); }
   .hero .row .btn { padding-inline: 0.75rem; }
   .home > section h2 { margin-bottom: 0.6rem; }
+  .home-folders { order: 1; } /* 手机上先看最近更新，再看全部 */
+  .home-recent li:nth-child(n + 6) { display: none; }
   .continue:has(li + li) { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: min(82%, 20rem); scroll-snap-type: x mandatory; overflow-x: auto; margin-inline: -1rem; padding: 0.2rem 1rem 0.7rem; scroll-padding-inline: 1rem; scrollbar-width: thin; }
   .continue li { scroll-snap-align: start; }
   .continue a { padding-block: 0.7rem; }
