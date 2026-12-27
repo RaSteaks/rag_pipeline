@@ -109,8 +109,7 @@ class Graph:
         self.index = index
         self.lock = threading.Lock()
         self.vectors = {}
-        self.known = None
-        self.pairs = []
+        self.links = {}
 
     def nodes(self, all_folders=False):
         return self.db.rows(
@@ -180,7 +179,7 @@ class Graph:
             mean = np.asarray([by_id[chunk] for chunk in group], dtype="float32").mean(0)
             self.vectors[key] = (current[key], mean / max(float(np.linalg.norm(mean)), 1e-9))
 
-    def load(self, rows, version, budget):
+    def load(self, rows, version, budget, *, visible=None):
         """The graph lock protects the cache. Never hold the catalog lock while reading Chroma."""
         from chromadb.errors import ChromaError
 
@@ -196,6 +195,10 @@ class Graph:
         }
         pending = []
         for doc in rows:
+            # Prune against the whole catalogue above, but spend this request's
+            # vector budget only on the folders it can actually display.
+            if visible is not None and doc["folder_id"] not in visible:
+                continue
             key = doc["doc_id"]
             if key in current and not doc["has_chunks"]:
                 self.vectors[key] = (current[key], None)
@@ -321,15 +324,19 @@ class Graph:
             nodes = self.group(rows, books, version)
             return {"documents": self.positions(nodes, version, True, reset=True)}
 
-    def snapshot(self, budget=1.0):
+    def snapshot(self, budget=1.0, *, guest=False):
         with self.lock:
             with self.db.lock:
                 rows = self.nodes()
-                books = book_views.summaries(self.db, pages=True)
-                folders = book_views.folders(self.db, books)
+                books = book_views.summaries(self.db, pages=True, guest=guest)
+                folders = book_views.folders(self.db, books, guest=guest)
                 active = self.db.active()
             version = active and active["version"]
-            complete = not version or self.load(rows, version, budget)
+            visible = {folder["id"] for folder in folders} if guest else None
+            complete = not version or self.load(rows, version, budget, visible=visible)
+            if visible is not None:
+                # Keep whole folders for stable slots, then cap the visible documents.
+                rows = [row for row in rows if row["folder_id"] in visible]
             rows = self.group(rows, books, version)
             self.positions(rows, version, complete)
             total = len(rows) - len(books)
@@ -347,15 +354,16 @@ class Graph:
                 for field in ("revision", "content", "relative_path", "has_chunks"):
                     del row[field]
             known = [(i, self.vectors[i][0]) for i in usable]
-            if known != self.known:
+            previous, links = self.links.get(guest, (None, None))
+            if known != previous:
                 pairs = alike([self.vectors[i][1] for i in usable])
-                self.pairs = [[usable[a], usable[b], score] for a, b, score in pairs]
-                self.known = known
+                links = [[usable[a], usable[b], score] for a, b, score in pairs]
+                self.links[guest] = known, links
             return {
                 "folders": folders,
                 "documents": nodes,
                 "books": books,
                 "total": total,
-                "links": self.pairs,
+                "links": links,
                 "links_complete": complete,
             }

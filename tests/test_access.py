@@ -16,7 +16,8 @@ M = "/api/v1/manager"
 L = "/api/v1/library"
 
 
-@pytest.mark.parametrize("mode,public_read", [("local", False), ("public", False), ("public", True)])
+@pytest.mark.parametrize("mode", ["local", "public"])
+@pytest.mark.parametrize("public_read", [False, True])
 def test_access_matrix(admin, settings, mode, public_read):
     secret = admin.post(M + "/api-token", json={"password": "long-password"}).json()["token"]
     settings.save(access=settings.cfg.access.model_dump() | {"mode": mode, "public_read": public_read})
@@ -28,9 +29,12 @@ def test_access_matrix(admin, settings, mode, public_read):
             admin.cookies.set(COOKIE, cookie)
         elif role == "api":
             admin.headers["authorization"] = "Bearer " + secret
-        assert admin.get(A + "/session").json()["role"] == role
+        session = admin.get(A + "/session").json()
+        assert session["role"] == role
+        assert session["guest"] is (mode == "public" and public_read and role == "anonymous")
         denied = 401 if role == "anonymous" else 403
         read = mode == "local" or public_read or role != "anonymous"
+        assert session["can_read"] is read
         legacy = mode == "local" or role != "anonymous"
         for path in ["/health", "/", "/library", "/read/42", "/login", "/manager", "/manager/jobs"]:
             response = admin.get(path)
@@ -153,6 +157,7 @@ def test_legacy_config_migration(tmp_path):
         "embedding": {"endpoint": "http://localhost:8080", "model": "Qwen3-Embedding"},
         "chunking": {"chunk_overlap_tokens": 120},
         "server": {"host": "0.0.0.0", "port": 8085},
+        "access": {"public_read": True, "guest_folders": ["a"]},
         "reranker": {"skip_if_unavailable": None},
         "custom": "keep",
     }
@@ -162,6 +167,8 @@ def test_legacy_config_migration(tmp_path):
     assert path.read_text() == text
     assert settings.cfg.server.host == "127.0.0.1"
     assert settings.cfg.knowledge_sources[0].file_types == [".md", ".pdf"]
+    assert settings.cfg.knowledge_sources[0].guest_access is False
+    assert "guest_folders" not in settings.cfg.access.model_dump()
     assert settings.cfg.embedding.endpoint == "http://localhost:8080"
     settings.save(pdf_engine="pymupdf")
     assert (tmp_path / "old.yaml.bak").read_text() == text

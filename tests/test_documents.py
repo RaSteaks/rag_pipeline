@@ -8,9 +8,11 @@ from pathlib import Path
 import pymupdf
 import pytest
 from docx import Document
+from test_uploads import BASE, wait_job
 
 from rag import parsing
 from rag.blocks import block, markdown, other, sections, table
+from rag.catalog import Catalog
 from rag.chunking import chunk
 from rag.config import Problem
 from rag.parsing import parse_file
@@ -99,6 +101,86 @@ def test_pdf_and_scan_error(books, service, job):
         "right180",
         "right280",
     ]
+
+
+def test_retry_leaves_failed_list_while_waiting_and_reports_new_result(admin, books):
+    service = admin.app.state.service
+    path = books / "scan.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_image(page.rect, stream=page.get_pixmap().tobytes())
+        pdf.save(path)
+    assert admin.post("/sync").json()["failed_files"] == 1
+    failed = BASE + "/files?status=failed"
+    (original,) = admin.get(failed).json()["items"]
+    assert "OCR" in original["error"]
+    retry = f"{BASE}/files/{original['doc_id']}/retry"
+    with service.watch.lock:
+        first = admin.post(retry).json()
+        assert admin.get(failed).json()["total"] == 0
+        (queued,) = admin.get(BASE + "/files?status=queued").json()["items"]
+        assert queued["doc_id"] == original["doc_id"] and queued["error"] is None
+        assert admin.post(retry).json() == first
+        assert admin.get(BASE + "/jobs").json()["total"] == 1
+    job = wait_job(admin, first["job_id"])
+    assert job["state"] == "failed"
+    (again,) = admin.get(failed).json()["items"]
+    assert again["updated_at"] > original["updated_at"] and again["error"] == job["error"]
+
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((40, 100), "Recovered searchable text")
+        pdf.save(path)
+    with service.watch.lock:
+        second = admin.post(f"{BASE}/jobs/{job['job_id']}/retry").json()
+        assert admin.post(retry).json() == second
+        assert admin.get(failed).json()["total"] == 0
+    assert wait_job(admin, second["job_id"])["state"] == "succeeded"
+    assert admin.get(failed).json()["total"] == 0
+    assert admin.get(BASE + "/files?status=queued").json()["total"] == 0
+    assert admin.get(BASE + "/files?status=ready").json()["items"][0]["chunks"] > 0
+
+
+def test_retry_cancel_or_missing_source_does_not_leave_queued_file(admin, books):
+    service = admin.app.state.service
+    path = books / "empty.txt"
+    path.write_bytes(b"")
+    assert admin.post("/sync").json()["failed_files"] == 1
+    failed = BASE + "/files?status=failed"
+    (doc,) = admin.get(failed).json()["items"]
+    retry = f"{BASE}/files/{doc['doc_id']}/retry"
+    with service.watch.lock:
+        job = admin.post(retry).json()["job_id"]
+        assert admin.post(f"{BASE}/jobs/{job}/cancel").is_success
+        assert wait_job(admin, job)["state"] == "cancelled"
+        assert admin.get(failed).json()["total"] == 1
+    path.unlink()
+    missing = wait_job(admin, admin.post(retry).json()["job_id"])
+    assert missing["state"] == "failed" and "不存在" in missing["error"]
+    assert admin.get(failed).json()["items"][0]["error"] == missing["error"]
+
+
+def test_rejected_retry_keeps_original_failure(service, books, job):
+    (books / "empty.txt").write_bytes(b"")
+    assert service.watch.scan(job)["failed_files"] == 1
+    doc = service.db.one("SELECT * FROM documents")
+    service.jobs.close()
+    with pytest.raises(Problem, match="无法启动后台任务"):
+        service.jobs.submit("ingest", "处理文件", id=doc["doc_id"], force=False)
+    assert service.db.one("SELECT * FROM documents") == doc
+    assert service.db.count("jobs") == 0
+
+
+def test_restart_recovers_interrupted_retry_but_keeps_new_files_pending(settings):
+    db = Catalog(settings.data)
+    db.write("""INSERT INTO documents(doc_id,status,retries) VALUES
+                ('new','queued',0),('waiting','queued',1),('running','parsing',2)""")
+    db.close()
+    db = Catalog(settings.data)
+    try:
+        assert db.count("documents", "status='failed' AND error LIKE '%重启%'") == 2
+        assert db.count("documents", "doc_id='new' AND status='queued'") == 1
+    finally:
+        db.close()
 
 
 def test_move_delete_expiry_offline(books, service, job, tmp_path):

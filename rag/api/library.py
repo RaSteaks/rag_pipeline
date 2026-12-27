@@ -59,13 +59,20 @@ def documents(
     status=None,
     book=None,
     books=None,
+    guest=False,
 ):
     grouped = doc_id is None and status is None and book is None
     if books is None:
-        books = book_views.summaries(db, folder, manager=manager, entries=True, q=q) if grouped else []
+        books = (
+            book_views.summaries(db, folder, manager=manager, guest=guest, entries=True, q=q)
+            if grouped
+            else []
+        )
     # Emit only active filters so SQLite can seek directly by document, book
     # or folder, and an empty search does not lowercase every path and title.
     filters = [] if manager else ["f.enabled=1"]
+    if guest:
+        filters.append("f.guest_access=1")
     args = []
     for column, value in (
         ("book_id", book),
@@ -167,26 +174,25 @@ def router(s):
     api = APIRouter()
     db = s.db
 
-    def get(doc_id):
-        doc = s.watch.document(doc_id)
-        if not db.count("folders", "id=? AND enabled=1", (doc["folder_id"],)):
-            raise Problem("找不到该文档。", 404)
-        return doc
+    def get(doc_id, request):
+        return s.watch.document(doc_id, guest=request.state.guest)
 
     @api.get("/api/v1/library/home")
-    def home():
+    def home(request: Request):
+        guest = request.state.guest
         today = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         with db.lock:
-            books = book_views.summaries(db, entries=True)
-            folders = book_views.folders(db, books, today)
-            recent = documents(db, limit=8, books=books)["items"]
-        totals = db.one(
-            """SELECT count(*) FILTER(WHERE d.book_id IS NULL) documents,
-          coalesce(sum((SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id)),0) sections,
-          coalesce(sum((SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id AND version=?)),0) chunks
-          FROM documents d JOIN folders f ON f.id=d.folder_id WHERE f.enabled=1""",
-            (db.version(),),
-        )
+            books = book_views.summaries(db, entries=True, guest=guest)
+            folders = book_views.folders(db, books, today, guest=guest)
+            recent = documents(db, limit=8, books=books, guest=guest)["items"]
+            totals = db.one(
+                """SELECT count(*) FILTER(WHERE d.book_id IS NULL) documents,
+                coalesce(sum((SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id)),0) sections,
+                coalesce(sum((SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id AND version=?)),0) chunks
+                FROM documents d JOIN folders f ON f.id=d.folder_id
+                WHERE f.enabled=1 AND (NOT ? OR f.guest_access)""",
+                (db.version(), guest),
+            )
         return {
             "folders": folders,
             "recent": recent,
@@ -195,26 +201,29 @@ def router(s):
         }
 
     @api.get("/api/v1/library/graph")
-    def graph():
-        return JSONResponse(s.graph.snapshot())
+    def graph(request: Request):
+        return JSONResponse(s.graph.snapshot(guest=request.state.guest))
 
     @api.get("/api/v1/library/books/{book_id}")
-    def book(book_id: str):
-        return book_views.detail(db, book_id)
+    def book(book_id: str, request: Request):
+        return book_views.detail(db, book_id, guest=request.state.guest)
 
     @api.get(DOC)
     def listing(
+        request: Request,
         folder: str | None = None,
         q: str = "",
         sort: Literal["title", "recent"] = "recent",
         limit: Limit = 50,
         offset: Offset = 0,
     ):
-        return documents(db, folder, q, sort, limit, offset)
+        return documents(db, folder, q, sort, limit, offset, guest=request.state.guest)
 
     @api.get(DETAIL)
     def detail(doc_id: str, request: Request):
-        doc = get(doc_id)
+        with db.lock:
+            doc = get(doc_id, request)
+            summary = documents(db, doc_id=doc_id, guest=request.state.guest)["items"][0]
         outline = db.rows(
             """SELECT section_id,title,level,parent_id,page_start,page_end,synthetic,size
                           FROM sections WHERE doc_id=? ORDER BY position""",
@@ -222,7 +231,7 @@ def router(s):
         )
         for row in outline:
             row["synthetic"] = bool(row["synthetic"])
-        return documents(db, doc_id=doc_id)["items"][0] | {
+        return summary | {
             "outline": outline,
             "has_page_images": bool(doc["pages"]),
             # Downloads need a login. Do not offer a link that only leads to an error.
@@ -230,8 +239,8 @@ def router(s):
         }
 
     @api.get(SECTION)
-    def section(doc_id: str, section_id: str):
-        doc = get(doc_id)
+    def section(doc_id: str, section_id: str, request: Request):
+        doc = get(doc_id, request)
         row = db.one(
             """SELECT section_id,title,path,page_start,page_end,synthetic,position FROM sections
                       WHERE doc_id=? AND section_id=?""",
@@ -266,7 +275,7 @@ def router(s):
             if b["type"] == "image" and doc["format"] != "md":
                 b["markdown"] = b["markdown"].replace("](assets/", f"]({DOC}/{doc_id}/assets/")
         if doc["format"] == "md":
-            markdown_links.rewrite(db, doc, blocks)
+            markdown_links.rewrite(db, doc, blocks, guest=request.state.guest)
         row["blocks"] = blocks
         for name, delta in (("prev", -1), ("next", 1)):
             row[name] = db.one(
@@ -278,21 +287,23 @@ def router(s):
                 op, order = ("<", "DESC") if delta < 0 else (">", "ASC")
                 row[name] = db.one(
                     f"""SELECT s.section_id,s.title,d.doc_id,d.title doc_title FROM documents d
-                        JOIN sections s ON d.doc_id=s.doc_id WHERE d.book_id=? AND d.book_position {op} ?
+                        JOIN sections s ON d.doc_id=s.doc_id WHERE d.book_id=? AND d.folder_id=? AND d.book_position {op} ?
                         ORDER BY d.book_position {order},s.position {order} LIMIT 1""",
-                    (doc["book_id"], doc["book_position"]),
+                    (doc["book_id"], doc["folder_id"], doc["book_position"]),
                 )
         return row
 
     @api.get(SECTION + "/related")
-    def related(doc_id: str, section_id: str, limit: Limit = 5):
-        get(doc_id)
+    def related(doc_id: str, section_id: str, request: Request, limit: Limit = 5):
+        get(doc_id, request)
         row = db.one(
             "SELECT title FROM sections WHERE doc_id=? AND section_id=?", (doc_id, section_id), True
         )
         items = {}
         if db.active() and s.models.use("embedding"):
-            result = search(s, row["title"][:500], min(50, limit * 3), record=False)
+            result = search(
+                s, row["title"][:500], min(50, limit * 3), record=False, guest=request.state.guest
+            )
             if result["mode"] != "hybrid":
                 return {"items": []}
             for r in result["items"]:
@@ -314,8 +325,8 @@ def router(s):
         return {"items": list(items.values())[:limit]}
 
     @api.get(DETAIL + "/pages/{n}")
-    def page(doc_id: str, n: int, width: int = Query(1000, ge=200, le=2000)):
-        doc = get(doc_id)
+    def page(doc_id: str, n: int, request: Request, width: int = Query(1000, ge=200, le=2000)):
+        doc = get(doc_id, request)
         if not doc["pages"] or not 1 <= n <= doc["pages"]:
             raise Problem("找不到该页。", 404)
         file = original(doc)
@@ -334,8 +345,8 @@ def router(s):
         return Response(image, media_type="image/png")
 
     @api.get(DETAIL + "/assets/{name}")
-    def asset(doc_id: str, name: str):
-        doc = get(doc_id)
+    def asset(doc_id: str, name: str, request: Request):
+        doc = get(doc_id, request)
         if not doc["cache"] or not re.fullmatch(r"page-\d+-\d+\.(?:png|jpg|jpeg|webp)", name):
             raise Problem("图片不存在。", 404)
         path = s.settings.data / "parsed" / doc["cache"] / "assets" / name
@@ -344,8 +355,8 @@ def router(s):
         return FileResponse(path)
 
     @api.get(DETAIL + "/media/{name}")
-    def media(doc_id: str, name: str):
-        path, mime = markdown_links.media(db, get(doc_id), name)
+    def media(doc_id: str, name: str, request: Request):
+        path, mime = markdown_links.media(db, get(doc_id, request), name)
         # Direct navigation to an SVG must not give it the application's origin.
         return FileResponse(
             path,
@@ -356,18 +367,20 @@ def router(s):
         )
 
     @api.get(DETAIL + "/original")
-    def download(doc_id: str):
-        file = original(get(doc_id))
+    def download(doc_id: str, request: Request):
+        file = original(get(doc_id, request))
         if not file:
             raise Problem("找不到原始文件。", 404)
         return FileResponse(file, filename=file.name, media_type="application/octet-stream")
 
     @api.post("/api/v1/search")
-    def query(body: Search):
-        return search(s, body.query, body.top_k, body.folder_id, debug=body.debug)
+    def query(body: Search, request: Request):
+        return search(
+            s, body.query, body.top_k, body.folder_id, debug=body.debug, guest=request.state.guest
+        )
 
     @api.post("/api/v1/context")
-    def context(body: ContextRequest):
-        return build_context(s, body)
+    def context(body: ContextRequest, request: Request):
+        return build_context(s, body, guest=request.state.guest)
 
     return api

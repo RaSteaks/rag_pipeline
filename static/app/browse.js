@@ -1,9 +1,9 @@
-import { api, query } from "./api.js";
+import { api, loginUrl, query } from "./api.js";
 import { h, $, put, icon, num, ago, pages, purgeText, empty, pager } from "./dom.js";
 import { spots, STATE } from "./books.js";
 import { heading } from "./markdown.js";
 import { book as bookIcon, layers, pile, slice, tints } from "./glass.js";
-import { store } from "./prefs.js";
+import { recents, store } from "./prefs.js";
 
 export const readUrl = (doc, section, chunk) =>
   `/read/${encodeURIComponent(doc)}${query({ section, chunk })}`;
@@ -66,7 +66,7 @@ export async function home(ctx, notice) {
   document.title = "知识库";
   const data = await api("/library/home");
   if (!ctx.current()) return;
-  const history = (store("kb.recent") || []).slice(0, 4);
+  const history = recents().slice(0, 4);
   const hasDocs = data.totals.documents + data.totals.books > 0;
   const colour = tints(data.folders);
   put(ctx.main, h("div", { class: "home" },
@@ -76,12 +76,14 @@ export async function home(ctx, notice) {
       hasDocs && h("p", { class: "meta" }, `可以搜索 ${amount(data.totals.books, data.totals.documents, "份文档")}，共 ${num(data.totals.sections)} 个章节`),
       searchBox(ctx, { keywordOnly: hasDocs && !data.index_ready }),
       notice && h("p", { class: "notice" }, notice)),
-    !hasDocs && (data.folders.length
+    !hasDocs && (ctx.guest
+      ? empty("暂时没有对访客开放的内容", "登录后可以查看完整的知识库。", h("a", { class: "btn primary", href: loginUrl() }, "登录"))
+      : data.folders.length
       ? empty("还没有文档", ctx.admin ? "上传一份文件，或者直接把文件放进已添加的文件夹。" : "文件夹里还没有可以阅读的文档。",
         ctx.admin && h("button", { class: "btn primary", onclick: () => ctx.upload() }, "上传文件"))
       : empty("还没有文档", "在管理页面添加一个文件夹，里面的文档会自动收录进来。",
         h("a", { class: "btn primary", href: "/manager/folders" }, "添加文件夹"))),
-    history.length > 0 && h("section", { class: "resume" }, h("h2", {}, "继续阅读"),
+    hasDocs && history.length > 0 && h("section", { class: "resume" }, h("h2", {}, "继续阅读"),
       h("ul", { class: "continue" }, history.map((r, i) => h("li", {},
         h("a", { class: "cut", href: readUrl(r.doc, r.section), title: [r.book?.title, r.title, r.heading].filter(Boolean).join(" / ") }, r.book ? bookIcon(i) : pile(i, 3),
           h("span", {}, h("strong", {}, r.heading), h("span", {}, [r.book?.title, r.title !== r.heading && r.title].filter(Boolean).join("，")))))))),
@@ -235,7 +237,7 @@ export async function library(ctx) {
 function bookPage(book, tint) {
   const spot = spots(book);
   const first = book.pages.find((p) => p.doc_id && p.status !== "failed");
-  const last = (store("kb.recent") || []).find((r) => book.pages.some((p) => p.doc_id === r.doc));
+  const last = recents().find((r) => book.pages.some((p) => p.doc_id === r.doc));
   return h("div", {},
     h("div", { class: "book-head" }, bookIcon(tint, book), h("div", {},
       h("h1", {}, book.title),

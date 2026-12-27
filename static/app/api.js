@@ -7,9 +7,11 @@ export class ApiError extends Error {
   }
 }
 
+// 登录后回到现在这一页
+export const loginUrl = () => `/login?next=${encodeURIComponent(location.pathname + location.search)}`;
+
 export function toLogin() {
-  const next = location.pathname + location.search;
-  location.assign(`/login?next=${encodeURIComponent(next)}`);
+  location.assign(loginUrl());
 }
 
 export async function api(path, { method = "GET", body, signal, redirect = true } = {}) {

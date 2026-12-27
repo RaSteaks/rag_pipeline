@@ -138,12 +138,16 @@ def test_preview_refuses_unpublished_replacement(admin, books):
     assert (
         admin.patch(
             "/api/v1/manager/settings",
-            json={"access": {"mode": "public", "public_read": True}, "password": "long-password"},
+            json={
+                "access": {"mode": "public", "public_read": True, "guest_folders": [folder["id"]]},
+                "password": "long-password",
+            },
         ).status_code
         == 200
     )
     admin.cookies.clear()
-    assert admin.get("/api/v1/auth/session").json()["role"] == "anonymous"
+    session = admin.get("/api/v1/auth/session").json()
+    assert session["role"] == "anonymous" and session["guest"]
     published = admin.get(url)
     assert published.status_code == 200 and published.headers["content-type"] == "image/png"
     before = path.stat()

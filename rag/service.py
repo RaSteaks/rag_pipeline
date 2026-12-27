@@ -122,18 +122,18 @@ class Service:
             return mineru.install(self.settings.data, job, self.settings.cfg.download_proxy)
         if kind == "book":
             return self.watch.process_book(job, **kwargs)
-        if kind == "ingest":
-            with self.watch.lock:
-                job.check()
-                doc = self.watch.document(kwargs["id"])
-                if kwargs.get("book") and doc["book_id"]:
-                    return self.watch.process_book(job, doc["book_id"], False, doc["doc_id"])
-                return {"chunks": self.index.ingest(doc, job, kwargs["force"])}
-        if kind == "scan" and "folder_ids" in kwargs:
+        if kind == "ingest" or (kind == "scan" and "folder_ids" in kwargs):
+            # A long scan must not prevent cancellation of a waiting file retry.
             job("等待当前扫描完成")
             while not self.watch.lock.acquire(timeout=0.1):
                 job.check()
             try:
+                if kind == "ingest":
+                    job("处理文件")
+                    doc = self.watch.document(kwargs["id"])
+                    if kwargs.get("book") and doc["book_id"]:
+                        return self.watch.process_book(job, doc["book_id"], False, doc["doc_id"])
+                    return {"chunks": self.index.ingest(doc, job, kwargs["force"])}
                 ids = self.jobs.claim_scan(job)
                 job("扫描文件夹")
                 return self.watch.scan(job, automatic=True, folder_ids=ids)

@@ -1,6 +1,6 @@
 import { api, query } from "../api.js";
-import { h, put, num, ago, purgeText, empty, pager } from "../dom.js";
-import { heading, action, post, confirm, renameBook, table, cell } from "./common.js";
+import { h, put, num, ago, purgeText, empty, pager, toast } from "../dom.js";
+import { heading, action, post, confirm, renameBook, table, cell, jobActive } from "./common.js";
 
 const STATUS = {
   queued: "排队中", parsing: "正在解析", chunking: "正在切片", embedding: "正在生成向量", ready: "可以搜索", failed: "失败", deleted: "源文件已删除",
@@ -28,7 +28,7 @@ export default async function files(ctx) {
     if (!ctx.current()) return;
     count.textContent = data.items.some((f) => f.kind === "book") ? `${num(data.total)} 项` : `${num(data.total)} 份`;
     if (!data.items.length) { put(box, empty("没有符合条件的文件")); return; }
-    put(box, table(COLUMNS, data.items.map((f) => (f.kind === "book" ? bookRow(f, refresh) : fileRow(f, refresh))), "文件列表"),
+    put(box, table(COLUMNS, data.items.map((f) => (f.kind === "book" ? bookRow(f, refresh) : fileRow(ctx, f, refresh))), "文件列表"),
     pager({ total: data.total, limit, offset: state.offset, go: (offset) => update({ offset }) }));
   }
   await ctx.poll(refresh, 4000);
@@ -66,13 +66,36 @@ async function bookFiles(ctx, id) {
       put(top, heading(book.title, ...bookActions(book, refresh).childNodes),
         h("p", { class: "lead" }, h("a", { href: "/manager/files" }, "全部文件"), `，${book.source ? `章节顺序来自 ${book.source}` : "章节按文件名排列"}`));
     }
-    put(box, table(COLUMNS, data.items.map((f) => fileRow(f, refresh, false)), `“${book.title}”的文件`));
+    put(box, table(COLUMNS, data.items.map((f) => fileRow(ctx, f, refresh, false)), `“${book.title}”的文件`));
   }
   await ctx.poll(refresh, 4000);
 }
 
 /* 单个文件。of 为真时注明它属于哪本书 */
-function fileRow(f, refresh, of = true) {
+function fileRow(ctx, f, refresh, of = true) {
+  async function retry() {
+    const job = await post(`/files/${f.doc_id}/retry`);
+    if (!ctx.current()) return;
+    if (!job.job_id) throw new Error("未收到重试任务编号，请检查反向代理是否正确转发了 API 请求。");
+    // 扫描件可能在列表第一次刷新前就再次失败，按任务结果区分入队和处理成功。
+    let waiting = false;
+    await ctx.poll(async (stop) => {
+      const result = await ctx.get(`/manager/jobs/${job.job_id}`);
+      if (!ctx.current()) return;
+      if (jobActive(result)) {
+        if (waiting) return;
+        waiting = true;
+        toast(`“${f.title}”已加入重试队列`);
+      } else {
+        stop();
+        if (result.state === "succeeded") toast(`“${f.title}”重试成功`);
+        else if (result.state === "cancelled") toast(`“${f.title}”已取消重试`);
+        else if (result.state === "failed") toast(`“${f.title}”重试失败。${result.error}`, "error");
+        else toast("未能读取重试结果，请查看任务列表。", "error");
+      }
+      await refresh();
+    }, 1200);
+  }
   return h("tr", {},
     cell("文件", ["ready", "deleted"].includes(f.status) ? h("a", { href: `/read/${encodeURIComponent(f.doc_id)}` }, f.title) : h("strong", {}, f.title),
       of && f.book && h("a", { class: "hint", href: `/manager/files${query({ book: f.book.book_id })}` }, f.book.title),
@@ -82,7 +105,7 @@ function fileRow(f, refresh, of = true) {
     cell("内容", f.pages && h("span", { class: "nowrap" }, `${num(f.pages)} 页 `), h("span", { class: "nowrap" }, `${num(f.chunks)} 片`), f.engine && h("span", { class: "hint" }, f.engine)),
     cell("更新", h("span", { class: "nowrap" }, ago(f.updated_at))),
     cell("操作", h("div", { class: "actions" },
-      f.status === "failed" && action("重试", async () => { await post(`/files/${f.doc_id}/retry`); await refresh(); }, { success: "已重新加入处理队列" }),
+      f.status === "failed" && action("重试", retry),
       f.status === "ready" && action("重新解析", async () => { await post(`/files/${f.doc_id}/reparse`); await refresh(); }, { success: "已重新加入处理队列" }),
       f.status === "deleted" && action("立即清理", async () => {
         const ok = await confirm(`清理“${f.title}”？`, "它的内容会立即从知识库中移除，无法恢复。", "清理", () => api(`/manager/files/${f.doc_id}`, { method: "DELETE" }));

@@ -3,7 +3,7 @@ import { h, $, put, icon, num, pages, present, purgeText, empty, toast } from ".
 import { contents, spots, STATE, trail } from "./books.js";
 import { css as tintOf } from "./glass.js";
 import { heading, plain, renderMarkdown } from "./markdown.js";
-import { store } from "./prefs.js";
+import { recents } from "./prefs.js";
 import { readUrl } from "./browse.js";
 
 export function buildTree(outline) {
@@ -37,9 +37,9 @@ function savedHits(docId) {
 export function remember(doc, section) {
   // 停在一章开头时记章名，不记正文里的写法（“第 8 章 色适应”和目录里的“8. 色适应”是同一章）
   const opening = doc.book && section.path.length < 2 && (section.synthetic || doc.outline.filter((s) => !s.parent_id).length === 1);
-  const list = (store("kb.recent") || []).filter((r) => r.doc !== doc.doc_id);
+  const list = recents().filter((r) => r.doc !== doc.doc_id);
   list.unshift({ doc: doc.doc_id, section: section.section_id, title: doc.title, heading: plain(opening ? doc.title : section.title), book: doc.book || undefined });
-  store("kb.recent", list.slice(0, 8));
+  recents(list.slice(0, 8));
 }
 
 let cached = null;

@@ -43,6 +43,7 @@ function form(folder) {
     field("Markdown 收录方式", h("select", { name: "book_mode" }, Object.entries(MODES).map(([v, t]) => h("option", { value: v, selected: v === (folder?.book_mode || "auto") }, t))),
       "自动识别：里面有 mkdocs.yml、SUMMARY.md 或 _sidebar.md 这样的目录文件时，合成一本书，章节按目录排列。没有目录文件也想合成一本书时，选第二项，章节按文件名排列。"),
     check("auto_index", "自动收录新文件", folder ? folder.auto_index : true, "开启后，添加文件夹或扩大收录范围会立即建立索引。关闭后，只有手动检查时才更新。"),
+    check("guest_access", "对访客开放", folder?.guest_access, "访客不用登录就能阅读和搜索这个文件夹。需要先在“设置”里开启访客模式。"),
     check("recursive", "包含子文件夹", folder ? folder.recursive : true),
     h("details", {}, h("summary", {}, "更多选项"), h("div", { class: "stack" },
       h("fieldset", {}, h("legend", {}, "文件类型"), h("div", { class: "types" },
@@ -54,7 +55,7 @@ function form(folder) {
 function values(data) {
   const file_types = data.getAll("types");
   if (!file_types.length) throw new Error("至少选择一种文件类型。");
-  const body = { auto_index: data.has("auto_index"), recursive: data.has("recursive"), weight: Number(data.get("weight")), file_types, book_mode: data.get("book_mode") };
+  const body = { auto_index: data.has("auto_index"), recursive: data.has("recursive"), guest_access: data.has("guest_access"), weight: Number(data.get("weight")), file_types, book_mode: data.get("book_mode") };
   if (data.get("name").trim()) body.name = data.get("name").trim();
   if (data.has("path")) body.path = data.get("path").trim();
   return body;
@@ -62,6 +63,7 @@ function values(data) {
 
 export default async function folders(ctx) {
   const box = h("div");
+  const message = h("p", { class: "loading", role: "status" }, "正在读取文件夹");
   const legacy = h("div", { class: "notice", hidden: true });
   const running = h("div");
   const following = new Set();
@@ -89,21 +91,42 @@ export default async function folders(ctx) {
   put(ctx.main, heading("文件夹",
     action("重新排列首页", () => confirm("重新排列首页网状图？", "按内容重新安排每份文档和每本书的位置，相近的挨在一起。大家熟悉的位置会改变，文件和索引不受影响。", "重新排列", () => post("/graph/arrange"), false)
       .then((done) => done || null), { success: "已重新排列" }),
-    h("button", { class: "btn primary", onclick: () => add().catch((e) => toast(e.message, "error")) }, "添加文件夹")), legacy, running, box);
+    h("button", { class: "btn primary", onclick: () => add().catch((e) => toast(e.message, "error")) }, "添加文件夹")), legacy, running, message, box);
 
-  async function refresh() {
-    const [{ items }, old] = await Promise.all([ctx.get("/manager/folders?limit=500"), ctx.get("/manager/indexes/legacy")]);
+  // 旧版索引提示独立刷新，代理超时或拦截该请求时仍能管理文件夹。
+  ctx.poll(async () => {
+    const old = await ctx.get("/manager/indexes/legacy");
     if (!ctx.current()) return;
     legacy.hidden = !old.items.length;
     if (legacy.dataset.n !== String(old.items.length)) {
       legacy.dataset.n = old.items.length;
       put(legacy, `发现 ${num(old.items.length)} 处旧版索引文件，新版不再使用。 `, h("a", { href: "/manager/indexes" }, "查看位置"));
     }
+  }, 5000);
+
+  async function refresh() {
+    try {
+      const { items } = await ctx.get("/manager/folders?limit=500");
+      if (!ctx.current()) return;
+      if (!Array.isArray(items)) throw new Error("返回格式异常，请检查反向代理是否正确转发了 API 请求。");
+      render(items);
+      message.hidden = true;
+    } catch (e) {
+      if (e.name === "AbortError") return;
+      message.className = "form-error";
+      message.textContent = `文件夹列表读取失败，稍后自动重试。${e.message}`;
+      message.hidden = false;
+      throw e;
+    }
+  }
+
+  function render(items) {
     if (box.contains(document.activeElement) && document.activeElement.closest("details")) return;
     if (!items.length) { put(box, empty("还没有文件夹", "添加后，里面的文档会自动进入知识库；以后放进去的新文件也会自动收录。")); return; }
     put(box, table(["文件夹", "状态", "文档", "收录方式", "操作"], items.map((f) => { const whole = f.books.find((b) => b.whole_folder); const name = whole?.title || f.name; return h("tr", {},
       cell("文件夹", h("strong", {}, name), h("span", { class: "hint path" }, f.path), shelf(f.books)),
       cell("状态", h("span", { class: `tag${f.status === "offline" ? " bad" : ""}` }, f.enabled ? STATUS[f.status] : "已停用"),
+        f.guest_access && h("span", { class: "hint nowrap" }, "对访客开放"),
         f.last_scan_at && h("span", { class: "hint nowrap" }, `${ago(f.last_scan_at)}检查过`)),
       cell("文档", h("a", { class: "nowrap", href: `/manager/files${query(whole ? { book: whole.book_id } : { folder: f.id })}` }, whole ? "1 本书" : `${num(f.documents)} 份`),
         !whole && f.books.length > 0 && h("span", { class: "hint nowrap" }, `含 ${num(f.books.length)} 本书`),

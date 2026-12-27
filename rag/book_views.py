@@ -11,10 +11,13 @@ def reference(row):
         return {"book_id": row["book_id"], "title": row["book_title"]}
 
 
-def summaries(db, folder=None, *, book_id=None, manager=False, pages=False, entries=False, q=""):
+def summaries(
+    db, folder=None, *, book_id=None, manager=False, guest=False, pages=False, entries=False, q=""
+):
     where = """ FROM books b JOIN folders f ON b.folder_id=f.id
-                WHERE (? OR f.enabled) AND (? IS NULL OR f.id=?) AND (? IS NULL OR b.book_id=?)"""
-    args = (manager, folder, folder, book_id, book_id)
+                WHERE (? OR f.enabled) AND (NOT ? OR f.guest_access)
+                AND (? IS NULL OR f.id=?) AND (? IS NULL OR b.book_id=?)"""
+    args = (manager, guest, folder, folder, book_id, book_id)
     by_book = defaultdict(dict)
     with db.lock:
         books = db.rows("SELECT b.*,f.name" + where + " ORDER BY b.relative_path", args)
@@ -106,20 +109,20 @@ def summaries(db, folder=None, *, book_id=None, manager=False, pages=False, entr
     return result
 
 
-def detail(db, book_id, manager=False):
-    books = summaries(db, book_id=book_id, pages=not manager, manager=manager)
+def detail(db, book_id, manager=False, *, guest=False):
+    books = summaries(db, book_id=book_id, pages=not manager, manager=manager, guest=guest)
     if not books:
         raise Problem("找不到这本书。", 404)
     return books[0]
 
 
-def folders(db, books, today=None):
+def folders(db, books, today=None, *, guest=False):
     rows = db.rows(
         """SELECT f.id,f.name,count(d.doc_id) documents,
            coalesce(sum(d.added_at>=?),0) added_today,max(d.updated_at) updated_at
            FROM folders f LEFT JOIN documents d ON d.folder_id=f.id AND d.book_id IS NULL
-           WHERE f.enabled GROUP BY f.id ORDER BY f.name""",
-        (today,),
+           WHERE f.enabled AND (NOT ? OR f.guest_access) GROUP BY f.id ORDER BY f.name""",
+        (today, guest),
     )
     by_id = {f["id"]: f for f in rows}
     for row in rows:

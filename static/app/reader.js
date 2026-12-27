@@ -1,6 +1,6 @@
-import { api, query, toLogin } from "./api.js";
+import { api, loginUrl, query, toLogin } from "./api.js";
 import { h, $, put, icon, empty, navigation } from "./dom.js";
-import { openPrefs } from "./prefs.js";
+import { browseAsGuest, openPrefs } from "./prefs.js";
 import { results, library } from "./browse.js";
 import { network, added } from "./network.js";
 import { uploadFiles } from "./upload.js";
@@ -23,7 +23,7 @@ function topbar(session, showSearch) {
   const shortcuts = () => navigation("快捷操作", [
     h("a", { href: "/library" }, icon("library"), "全部文档"),
     isAdmin() && h("button", { type: "button", onclick: () => upload() }, icon("upload"), "上传文件"),
-    h("a", { href: "/manager" }, icon("settings"), "管理"),
+    session.guest ? h("a", { href: loginUrl() }, icon("user"), "登录") : h("a", { href: "/manager" }, icon("settings"), "管理"),
   ]);
   put($("#topbar"),
     h("a", { class: "brand", href: "/", "aria-label": "知识库" }, h("img", { src: "/static/art/reader.webp", alt: "", width: "30", height: "30" }), h("span", {}, "知识库")),
@@ -38,7 +38,9 @@ function topbar(session, showSearch) {
     h("span", { class: "spacer" }),
     isAdmin() && h("button", { class: "btn quiet upload-button", onclick: () => upload(), "aria-label": "上传文件" }, icon("upload"), h("span", { class: "wide" }, "上传")),
     h("button", { class: "btn quiet", onclick: openPrefs, "aria-label": "阅读显示", dataset: { tip: "颜色和字号" } }, icon("type")),
-    h("a", { href: "/manager", class: "nav" }, icon("settings"), "管理"),
+    // 访客进不了管理页，这个位置改成登录
+    session.guest ? h("a", { href: loginUrl(), class: "nav", "aria-label": "登录，当前以访客身份浏览" }, icon("user"), "登录")
+      : h("a", { href: "/manager", class: "nav" }, icon("settings"), "管理"),
     showSearch && h("button", { class: "btn quiet compact-nav", "aria-label": "快捷操作", "aria-haspopup": "dialog", onclick: shortcuts }, icon("menu")));
 }
 
@@ -49,6 +51,13 @@ const isAdmin = () => session?.role === "admin";
 async function upload(files = [], folder = new URLSearchParams(location.search).get("folder")) {
   const saved = await uploadFiles(files, folder);
   if (saved.length && !added(saved)) route();
+}
+
+/* 找不到文档。不区分“不存在”和“没有对访客开放”，服务端对这两种情况的回答也是一样的 */
+function missing() {
+  return empty("找不到这份文档", session.guest ? "它可能已被清理、链接有误，或者需要登录后查看。" : "它可能已被清理，或者链接有误。",
+    h("div", { class: "book-tools" }, session.guest && h("a", { class: "btn primary", href: loginUrl() }, "登录"),
+      h("a", { class: "btn", href: "/library" }, "查看全部文档")));
 }
 
 async function route() {
@@ -62,8 +71,9 @@ async function route() {
   topbar(session, !isHome);
   document.body.dataset.view = match ? "read" : isHome ? "home" : "browse";
   const ctx = {
-    main, params, go, upload,
+    main, params, go, upload, missing,
     admin: isAdmin(),
+    guest: session.guest,
     current: () => mine === token,
     onCleanup: (fn) => { const old = cleanup; cleanup = () => { old?.(); fn(); }; },
   };
@@ -75,10 +85,7 @@ async function route() {
   } catch (e) {
     if (e.name === "AbortError" || !ctx.current()) return;
     document.title = "知识库";
-    put(main, empty(e.status === 404 ? "找不到这份文档" : "内容没有加载出来",
-      e.status === 404 ? "它可能已被清理，或者链接有误。" : e.message,
-      e.status === 404 ? h("a", { class: "btn", href: "/library" }, "查看全部文档")
-        : h("button", { class: "btn", onclick: route }, "重试")));
+    put(main, e.status === 404 ? missing() : empty("内容没有加载出来", e.message, h("button", { class: "btn", onclick: route }, "重试")));
   }
 }
 
@@ -101,6 +108,7 @@ document.addEventListener("keydown", (event) => {
 
 try {
   session = await api("/auth/session", { redirect: false });
+  if (session.guest) browseAsGuest();
   if (!session.can_read) toLogin();
   else await route();
 } catch (e) {

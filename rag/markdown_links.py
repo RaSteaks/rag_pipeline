@@ -140,13 +140,15 @@ def references(block):
             yield start, end, path, anchor, None
 
 
-def document_at(db, doc, path):
+def document_at(db, doc, path, *, guest=False):
     folder = doc["folder_id"]
     if ".." in path.parts:
-        # Cross-folder links may address another enabled document, never
+        # Cross-folder links may address another visible document, never
         # arbitrary local files. Only compare catalogue paths here.
         absolute = Path(os.path.normpath(Path(doc["root"]) / path))
-        for row in db.rows("SELECT id,path FROM folders WHERE enabled"):
+        for row in db.rows(
+            "SELECT id,path FROM folders WHERE enabled AND (NOT ? OR guest_access)", (guest,)
+        ):
             if absolute.is_relative_to(row["path"]):
                 folder, path = row["id"], absolute.relative_to(row["path"])
                 break
@@ -159,10 +161,10 @@ def document_at(db, doc, path):
     )
 
 
-def rewrite(db, doc, blocks):
+def rewrite(db, doc, blocks, *, guest=False):
     @lru_cache(maxsize=128)
     def destination(path):
-        return document_at(db, doc, path)
+        return document_at(db, doc, path, guest=guest)
 
     @lru_cache(maxsize=32)
     def sections(doc_id):

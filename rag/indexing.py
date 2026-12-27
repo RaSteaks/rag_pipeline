@@ -447,10 +447,11 @@ class Index:
             if isinstance(exc, Problem)
             else f"处理失败（{type(exc).__name__}），请检查文件和模型。"
         )
+        now = time.time()
         changed = self.db.write(
-            """UPDATE documents SET status='failed',error=?,retries=retries+1,retry_at=?
+            """UPDATE documents SET status='failed',error=?,updated_at=?,retries=retries+1,retry_at=?
                          WHERE doc_id=? AND deleted_at IS NULL""",
-            (error, time.time() + min(3600, 5 * 2 ** min(doc["retries"], 10)), doc["doc_id"]),
+            (error, now, now + min(3600, 5 * 2 ** min(doc["retries"], 10)), doc["doc_id"]),
         )
         # The folder may have been removed while this file was being processed.
         if changed:

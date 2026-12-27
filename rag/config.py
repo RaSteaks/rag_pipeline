@@ -131,6 +131,9 @@ class Access(Options):
 
     @model_validator(mode="after")
     def require_password(self):
+        # The manager's ID list is a projection of the folder flags, never a YAML option.
+        if self.model_extra:
+            self.model_extra.pop("guest_folders", None)
         if self.mode == "public" and (not self.password_hash or self.password_hash == MASK):
             raise ValueError("请先在本机设置管理员密码。")
         return self
@@ -204,6 +207,7 @@ class Folder(Options):
     path: str = Field(min_length=1)
     book_mode: Literal["auto", "book", "files"] = "auto"
     enabled: bool = True
+    guest_access: bool = False
     recursive: bool = True
     auto_index: bool = True
     weight: float = Field(1, gt=0, le=1000)

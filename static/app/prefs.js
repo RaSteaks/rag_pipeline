@@ -8,6 +8,11 @@ export function store(key, value) {
   return null;
 }
 
+// 访客和管理员的阅读记录分开存。同一个浏览器退出登录后，不能露出读过的未开放文档
+let recentKey = "kb.recent";
+export const browseAsGuest = () => { recentKey = "kb.recent.guest"; };
+export const recents = (list) => store(recentKey, list) || [];
+
 function apply(prefs) {
   const root = document.documentElement;
   const set = (key, value) => { if (value) root.dataset[key] = value; else delete root.dataset[key]; };

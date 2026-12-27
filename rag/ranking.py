@@ -98,11 +98,11 @@ def shortlist(ranked, rows, limit, per_doc):
     return chosen + overflow[: limit - len(chosen)]
 
 
-def score_pairs(service, model, query, batch, rows, timings):
+def score_pairs(service, model, query, batch, rows, timings, scope):
     cache = service.models.inference.scores
     query_id = fingerprint(query)
     limit = model.profile["max_input_tokens"]
-    cache_keys = {k: (model, query_id, fingerprint(rows[k]["text"]), limit) for k in batch}
+    cache_keys = {k: (model, scope.key, query_id, fingerprint(rows[k]["text"]), limit) for k in batch}
     results = {}
     pending = []
     unique = {}
@@ -130,10 +130,8 @@ def score_pairs(service, model, query, batch, rows, timings):
     def check():
         if service.models.use("reranker") is not model:
             raise Problem("重排模型已切换。")
-        if service.settings.cfg is not cfg:
-            enabled = {d["id"] for d in service.db.rows("SELECT id FROM folders WHERE enabled")}
-            if not folders <= enabled:
-                raise Problem("文件夹已停用。")
+        if service.settings.cfg is not cfg and not folders.issubset(scope.visible_ids(service.db)):
+            raise Problem("搜索期间文档或可见范围已改变，请重试。", 409)
 
     def count(text):
         check()
@@ -187,7 +185,7 @@ def score_pairs(service, model, query, batch, rows, timings):
     return scored()
 
 
-def rerank(service, plan, ranked, rows, top_k, timings):
+def rerank(service, plan, ranked, rows, top_k, timings, scope):
     models = service.models
     model = models.use("reranker")
     if not model or not ranked:
@@ -198,7 +196,7 @@ def rerank(service, plan, ranked, rows, top_k, timings):
         if plan.intent == "fact" and rows[ranked[0]]["matches"]:
             limit = min(limit, max(8, top_k))
         try:
-            result = score_pairs(service, model, plan.query, ranked[:limit], rows, timings)
+            result = score_pairs(service, model, plan.query, ranked[:limit], rows, timings, scope)
             if result:
                 models.circuit = {"failures": 0, "until": 0.0}
         except (Problem, OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError):

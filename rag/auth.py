@@ -68,6 +68,10 @@ def setup_code(settings):
     return path.read_text("utf-8")
 
 
+def is_guest(role, mode, public_read):
+    return role == "anonymous" and mode == "public" and public_read
+
+
 def allowed(path, role, mode, public_read):
     if (
         role == "admin"
@@ -98,13 +102,15 @@ class Auth:
 
     def session(self, role):
         cfg = self.settings.cfg.access
+        mode = self.mode
         return {
             "authenticated": role != "anonymous",
             "role": role,
             "username": cfg.username if role == "admin" else None,
             "setup_required": not cfg.password_hash,
-            "can_read": allowed("/api/v1/search", role, self.mode, cfg.public_read),
-            "access_mode": self.mode,
+            "can_read": allowed("/api/v1/search", role, mode, cfg.public_read),
+            "guest": is_guest(role, mode, cfg.public_read),
+            "access_mode": mode,
         }
 
     def identify(self, request):
@@ -213,14 +219,16 @@ class Security:
             else self.auth.identify(request)
         )
         request.state.role = role
+        mode = self.auth.mode
+        request.state.guest = is_guest(role, mode, cfg.public_read)
         try:
             if (
-                self.auth.mode == "local"
+                mode == "local"
                 and request.url.hostname not in ("127.0.0.1", "localhost", "::1", "testserver")
                 and not trusted
             ):
                 raise Problem("本地模式仅允许通过回环地址访问。", 403)
-            if not allowed(path, role, self.auth.mode, cfg.public_read):
+            if not allowed(path, role, mode, cfg.public_read):
                 if role == "anonymous":
                     raise Problem("请先登录管理员账户。", 401)
                 raise Problem("此操作需要管理员登录。", 403)

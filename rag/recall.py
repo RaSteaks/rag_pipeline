@@ -23,22 +23,54 @@ def phrase(text):
     return " ".join(w for w in terms(text) if w.isalnum())
 
 
-def keyword_hits(db, version, folder, match, limit):
+class SearchScope:
+    """Keep one folder selection through all recall, reranking and evidence passes."""
+
+    sql = "f.enabled=1 AND (NOT ? OR f.guest_access=1) AND (? IS NULL OR f.id=?)"
+
+    def __init__(self, db, folder, guest):
+        self.folder = folder
+        self.guest = guest
+        self.params = (guest, folder, folder)
+        # None is unrestricted by guest permissions. An empty tuple grants nothing.
+        self.guest_ids = self.visible_ids(db) if guest else None
+        self.key = (fingerprint(folder) if folder is not None else None, self.guest_ids)
+
+    def visible_ids(self, db):
+        rows = db.rows(f"SELECT f.id FROM folders f WHERE {self.sql} ORDER BY f.id", self.params)
+        return tuple(row["id"] for row in rows)
+
+    def vector_filter(self, db):
+        if self.guest:
+            return list(self.guest_ids)
+        if self.folder is not None:
+            return list(self.visible_ids(db))
+        folders = db.rows("SELECT id,enabled FROM folders")
+        enabled = [row["id"] for row in folders if row["enabled"]]
+        if (
+            not enabled
+            or len(enabled) != len(folders)
+            or db.one("SELECT 1 FROM documents WHERE folder_id IS NULL LIMIT 1")
+        ):
+            return enabled
+        return None
+
+
+def keyword_hits(db, version, scope, match, limit):
     if not match:
         return []
     return [
         row["chunk_id"]
         for row in db.rows(
-            """SELECT c.chunk_id FROM keywords JOIN chunks c ON c.rowid=keywords.rowid
+            f"""SELECT c.chunk_id FROM keywords JOIN chunks c ON c.rowid=keywords.rowid
                JOIN documents d ON d.doc_id=c.doc_id JOIN folders f ON f.id=d.folder_id
-               WHERE keywords MATCH ? AND c.version=? AND f.enabled=1
-               AND (? IS NULL OR f.id=?) ORDER BY rank LIMIT ?""",
-            (match, version, folder, folder, limit),
+               WHERE keywords MATCH ? AND c.version=? AND {scope.sql} ORDER BY rank LIMIT ?""",
+            (match, version, *scope.params, limit),
         )
     ]
 
 
-def label_hits(db, version, folder, match, limit, headings):
+def label_hits(db, version, scope, match, limit, headings):
     # One entry point per matching document or section. A title hit on a large
     # manual must not occupy the entire candidate pool with its first chapters.
     if headings:
@@ -55,15 +87,15 @@ def label_hits(db, version, folder, match, limit, headings):
             f"""SELECT (SELECT chunk_id FROM chunks WHERE version=? AND {target}
                      ORDER BY position LIMIT 1) chunk_id
                 FROM {source} JOIN folders f ON f.id=d.folder_id
-                WHERE {table} MATCH ? AND f.enabled=1 AND (? IS NULL OR f.id=?)
+                WHERE {table} MATCH ? AND {scope.sql}
                 ORDER BY rank LIMIT ?""",
-            (version, match, folder, folder, limit),
+            (version, match, *scope.params, limit),
         )
         if row["chunk_id"]
     ]
 
 
-def lexical(db, version, plan, folder, limit, timings):
+def lexical(db, version, plan, scope, limit, timings):
     start = time.monotonic()
     tokens = terms(plan.query)
     literals = sorted(identifiers(plan.query[:1024]))
@@ -75,13 +107,13 @@ def lexical(db, version, plan, folder, limit, timings):
     # Avoid running several full BM25 sorts for every frequent character in a
     # product code. Query ordered tokens first, then widen only on a miss.
     if phrases:
-        channels["phrase"] = keyword_hits(db, version, folder, expression(phrases), limit)
+        channels["phrase"] = keyword_hits(db, version, scope, expression(phrases), limit)
     if words:
-        channels["bm25"] = keyword_hits(db, version, folder, expression(words), limit)
+        channels["bm25"] = keyword_hits(db, version, scope, expression(words), limit)
     if pairs and pairs != phrases and len(channels["phrase"]) < limit:
-        channels["pairs"] = keyword_hits(db, version, folder, expression(pairs), limit)
+        channels["pairs"] = keyword_hits(db, version, scope, expression(pairs), limit)
     if not any(channels.values()) and expression(tokens) != expression(words):
-        channels["bm25"] = keyword_hits(db, version, folder, expression(tokens), limit)
+        channels["bm25"] = keyword_hits(db, version, scope, expression(tokens), limit)
     labels = [*words, *phrases]
     if not labels:
         labels.extend(tokens)
@@ -107,31 +139,17 @@ def lexical(db, version, plan, folder, limit, timings):
             ]
         query = expression(alternatives)
         if query:
-            channels[f"expand_{i}"] = keyword_hits(db, version, folder, query, limit)
+            channels[f"expand_{i}"] = keyword_hits(db, version, scope, query, limit)
             labels.extend(alternatives)
     match = expression(labels)
     if match:
-        channels["document"] = label_hits(db, version, folder, match, limit, False)
-        channels["heading"] = label_hits(db, version, folder, match, limit, True)
+        channels["document"] = label_hits(db, version, scope, match, limit, False)
+        channels["heading"] = label_hits(db, version, scope, match, limit, True)
     timings["lexical"] = elapsed(start)
     return channels
 
 
-def scope(db, folder):
-    if folder is not None:
-        return [folder] if db.one("SELECT 1 FROM folders WHERE id=? AND enabled", (folder,)) else []
-    folders = db.rows("SELECT id,enabled FROM folders")
-    enabled = [row["id"] for row in folders if row["enabled"]]
-    if (
-        not enabled
-        or len(enabled) != len(folders)
-        or db.one("SELECT 1 FROM documents WHERE folder_id IS NULL LIMIT 1")
-    ):
-        return enabled
-    return None
-
-
-def vectors(service, embed, version, plan, folders, limit, timings, epoch):
+def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope_key):
     from chromadb.errors import ChromaError
 
     runtime = service.models.inference
@@ -144,9 +162,8 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch):
         start = time.monotonic()
         queries = [plan.query, *plan.variants]
         prefix = service.settings.cfg.embedding.query_prefix
-        keys = [(embed, version, prefix, fingerprint(q)) for q in queries]
-        scope_key = tuple(folders) if folders is not None else None
-        candidate_key = ("vector", epoch, scope_key, tuple(keys), limit, size)
+        keys = [(embed, version, scope_key, prefix, fingerprint(q)) for q in queries]
+        candidate_key = ("vector", epoch, tuple(keys), limit, size)
         with runtime.candidates.gate(candidate_key):
             cached = runtime.candidates.get(candidate_key)
             if cached is not None:
@@ -205,14 +222,14 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch):
         return None
 
 
-def recall(service, plan, top_k, folder, timings):
+def recall(service, plan, top_k, scope, timings):
     db = service.db
     opts = service.settings.cfg.retrieval
     with db.lock:
         version = db.version()
         epoch = db.search_generation
         embed = service.models.use("embedding") if version != "keyword" else None
-        folders = scope(db, folder) if embed else None
+        folders = scope.vector_filter(db) if embed else None
     runtime = service.models.inference
     limit = max(top_k, opts.bm25_top_k)
 
@@ -222,7 +239,7 @@ def recall(service, plan, top_k, folder, timings):
             "lexical",
             epoch,
             version,
-            fingerprint(folder) if folder is not None else None,
+            scope.key,
             limit,
             fingerprint(plan.query),
             tuple(map(fingerprint, plan.variants)),
@@ -233,7 +250,7 @@ def recall(service, plan, top_k, folder, timings):
             if channel is not None:
                 timings["lexical_cache"] = elapsed(start)
                 return channel
-            channel = lexical(db, version, plan, folder, limit, timings)
+            channel = lexical(db, version, plan, scope, limit, timings)
             if sum(map(len, channel.values())) <= 1024:
                 runtime.candidates.put(key, channel)
             return channel
@@ -246,13 +263,13 @@ def recall(service, plan, top_k, folder, timings):
     # inference thread holds neither during network calls or Chroma reads.
     task = runtime.pool.submit(keywords)
     semantic = vectors(
-        service, embed, version, plan, folders, max(top_k, opts.vector_top_k), timings, epoch
+        service, embed, version, plan, folders, max(top_k, opts.vector_top_k), timings, epoch, scope.key
     )
     channels = task.result()
     return version, (semantic or {}) | channels, "keyword" if semantic is None else "hybrid"
 
 
-def candidates(db, version, channels, folder, *, evidence=False):
+def candidates(db, version, channels, scope, *, evidence=False):
     keys = list(dict.fromkeys(key for channel in channels.values() for key in channel))
     # For an IN list SQLite may prefer a scan of every row in a version.
     # Unary + disqualifies that index term, leaving the unique chunk ID seek.
@@ -268,18 +285,21 @@ def candidates(db, version, channels, folder, *, evidence=False):
                 FROM chunks c JOIN sections s ON s.section_id=c.section_id
                 JOIN documents d ON d.doc_id=c.doc_id JOIN folders f ON f.id=d.folder_id
                 LEFT JOIN books b ON b.book_id=d.book_id
-                WHERE f.enabled=1 AND +c.version=? AND (? IS NULL OR f.id=?) AND c.chunk_id IN ({marks})""",
-            [version, folder, folder, *batch],
+                WHERE +c.version=? AND {scope.sql} AND c.chunk_id IN ({marks})""",
+            [version, *scope.params, *batch],
         ):
             rows[row["chunk_id"]] = row
     return rows
 
 
-def check_publication(db, version, folder, ids):
+def check_publication(db, version, scope, ids):
     """Reject stale results if a long model call crossed a publication or removal."""
-    if not ids:
-        return
     with db.lock:
+        # Revocation during embedding can make even the candidate set empty.
+        if scope.guest and scope.visible_ids(db) != scope.guest_ids:
+            raise Problem("搜索期间文档或可见范围已改变，请重试。", 409)
+        if not ids:
+            return
         if version != db.version():
             raise Problem("搜索期间索引已切换，请重试。", 409)
         for start in range(0, len(ids), 500):
@@ -287,8 +307,8 @@ def check_publication(db, version, folder, ids):
             marks = ",".join("?" * len(batch))
             count = db.count(
                 "chunks c JOIN documents d ON c.doc_id=d.doc_id JOIN folders f ON d.folder_id=f.id",
-                f"f.enabled AND (? IS NULL OR f.id=?) AND +c.version=? AND c.chunk_id IN ({marks})",
-                [folder, folder, version, *batch],
+                f"{scope.sql} AND +c.version=? AND c.chunk_id IN ({marks})",
+                [*scope.params, version, *batch],
             )
             if count != len(batch):
                 raise Problem("搜索期间文档或可见范围已改变，请重试。", 409)

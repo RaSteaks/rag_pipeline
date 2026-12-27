@@ -39,7 +39,7 @@ CSP：`default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self';
 两种模式 `access.mode`：
 
 - `local`（默认）：只监听回环地址。阅读接口与 `/search` `/sync` `/status` `/stats` 可匿名使用（保持现状）。其余旧接口（`/config/*` `/logs` `/reload-config` `/shutdown`）改为需要管理员会话，或在下述范围内使用 Bearer token。
-- `public`：允许外网访问，监听 `0.0.0.0`。除 `/health`、登录、静态资源和页面外壳外都需要会话或 Bearer token。`access.public_read=true` 时阅读接口（library、`/api/v1/search`、`/api/v1/context`）可匿名，但不含原文件下载。不能依据来源是回环地址而放行，因为反向代理和内网穿透都表现为回环。未设置密码时拒绝启用 public，也拒绝以 public 启动。
+- `public`：允许外网访问，监听 `0.0.0.0`。除 `/health`、登录、静态资源和页面外壳外都需要会话或 Bearer token。`access.public_read=true` 时开启访客模式：未登录也能使用阅读接口（library、`/api/v1/search`、`/api/v1/context`），但只限对访客开放的文件夹，也不能下载原文件。不能依据来源是回环地址而放行，因为反向代理和内网穿透都表现为回环。未设置密码时拒绝启用 public，也拒绝以 public 启动。
 
 身份：
 
@@ -53,11 +53,21 @@ CSP：`default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self';
 
 ```
 GET  /api/v1/auth/session   -> {authenticated, role:"admin"|"api"|"anonymous", username|null,
-                               setup_required, can_read, access_mode}
+                               setup_required, can_read, guest, access_mode}
 POST /api/v1/auth/login     {username,password}               -> session 对象
 POST /api/v1/auth/setup     {setup_code,username,password}    -> session 对象（密码至少 10 位）
 POST /api/v1/auth/logout
 ```
+
+### 访客模式
+
+访客是 `public` 模式下、`access.public_read=true` 时没有登录也没有令牌的请求，`session.guest` 为 true。其他情况 `guest` 为 false。`local` 模式的匿名访问就是本机使用者，范围不变。管理员和接口令牌不受限制。
+
+- 文件夹新增 `guest_access`（配置项 `knowledge_sources[].guest_access`，默认 `false`）。访客只能看到和搜索 `enabled` 且 `guest_access` 都为 true 的文件夹。升级后的旧配置没有此项，一律视为不开放，需要管理员逐个选择。
+- 范围由服务端决定，请求参数不能扩大。未开放的文件夹、书、文档、章节、图片和原页，对访客的响应与不存在时完全一致：详情类 404，列表和搜索为空结果，不返回“无权查看”。
+- 目录、数量、`total`、`totals`、网状图节点与 `links`、相关章节、搜索各召回通道、上下文的相邻切片、父章节、链接和实体关系，都只在开放范围内计算或返回。正文中指向未开放文档的链接按“找不到目标”处理。
+- 访客的 `debug` 不生效，不返回 `diagnostics`。
+- 修改 `guest_access` 立即生效，已打开的会话和检索缓存不得继续返回旧范围。只改此项不触发扫描、重新解析或重建索引。
 
 ## 5. 阅读接口
 
@@ -275,11 +285,11 @@ LegacyIndexes = {checked_at:number|null,items:[{kind:"chroma"|"bm25"|"manifest",
 
 ### 文件夹
 ```
-Folder = {id,name,path,enabled,recursive,auto_index,weight,file_types:[],book_mode:"auto"|"book"|"files",
+Folder = {id,name,path,enabled,guest_access,recursive,auto_index,weight,file_types:[],book_mode:"auto"|"book"|"files",
           status:"ok"|"offline"|"scanning",documents,failed,deleted,last_scan_at|null,
           books:[{book_id,title,whole_folder,relative_path,source|null,chapters,failed,skipped}]}
 GET /folders -> {items:[Folder],total}
-POST /folders {name?,path,enabled=true,recursive=true,auto_index=true,weight=1,file_types?,book_mode?} -> Folder + {job_id:string|null}
+POST /folders {name?,path,enabled=true,guest_access=false,recursive=true,auto_index=true,weight=1,file_types?,book_mode?} -> Folder + {job_id:string|null}
 PATCH /folders/{id} -> Folder + {job_id:string|null}
 POST /scan -> job（检查全部已启用的文件夹）
 DELETE /folders/{id} -> {"status":"ok"}   POST /folders/{id}/scan -> job
@@ -294,6 +304,7 @@ PATCH /books/{book_id} {title|null} -> Book        POST /books/{book_id}/reparse
 - `Folder.documents` 仍然数全部文件，包含书的章节。`books[].skipped` 是书的目录里没有收录的文件数。
 - 移除文件夹后，文件夹和其中的文档立即从知识库和搜索结果中消失，原文件不受影响，可马上重新添加同一目录。后台分批清理索引，不创建任务。服务中断后会在下次启动时继续清理。清理期间，`/overview`、`/indexes` 和 `/stats` 的切片数会逐步减少。
 - `GET /files` 不带 `status` 时把一本书合成一条：`{kind:"book",book_id,title,folder,relative_path,status,chapters,failed,chunks,updated_at}`，其余条目为 `kind:"document"`。带 `?book={book_id}` 时按目录顺序返回这本书的全部文件。带 `status` 时始终逐个文件返回。逐个返回的文件都带 `book:{book_id,title}|null`。
+- 失败文件重试入队时立即变为 `queued` 并清除旧错误。同一文件已有相同处理任务在等待或执行时，重复提交返回原 `job_id`。重试成功后文件变为 `ready`，再次失败或取消时回到 `failed`，显示本次原因。任务历史保留每次实际执行的结果。
 - `PATCH /books/{book_id}` 修改书名，`null` 恢复为自动识别的名字。书名属于切片前缀，修改后重新处理这本书。
 - 整个文件夹是一本有目录文件的书时，`GET /uploads` 中它的 `writable` 为 false，`reason` 说明要把文件直接放进书的目录；也不作为推荐的文件夹。
 - 不允许重复添加同一目录，也不允许互相嵌套（409，说明冲突的文件夹）。
@@ -365,12 +376,13 @@ POST /service/restart     POST /service/shutdown {force=false}
 
 ### 设置、账户、日志、历史
 ```
-GET/PATCH /settings -> {access:{mode,public_read,trusted_proxies:[]},port,deleted_retention_days,
+GET/PATCH /settings -> {access:{mode,public_read,guest_folders:[folder_id],trusted_proxies:[]},port,deleted_retention_days,
                         download_proxy:"auto"|"system"|"tun",
                         retrieval:{vector_top_k,bm25_top_k,rrf_top_k,final_top_k,max_chunks_per_doc,
                                    rrf_k,max_expansions,diversity,aliases},
                         restart_required}
                       启用 public 或 public_read 时 PATCH 需带 password
+                      access.guest_folders 是对访客开放的完整名单，省略则不变，与其他设置一次写入；含不存在的 ID 时 422，整体不保存
 GET  /config -> {yaml_text,path,version}
 PUT  /config {yaml_text,version} -> {yaml_text,path,version,job_id:string|null}
                       PUT 带回读取时的 version。期间配置有其他改动或磁盘文件有未重载的编辑，返回 409 并保留磁盘文件

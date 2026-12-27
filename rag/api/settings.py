@@ -13,6 +13,7 @@ BASE = "/api/v1/manager"
 class AccessPatch(BaseModel):
     mode: Literal["local", "public"] | None = None
     public_read: bool | None = None
+    guest_folders: list[str] | None = None
     trusted_proxies: list[str] | None = None
 
 
@@ -54,9 +55,14 @@ def router(s):
 
     @api.get(BASE + "/settings")
     def read():
-        cfg = settings.cfg
+        with s.watch.edit, settings.lock:
+            cfg = settings.cfg
+            access = cfg.access.model_dump(include={"mode", "public_read", "trusted_proxies"})
+            access["guest_folders"] = [
+                row["id"] for row in db.rows("SELECT id FROM folders WHERE guest_access ORDER BY name")
+            ]
         return {
-            "access": cfg.access.model_dump(include={"mode", "public_read", "trusted_proxies"}),
+            "access": access,
             "port": cfg.server.port,
             "download_proxy": cfg.download_proxy,
             "deleted_retention_days": cfg.deleted_retention_days,
@@ -68,8 +74,14 @@ def router(s):
 
     @api.patch(BASE + "/settings")
     def patch(body: SettingsPatch, request: Request):
-        with settings.lock:
+        with s.watch.edit, settings.lock:
             cfg = settings.cfg
+            selected = body.access.guest_folders
+            if selected is not None:
+                ids = {row["path"]: row["id"] for row in db.rows("SELECT id,path FROM folders")}
+                selected = set(selected)
+                if selected.difference(ids.values()):
+                    raise Problem("所选文件夹不存在，请刷新后重试。")
             if (
                 body.access.mode == "public"
                 and cfg.access.mode != "public"
@@ -78,15 +90,31 @@ def router(s):
             ):
                 s.auth.verify(request, body.password)
             supplied = body.retrieval.model_dump(exclude_unset=True)
-            settings.save(
-                access=cfg.access.model_dump() | body.access.model_dump(exclude_none=True),
-                server=cfg.server.model_dump() | {"port": body.port or cfg.server.port},
-                download_proxy=body.download_proxy or cfg.download_proxy,
-                deleted_retention_days=body.deleted_retention_days or cfg.deleted_retention_days,
-                retrieval=cfg.retrieval.model_dump()
+            changes = {
+                "access": cfg.access.model_dump()
+                | body.access.model_dump(exclude_none=True, exclude={"guest_folders"}),
+                "server": cfg.server.model_dump() | {"port": body.port or cfg.server.port},
+                "download_proxy": body.download_proxy or cfg.download_proxy,
+                "deleted_retention_days": body.deleted_retention_days or cfg.deleted_retention_days,
+                "retrieval": cfg.retrieval.model_dump()
                 | {k: v for k, v in supplied.items() if k in Retrieval.model_fields},
-            )
-        return read()
+            }
+            if selected is None:
+                settings.save(**changes)
+            else:
+                sources = [
+                    source.model_copy(update={"guest_access": ids[source.path] in selected})
+                    for source in cfg.knowledge_sources
+                ]
+                # Hold publication until the single YAML write succeeds. A rejected
+                # save rolls back the entire list, including any revocations.
+                with db.transaction() as conn:
+                    conn.executemany(
+                        "UPDATE folders SET guest_access=? WHERE path=? AND guest_access<>?",
+                        [(f.guest_access, f.path, f.guest_access) for f in sources],
+                    )
+                    settings.save(**changes, knowledge_sources=sources)
+            return read()
 
     @api.get(BASE + "/config")
     def config():

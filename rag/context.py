@@ -10,15 +10,23 @@ from urllib.parse import quote
 from . import entities, markdown_links
 from .book_views import reference
 from .queries import clean, contains, identifiers, normalize, units
-from .recall import candidates, check_publication, elapsed, expression, keyword_hits, phrase
+from .recall import (
+    SearchScope,
+    candidates,
+    check_publication,
+    elapsed,
+    expression,
+    keyword_hits,
+    phrase,
+)
 from .retrieval import finish, highlighter, retrieve
 
 
-def visible(db, hits, folder, ids):
-    return candidates(db, hits.version, {"evidence": ids}, folder, evidence=True)
+def visible(db, hits, scope, ids):
+    return candidates(db, hits.version, {"evidence": ids}, scope, evidence=True)
 
 
-def surroundings(db, hits, folder, seeds, radius, parents):
+def surroundings(db, hits, scope, seeds, radius, parents):
     """Never cross section boundaries implicitly, including adjacent book chapters."""
     if not seeds or not (radius or parents):
         return []
@@ -44,11 +52,11 @@ def surroundings(db, hits, folder, seeds, radius, parents):
                 [hits.version, *keys],
             )
             related.update((r["chunk_id"], "parent") for r in rows if r["chunk_id"])
-    rows = visible(db, hits, folder, related)
+    rows = visible(db, hits, scope, related)
     return [rows[k] | {"kind": kind} for k, kind in related.items() if k in rows]
 
 
-def linked_chunks(db, hits, folder, row):
+def linked_chunks(db, hits, scope, row):
     """Follow only local Markdown links with a published, visible target."""
     if row["format"] != "md":
         return
@@ -69,15 +77,15 @@ def linked_chunks(db, hits, folder, row):
                     (
                         d
                         for p in markdown_links.locations(doc, path)
-                        if (d := markdown_links.document_at(db, doc, p))
+                        if (d := markdown_links.document_at(db, doc, p, guest=scope.guest))
                     ),
                     None,
                 )
                 if not target or target["doc_id"] == row["doc_id"]:
                     continue
                 key = target["doc_id"]
-                if folder is not None and not db.one(
-                    "SELECT 1 FROM documents WHERE doc_id=? AND folder_id=?", (key, folder)
+                if scope.folder is not None and not db.one(
+                    "SELECT 1 FROM documents WHERE doc_id=? AND folder_id=?", (key, scope.folder)
                 ):
                     continue
                 section = markdown_links.anchors(db, key).get(anchor.casefold()) if anchor else None
@@ -90,12 +98,12 @@ def linked_chunks(db, hits, folder, row):
                     yield match["chunk_id"]
 
 
-def associations(db, hits, folder, seeds, dictionary):
+def associations(db, hits, scope, seeds, dictionary):
     # One hop only. Relationships are extracted from the actual evidence, never
     # inferred from the geometry of the home page or sent to another model.
     links, bridges = {}, {}
     for row in seeds[:4]:
-        for i, key in enumerate(linked_chunks(db, hits, folder, row)):
+        for i, key in enumerate(linked_chunks(db, hits, scope, row)):
             links.setdefault(key, row["chunk_id"])
             if i == 1:
                 break
@@ -106,13 +114,13 @@ def associations(db, hits, folder, seeds, dictionary):
             ):
                 bridges.setdefault(edge["object"], row)
     result = []
-    linked = visible(db, hits, folder, links)
+    linked = visible(db, hits, scope, links)
     for key, source in links.items():
         if key in linked:
             result.append(linked[key] | {"kind": "link", "via": source})
     for term, row in list(bridges.items())[:4]:
-        ids = keyword_hits(db, hits.version, folder, expression([phrase(term), *identifiers(term)]), 12)
-        found = visible(db, hits, folder, ids)
+        ids = keyword_hits(db, hits.version, scope, expression([phrase(term), *identifiers(term)]), 12)
+        found = visible(db, hits, scope, ids)
         for key in ids:
             item = found.get(key)
             if item and item["doc_id"] != row["doc_id"] and contains(normalize(item["text"]), term):
@@ -289,9 +297,10 @@ def sufficiency(plan, evidence):
     return ("partial" if missing else "sufficient"), list(dict.fromkeys(missing))
 
 
-def build_context(service, body):
+def build_context(service, body, *, guest=False):
     started = time.monotonic()
-    hits = retrieve(service, body.query, body.top_k, body.folder_id)
+    scope = SearchScope(service.db, body.folder_id, guest)
+    hits = retrieve(service, body.query, body.top_k, scope)
     start = time.monotonic()
     db = service.db
     plan = hits.plan
@@ -304,14 +313,14 @@ def build_context(service, body):
         keys = [r["chunk_id"] for r in hits.rows if r["matches"]]
     else:
         keys = [r["chunk_id"] for r in hits.rows if r["coverage"] >= 0.25 or r["full_phrase"]]
-    found = visible(db, hits, body.folder_id, keys)
+    found = visible(db, hits, scope, keys)
     seeds = [found[k] | {"kind": "hit"} for k in keys if k in found and compatible(plan, found[k])]
-    related = associations(db, hits, body.folder_id, seeds, dictionary) if body.follow_links else []
-    extra = surroundings(db, hits, body.folder_id, seeds, body.neighbors, body.include_parent)
+    related = associations(db, hits, scope, seeds, dictionary) if body.follow_links else []
+    extra = surroundings(db, hits, scope, seeds, body.neighbors, body.include_parent)
     groups, truncated = pack(plan, seeds + related + extra, body.max_tokens)
     evidence = [citation(g, i, dictionary) for i, g in enumerate(groups, 1)]
     status, missing = sufficiency(plan, evidence)
-    check_publication(db, hits.version, body.folder_id, [k for e in evidence for k in e["chunk_ids"]])
+    check_publication(db, hits.version, scope, [k for e in evidence for k in e["chunk_ids"]])
     context = render_context(evidence, body.max_tokens)
     hits.timings["context"] = elapsed(start)
     result = {
@@ -334,6 +343,6 @@ def build_context(service, body):
         },
         "latency_ms": finish(service, hits, started, True),
     }
-    if body.debug:
+    if body.debug and not guest:
         result["diagnostics"] = hits.diagnostics()
     return result

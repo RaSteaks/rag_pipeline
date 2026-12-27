@@ -9,7 +9,7 @@ from pathlib import Path
 from .book_views import reference
 from .queries import COMMON, Plan, plan_query, terms
 from .ranking import fuse, rerank, select, shortlist
-from .recall import candidates, check_publication, elapsed, recall
+from .recall import SearchScope, candidates, check_publication, elapsed, recall
 
 # Remove real markup only. vector<int> and <name> are content.
 MARKUP = re.compile(
@@ -102,7 +102,7 @@ class Hits:
         }
 
 
-def retrieve(service, query, top_k, folder):
+def retrieve(service, query, top_k, scope: SearchScope):
     db = service.db
     opts = service.settings.cfg.retrieval
     start = time.monotonic()
@@ -111,8 +111,8 @@ def retrieve(service, query, top_k, folder):
     start = time.monotonic()
     limit = top_k
     for attempt in range(3):
-        version, channels, mode = recall(service, plan, limit, folder, timings)
-        rows = candidates(db, version, channels, folder)
+        version, channels, mode = recall(service, plan, limit, scope, timings)
+        rows = candidates(db, version, channels, scope)
         available = Counter(r["doc_id"] for r in rows.values())
         capacity = sum(min(n, opts.max_chunks_per_doc) for n in available.values())
         # A long manual can occupy every slot in both channels. Refill only
@@ -139,14 +139,14 @@ def retrieve(service, query, top_k, folder):
     ranked = shortlist(ranked, rows, max(opts.rrf_top_k, top_k), opts.max_chunks_per_doc)
     timings["fusion"] = elapsed(start)
     if service.models.use("reranker"):
-        check_publication(db, version, folder, ranked)
-    rerank_scores, warning = rerank(service, plan, ranked, rows, top_k, timings)
+        check_publication(db, version, scope, ranked)
+    rerank_scores, warning = rerank(service, plan, ranked, rows, top_k, timings, scope)
     notice = "向量模型尚未就绪，已使用关键词检索。" if mode == "keyword" else None
     if warning:
         notice = (notice or "") + warning
     start = time.monotonic()
     selected = select(ranked, rows, plan, top_k, opts)
-    check_publication(db, version, folder, selected)
+    check_publication(db, version, scope, selected)
     vector_ids = {
         key
         for channel, ids in channels.items()
@@ -179,9 +179,10 @@ def finish(service, hits, started, record):
     return duration
 
 
-def search(service, query, top_k, folder=None, legacy=False, record=True, debug=False):
+def search(service, query, top_k, folder=None, legacy=False, record=True, debug=False, *, guest=False):
     started = time.monotonic()
-    hits = retrieve(service, query, top_k, folder)
+    scope = SearchScope(service.db, folder, guest)
+    hits = retrieve(service, query, top_k, scope)
     if legacy:
         totals = chunk_totals(
             service.db, hits.version, list(dict.fromkeys(r["doc_id"] for r in hits.rows))
@@ -249,6 +250,6 @@ def search(service, query, top_k, folder=None, legacy=False, record=True, debug=
         "reranked": hits.reranked,
         "notice": hits.notice,
     }
-    if debug:
+    if debug and not guest:
         result["diagnostics"] = hits.diagnostics()
     return result

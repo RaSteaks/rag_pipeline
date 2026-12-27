@@ -5,7 +5,7 @@ import { heading, panel, action, post, confirm, passwordField, follow } from "./
 const MASK_NOTE = "密钥显示为 ********，保持不变即可保留原值。";
 
 export default async function settings(ctx) {
-  const [s, pdf, token] = await Promise.all([ctx.get("/manager/settings"), ctx.get("/manager/pdf"), ctx.get("/manager/api-token")]);
+  const [s, pdf, token, { items: folders }] = await Promise.all([ctx.get("/manager/settings"), ctx.get("/manager/pdf"), ctx.get("/manager/api-token"), ctx.get("/manager/folders?limit=500")]);
   if (!ctx.current()) return;
   const restart = h("div", { class: "notice warn", hidden: !s.restart_required }, "有设置需要重启后生效。 ",
     action("重启服务", () => post("/service/restart"), { success: "服务正在重启" }));
@@ -24,20 +24,31 @@ export default async function settings(ctx) {
   };
 
   const r = s.retrieval;
+  const open = new Set(s.access.guest_folders);
+  const folderName = (f) => f.books.find((b) => b.whole_folder)?.title || f.name;
+  const guests = h("fieldset", { class: "guests", hidden: !s.access.public_read }, h("legend", {}, "对访客开放的文件夹"),
+    folders.length ? h("div", { class: "types" }, folders.map((f) => h("label", {},
+      h("input", { type: "checkbox", name: "guest_folders", value: f.id, checked: open.has(f.id) }), folderName(f), !f.enabled && "（已停用）")))
+      : h("p", { class: "meta" }, "还没有文件夹。"),
+    h("span", { class: "hint" }, "没有勾选的文件夹不会出现在访客的目录、搜索结果和首页图中。"));
+  const guestMode = check("public_read", "访客模式", s.access.public_read, "允许外部访问时，没有登录的人可以阅读和搜索你开放的文件夹，不能下载原文件，也不能进入管理页面。");
+  guestMode.addEventListener("change", (e) => { guests.hidden = !e.target.checked; });
   const access = saveForm([
     h("div", { class: "options" },
       h("label", { class: "option" }, h("input", { type: "radio", name: "mode", value: "local", checked: s.access.mode === "local" }),
         h("span", {}, h("strong", {}, "仅本机"), h("span", { class: "hint" }, "只有运行服务的电脑可以打开。"))),
       h("label", { class: "option" }, h("input", { type: "radio", name: "mode", value: "public", checked: s.access.mode === "public" }),
-        h("span", {}, h("strong", {}, "允许外部访问"), h("span", { class: "hint" }, "局域网和外网都可以打开。除非开放匿名阅读，否则都需要登录。从外网访问时，请通过 HTTPS 反向代理或隧道连接，否则密码会以明文传输。")))),
-    check("public_read", "外部访问时允许匿名阅读和搜索", s.access.public_read, "任何拿到地址的人都能看到知识库内容。管理页面仍需登录。"),
+        h("span", {}, h("strong", {}, "允许外部访问"), h("span", { class: "hint" }, "局域网和外网都可以打开。除非开启访客模式，否则都需要登录。从外网访问时，请通过 HTTPS 反向代理或隧道连接，否则密码会以明文传输。")))),
+    guestMode, guests,
     field("可信代理地址", h("input", { name: "trusted_proxies", value: s.access.trusted_proxies.join(", "), placeholder: "例如 127.0.0.1" }), "使用反向代理时填写它的 IP，多个用逗号分隔。"),
   ], async (d) => {
-    const next = { mode: d.get("mode"), public_read: d.has("public_read"), trusted_proxies: d.get("trusted_proxies").split(/[,，\s]+/).filter(Boolean) };
+    const next = { mode: d.get("mode"), public_read: d.has("public_read"), guest_folders: d.getAll("guest_folders"), trusted_proxies: d.get("trusted_proxies").split(/[,，\s]+/).filter(Boolean) };
     const opening = (next.mode === "public" && s.access.mode !== "public") || (next.public_read && !s.access.public_read);
     if (!opening) return patch({ access: next });
+    const names = folders.filter((f) => next.guest_folders.includes(f.id)).map((f) => `“${folderName(f)}”`);
+    const scope = names.length ? `任何能连上这台服务的人，不登录就能阅读和搜索${names.join("、")}。` : "还没有勾选文件夹，访客暂时看不到任何内容。";
     return dialog({ title: "确认开放访问", submitText: "确认开放",
-      body: [h("p", {}, next.public_read ? "知识库内容将对任何能连上这台服务的人开放。" : "其他设备将可以打开这台服务的登录页。"), passwordField()],
+      body: [h("p", {}, next.public_read ? scope : "其他设备将可以打开这台服务的登录页。"), passwordField()],
       submit: (f) => patch({ access: next, password: f.get("password") }) });
   });
 

@@ -37,6 +37,16 @@ def present(row):
     return row
 
 
+def active_ingests(db):
+    active = {}
+    for row in db.rows(
+        "SELECT job_id,payload FROM jobs WHERE kind='ingest' AND state IN ('queued','running')"
+    ):
+        payload = json.loads(row["payload"])
+        active[payload["id"]] = (row["job_id"], payload)
+    return active
+
+
 class Jobs:
     def __init__(self, db, dispatch):
         self.db = db
@@ -75,9 +85,16 @@ class Jobs:
     def submit(self, kind, title, *, prepare=None, **kwargs):
         job = Progress(self.db, uid())
         with self.lock:
+            if kind == "ingest" and prepare is None:
+                current = active_ingests(self.db).get(kwargs["id"])
+                if current:
+                    job_id, payload = current
+                    if payload != kwargs or self.live[job_id].stop.is_set():
+                        raise Problem("正在处理该文件，请稍后重试。", 409)
+                    return {"job_id": job_id}
             if len(self.live) >= 64:
                 raise Problem("任务过多，请稍后再试。", 503)
-            # An upload must reserve queue capacity and publish its document and job together.
+            # Publish the document and job together, even when a scan delays the worker.
             with self.db.transaction() as db:
                 db.execute(
                     "INSERT INTO jobs(job_id,kind,title,state,created_at,payload) VALUES(?,?,?,'queued',?,?)",
@@ -85,6 +102,12 @@ class Jobs:
                 )
                 if prepare:
                     prepare(db)
+                elif kind == "ingest":
+                    db.execute(
+                        """UPDATE documents SET status='queued',error=NULL,updated_at=?,retry_at=0
+                           WHERE doc_id=? AND status='failed' AND folder_id IS NOT NULL""",
+                        (time.time(), kwargs["id"]),
+                    )
                 # The worker's first write waits for this transaction. If the
                 # pool rejects the job, roll back the upload and its row too.
                 try:
@@ -123,10 +146,19 @@ class Jobs:
                 + (error or {"succeeded": "完成", "cancelled": "已取消"}.get(state, "失败")),
                 "ERROR" if error else "INFO",
             )
-            self.db.write(
-                "UPDATE jobs SET state=?,error=?,result=?,finished_at=? WHERE job_id=?",
-                (state, error, result, time.time(), job.id),
-            )
+            with self.db.transaction() as db:
+                if kind == "ingest" and state != "succeeded":
+                    # Cancellation and errors before parsing bypass Index.fail.
+                    # Only recover retries, leaving new uploads and published results alone.
+                    db.execute(
+                        """UPDATE documents SET status='failed',error=?,updated_at=?
+                           WHERE doc_id=? AND status='queued' AND retries>0""",
+                        (error or "本次重试已取消。", time.time(), kwargs["id"]),
+                    )
+                db.execute(
+                    "UPDATE jobs SET state=?,error=?,result=?,finished_at=? WHERE job_id=?",
+                    (state, error, result, time.time(), job.id),
+                )
             with self.lock:
                 self.live.pop(job.id, None)
 

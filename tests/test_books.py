@@ -331,6 +331,7 @@ def test_upgrade_and_restart_preserve_ids(settings, books):
         """)
     db = Catalog(settings.data)
     assert db.one("SELECT book_mode FROM folders")["book_mode"] == "auto"
+    assert db.one("SELECT guest_access FROM folders")["guest_access"] == 0
     assert db.one("SELECT doc_id,revision,slot,prefix,book_id FROM documents") == {
         "doc_id": "doc",
         "revision": "rev",

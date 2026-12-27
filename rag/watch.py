@@ -13,18 +13,19 @@ from . import book_views, books, legacy_indexes
 from .catalog import encode, uid
 from .config import TYPES, Folder, Problem, real
 from .indexing import change_time, signature
-from .jobs import Cancelled, Progress
+from .jobs import Cancelled, Progress, active_ingests
 from .parsing import content_hash
 
 
 def folder_dict(row):
     row["file_types"] = json.loads(row["file_types"])
-    for field in ("enabled", "recursive", "auto_index"):
+    for field in ("enabled", "guest_access", "recursive", "auto_index"):
         row[field] = bool(row[field])
     return row
 
 
 def scope(folder):
+    # Reader permissions change visibility, never the set of files to index.
     return (
         folder["enabled"],
         folder["auto_index"],
@@ -80,8 +81,9 @@ class Watcher:
                     self.db.write("UPDATE OR IGNORE folders SET path=? WHERE id=?", (path, row["id"]))
             for source in sources:
                 self.db.write(
-                    """INSERT INTO folders(id,path,name,enabled,recursive,auto_index,weight,file_types,book_mode)
-                  VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
+                    """INSERT INTO folders(id,path,name,enabled,guest_access,recursive,auto_index,weight,file_types,book_mode)
+                  VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET name=excluded.name,
+                  enabled=excluded.enabled,guest_access=excluded.guest_access,
                   recursive=excluded.recursive,auto_index=excluded.auto_index,weight=excluded.weight,
                   file_types=excluded.file_types,book_mode=excluded.book_mode""",
                     (
@@ -89,6 +91,7 @@ class Watcher:
                         source.path,
                         source.name,
                         source.enabled,
+                        source.guest_access,
                         source.recursive,
                         source.auto_index,
                         source.weight,
@@ -136,7 +139,11 @@ class Watcher:
                         excluded.append(doc["doc_id"])
             if excluded:
                 self.index.purge(excluded)
-            if not notify or cfg.watchdog != self.configured.watchdog:
+            if (
+                self.configured is None
+                or cfg.watchdog != self.configured.watchdog
+                or (not notify and changed)
+            ):
                 self.request_scan()
             elif reenabled and self.db.active():
                 # A rebuild may have skipped disabled folders. Restore vectors for
@@ -211,12 +218,14 @@ class Watcher:
             folder = next(f for f in self.folders() if f["path"] == path)
             return folder | {"job_id": job_id}
 
-    def document(self, id):
+    def document(self, id, *, guest=None):
+        # Internal callers also work with disabled folders. Reader requests
+        # always supply their identity so a hidden ID behaves like a missing ID.
         return self.db.one(
             """SELECT d.*,f.path root,b.title book_title FROM documents d JOIN folders f ON d.folder_id=f.id
                      LEFT JOIN books b ON d.book_id=b.book_id
-                     WHERE d.doc_id=?""",
-            (id,),
+                     WHERE d.doc_id=? AND (? IS NULL OR (f.enabled AND (NOT ? OR f.guest_access)))""",
+            (id, guest, guest),
             True,
         )
 
@@ -477,12 +486,7 @@ class Watcher:
         # A save can finish during the walk. Its job owns the row until it has
         # passed the scan lock, even when the snapshot predates the new file.
         with self.db.lock:
-            claimed = {
-                json.loads(r["payload"])["id"]
-                for r in self.db.rows(
-                    "SELECT payload FROM jobs WHERE kind='ingest' AND state IN ('queued','running')"
-                )
-            }
+            claimed = active_ingests(self.db)
             known = {
                 r["relative_path"]: r
                 for r in self.db.rows("SELECT * FROM documents WHERE folder_id=?", (id,))

@@ -131,6 +131,8 @@ td a.hint { font-weight: 400; }
 .fs-list button:disabled { color: var(--ink-2); cursor: default; }
 .types { display: flex; flex-wrap: wrap; gap: 0.35rem 1.1rem; margin-top: 0.4rem; }
 .types label { display: inline-flex; gap: 0.35rem; align-items: center; }
+.guests { margin-left: 1.5rem; }
+.guests .hint { margin-top: 0.5rem; }
 textarea { width: 100%; resize: vertical; }
 textarea.code { font-size: 0.8125rem; line-height: 1.55; white-space: pre; }
 

@@ -66,6 +66,7 @@ class PatchFolder(BaseModel):
     name: str | None = None
     path: str | None = None
     enabled: bool | None = None
+    guest_access: bool | None = None
     recursive: bool | None = None
     auto_index: bool | None = None
     weight: float | None = None

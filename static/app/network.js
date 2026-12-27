@@ -1,6 +1,6 @@
 import { api, query } from "./api.js";
 import { h, $, put, icon, num, pages, purgeText, empty, toast } from "./dom.js";
-import { store } from "./prefs.js";
+import { recents, store } from "./prefs.js";
 import { createGraph } from "./graph.js";
 import { contents, spots, STATE } from "./books.js";
 import { heading, plain } from "./markdown.js";
@@ -165,7 +165,7 @@ function mount(ctx, summary, first) {
         : [h("span", {}, [counts(data.books.length, data.total), shelves > 0 && `${num(shelves)} 个文件夹`].filter(Boolean).join("，")),
           data.total > data.documents.length && h("span", {}, `图中是最近更新的 ${num(data.documents.length)} 份`)]);
     const seen = new Set();
-    const last = (store("kb.recent") || []).map((r) => ({ ...r, at: locate(r.doc) })).filter((r) => {
+    const last = recents().map((r) => ({ ...r, at: locate(r.doc) })).filter((r) => {
       const key = r.at?.book?.book_id || r.doc; // 一本书只留最近读的一章
       if (!r.at || (folder && r.at.folder !== folder.id) || (book && r.at.book !== book) || seen.has(key)) return false;
       return seen.add(key);
@@ -555,7 +555,7 @@ function createSheet({ close, url, part, page, bookOf }) {
           return;
         }
         // 没有指定章节时，回到上次读到的地方
-        const last = (store("kb.recent") || []).find((r) => r.doc === docId)?.section;
+        const last = recents().find((r) => r.doc === docId)?.section;
         const node = tree.nodes.get(sectionId) || tree.nodes.get(last) || tree.nodes.get(doc.outline[0].section_id);
         if (!book) {
           const line = [node, ...parents(tree, node)];
@@ -584,9 +584,8 @@ function createSheet({ close, url, part, page, bookOf }) {
       } catch (e) {
         if (e.name === "AbortError" || !ctx.current()) return;
         if (!cached) put(title, "没有打开");
-        put(article, empty(e.status === 404 ? "找不到这份文档" : "内容没有加载出来",
-          e.status === 404 ? "它可能已被清理，或者链接有误。" : e.message,
-          e.status !== 404 && h("button", { class: "btn", onclick: () => ctx.go(location.pathname + location.search) }, "重试")));
+        put(article, e.status === 404 ? ctx.missing() : empty("内容没有加载出来", e.message,
+          h("button", { class: "btn", onclick: () => ctx.go(location.pathname + location.search) }, "重试")));
         if (opening) body.focus({ preventScroll: true });
       } finally {
         if (ctx.current()) article.removeAttribute("aria-busy");

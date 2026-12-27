@@ -32,7 +32,9 @@ function render(session) {
     }), setup && "至少 10 位"),
     setup && field("再输入一次密码", h("input", { name: "repeat", type: "password", required: true, autocomplete: "new-password" })),
     error, button,
-    session.can_read && h("a", { href: "/", class: "back" }, "返回知识库"));
+    session.guest
+      ? h("a", { href: "/", class: "btn" }, "以访客身份浏览")
+      : session.can_read && h("a", { href: "/", class: "back" }, "返回知识库"));
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();

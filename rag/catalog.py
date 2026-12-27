@@ -19,7 +19,8 @@ PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS folders(
  id TEXT PRIMARY KEY,path TEXT UNIQUE,name TEXT,enabled INTEGER,recursive INTEGER,auto_index INTEGER,
- weight REAL,file_types TEXT,status TEXT DEFAULT 'ok',last_scan_at REAL,book_mode TEXT DEFAULT 'auto');
+ weight REAL,file_types TEXT,status TEXT DEFAULT 'ok',last_scan_at REAL,book_mode TEXT DEFAULT 'auto',
+ guest_access INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS books(
  book_id TEXT PRIMARY KEY,folder_id TEXT REFERENCES folders ON DELETE CASCADE,relative_path TEXT,
  source TEXT,title TEXT,auto_title TEXT,custom_title TEXT,layout TEXT,skipped INTEGER,
@@ -95,10 +96,11 @@ class Catalog:
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         # CREATE TABLE IF NOT EXISTS leaves the tables of an earlier build as they were.
-        if not any(
-            row["name"] == "book_mode" for row in self.conn.execute("PRAGMA table_info(folders)")
-        ):
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(folders)")}
+        if "book_mode" not in columns:
             self.conn.execute("ALTER TABLE folders ADD COLUMN book_mode TEXT DEFAULT 'auto'")
+        if "guest_access" not in columns:
+            self.conn.execute("ALTER TABLE folders ADD COLUMN guest_access INTEGER NOT NULL DEFAULT 0")
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(documents)")}
         for name, kind in (
             ("changed", "INTEGER"),
@@ -126,7 +128,7 @@ class Catalog:
             ("chunks", ("INSERT", "DELETE", "UPDATE OF revision")),
             ("documents", ("UPDATE OF folder_id,title,relative_path,book_id",)),
             ("books", ("UPDATE OF title",)),
-            ("folders", ("INSERT", "DELETE", "UPDATE OF enabled")),
+            ("folders", ("INSERT", "DELETE", "UPDATE OF enabled,guest_access")),
         ):
             for event in events:
                 name = f"changed_{table}_{event.split()[0]}"
@@ -153,6 +155,12 @@ class Catalog:
         self.write(
             "UPDATE documents SET status='queued' WHERE status IN ('parsing','chunking','embedding')"
         )
+        # Interrupted retries must stay actionable even with automatic scans disabled.
+        if {"retries", "error"} <= columns:
+            self.write(
+                """UPDATE documents SET status='failed',error='服务已重启，请重试文件。'
+                   WHERE status='queued' AND retries>0"""
+            )
         self.write("UPDATE folders SET status='ok' WHERE status='scanning'")
 
     def search_changed(self):

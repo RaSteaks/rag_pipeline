@@ -3,7 +3,7 @@ server:
   port: 8900
 access:
   mode: local
-  public_read: false
+  public_read: false       # public 模式下设为 true 开启访客模式，只开放设有 guest_access: true 的文件夹
   trusted_proxies: []
 data_dir: data
 download_proxy: auto       # auto 自动，system 系统代理，tun 交给系统路由（需自行开启 TUN）
@@ -50,6 +50,7 @@ knowledge_sources: []
 #   - name: 论文
 #     path: '/absolute/path/to/papers'
 #     enabled: true
+#     guest_access: false  # 对访客开放。默认不开放，停用的文件夹始终不可见
 #     recursive: true
 #     auto_index: true
 #     book_mode: auto     # auto 自动识别书，book 整个文件夹作为一本书，files 逐个文件收录
