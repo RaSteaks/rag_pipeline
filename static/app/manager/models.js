@@ -1,6 +1,7 @@
 import { api, query } from "../api.js";
 import { h, put, num, bytes, params, pages, dialog, field, check, toast } from "../dom.js";
 import { heading, panel, facts, action, post, follow, modelTag } from "./common.js";
+import { deploymentMap, placementEditor } from "./placement.js";
 
 const ROLE = { embedding: "Embedding 模型", reranker: "Reranker 模型" };
 const ROLE_NOTE = {
@@ -22,10 +23,13 @@ function expertPlacement(count) {
 function profile(p) {
   if (!p) return null;
   return [
-    p.gpu_layer_limit !== p.n_gpu_layers && h("p", { class: "notice warn" },
+    p.gpu_layer_limit !== (p.gpu_layer_initial ?? p.n_gpu_layers) && h("p", { class: "notice warn" },
       "显存不足，已降低 GPU 用量并通过检测。下次加载时会重新尝试。"),
     facts([
       p.gpu_layer_limit != null && ["加载策略", placement(p.gpu_layer_limit)],
+      p.gpu_device_used && ["GPU 设备", p.gpu_device_used],
+      p.gpu_reserve_mb != null && ["自动分配", `预留 ${num(p.gpu_reserve_mb)} MiB，再按可用显存分层`],
+      p.offload_total > 0 && p.gpu_layer_limit !== 0 && ["GPU 实际层数", `${num(p.offloaded_layers)} / ${num(p.offload_total)} 层（运行时统计，可能含输出层）`],
       p.n_layer && ["模型层数", num(p.n_layer)],
       p.is_moe && p.n_expert && ["MoE 专家", [`${num(p.n_expert)} 个`, p.n_expert_used && `，每次激活 ${num(p.n_expert_used)} 个`]],
       p.is_moe && p.gpu_layer_limit !== 0 && ["专家权重", expertPlacement(p.n_cpu_moe)],
@@ -50,24 +54,32 @@ export default async function models(ctx) {
   const body = h("div", { class: "stack" });
   const plan = h("div");
   let jobRunning = false;
+  let displayed = null;
   let target = null;
-  put(ctx.main, heading("模型与切片", action("模型设置", openSettings)), jobBox, body, plan);
+  const map = deploymentMap(ctx, choose);
+  put(ctx.main, heading("模型与切片", action("模型设置", openSettings)), jobBox, map.root, body, plan);
 
   const track = (result) => {
     jobRunning = true;
     scrollTo(0, 0);
-    follow(ctx, result.job_id, jobBox, () => { jobRunning = false; refresh(); });
+    follow(ctx, result.job_id, jobBox, () => {
+      jobRunning = false;
+      displayed = null;
+      return refresh();
+    });
   };
 
   async function refresh() {
     const data = await ctx.get("/manager/models");
     if (!ctx.current()) return;
     if (data.candidate?.job_id && !jobRunning) track({ job_id: data.candidate.job_id });
+    map.show(data);
     put(body,
       !data.llama_server.found && h("p", { class: "notice error" },
         "没有找到可执行的 llama-server。请在“模型设置”里检查安装目录、程序路径和执行权限。"),
       h("div", { class: "columns two" }, ["embedding", "reranker"].map((role) => roleCard(role, data))));
     await refreshPlan(data);
+    displayed = data;
   }
 
   function roleCard(role, data) {
@@ -97,13 +109,17 @@ export default async function models(ctx) {
           && action("停用", async () => { await post("/models/reranker/disable"); await refresh(); }, { success: "Reranker 已停用" })));
   }
 
-  async function choose(role, data) {
+  async function choose(role, data, preset) {
+    if (jobRunning) { toast("正在处理模型任务，请完成后再调整部署。"); return; }
     const items = data.items.filter((i) => i.role === role);
     const others = data.items.filter((i) => i.role !== role);
     const current = data[role];
     const candidate = role === "embedding" && data.candidate?.model;
     const initial = candidate?.runtime === "managed" ? candidate : current;
     let selected = data.items.find((item) => item.model_id === initial.model_id);
+    // A missing active file must never select a different model on a hardware-only change.
+    if (preset && !initial.model_id && items.length === 1) selected = items[0];
+    const missing = initial.runtime === "managed" && initial.model_id && !selected;
     const option = (i) => h("label", { class: "option" },
       h("input", { type: "radio", name: "model_id", value: i.model_id, checked: i === selected, onchange: () => select(i) }),
       h("span", {}, h("strong", {}, i.name), h("span", { class: "hint" }, [
@@ -126,10 +142,19 @@ export default async function models(ctx) {
       h("option", { value: "all" }, "全部留在系统内存"));
     const expertField = field("MoE 专家权重", experts, "仅调整专家权重的位置，不改变激活的专家数量。");
     const cpuMoe = integer("n_cpu_moe", 1, 1000);
+    cpuMoe.addEventListener("change", sync);
     const cpuField = field("专家权重留在内存的层数", cpuMoe, "从第 1 层开始计数，只影响其中的专家权重。");
     const expertSettings = h("div", { class: "stack" }, expertField, cpuField);
     const hint = h("span");
     const endpoint = h("input", { name: "endpoint", type: "url", placeholder: "http://127.0.0.1:8080", oninput: sync });
+    const editor = placementEditor(ROLE[role], (limit) => {
+      if (limit === -1) gpu.value = "auto";
+      else if (limit === 0) gpu.value = "cpu";
+      else { gpu.value = "manual"; gpuLayers.value = limit; }
+      sync();
+    });
+    gpuLayers.addEventListener("input", sync);
+    let selectedProfile;
 
     function sync() {
       const external = !!endpoint.value.trim();
@@ -143,6 +168,11 @@ export default async function models(ctx) {
         manual: "按指定上限加载。显存不足时可调低层数，或改用 GPU 优先。",
         cpu: "全部权重使用系统内存，由 CPU 计算。",
       }[gpu.value];
+      const limit = gpu.value === "cpu" ? 0 : -1;
+      let cpuCount = 0;
+      if (!experts.disabled && experts.value === "all") cpuCount = -1;
+      if (!cpuMoe.disabled && cpuMoe.validity.valid) cpuCount = cpuMoe.valueAsNumber;
+      editor.show(selected, selectedProfile, gpu.value === "manual" ? Number(gpuLayers.value) : limit, cpuCount, external);
     }
 
     function select(item) {
@@ -150,10 +180,12 @@ export default async function models(ctx) {
       // 只回填同一个文件的加载策略，避免把上一份模型的专家层数带到另一份模型。
       const active = [candidate, current].find((m) => m?.model_id && m.model_id === item?.model_id);
       const p = active?.profile;
+      selectedProfile = p;
       context.value = p?.n_ctx ?? "";
       parallel.value = p?.parallel ?? "";
       gpu.value = p?.n_gpu_layers === 0 ? "cpu" : "auto";
       if (p?.n_gpu_layers > 0) gpu.value = "manual";
+      if (preset) gpu.value = preset === "cpu" ? "cpu" : "auto";
       gpuLayers.value = p?.n_gpu_layers > 0 ? p.n_gpu_layers : Math.max(1, Math.floor((item?.n_layer || 2) / 2));
       experts.value = p?.n_cpu_moe === -1 ? "all" : "default";
       if (p?.n_cpu_moe > 0) experts.value = "partial";
@@ -164,12 +196,14 @@ export default async function models(ctx) {
     gpuLayers.required = cpuMoe.required = true;
     select(selected);
     const result = await dialog({
-      title: `选择 ${ROLE[role]}`, submitText: "加载并检测", wide: true,
+      title: `${preset ? "部署" : "选择"} ${ROLE[role]}`, submitText: "加载并检测", wide: true, lockWhileSubmitting: true,
       body: [
-        items.length ? h("div", { class: "options" }, items.map(option))
+        missing && h("p", { class: "notice warn" }, "原模型文件已移动或变化。请核对模型目录并重新选择文件。"),
+        items.length ? h("div", { class: "options model-picker" }, items.map(option))
           : h("p", { class: "notice" }, data.directories.length ? `模型文件夹里没有识别到 ${ROLE[role]}。` : "还没有设置模型文件夹。关闭后点“模型设置”添加。"),
         others.length > 0 && h("details", { open: others.includes(selected) }, h("summary", {}, `其他模型文件（${others.length}）`),
           h("p", { class: "hint" }, "程序判断这些不是合适的类型。确定无误时仍可选择，加载后会检测。"), h("div", { class: "options" }, others.map(option))),
+        editor.root,
         h("div", { class: "memory-options" },
           h("div", { class: "stack" }, field("内存分配", gpu, hint), gpuField), expertSettings),
         current.runtime === "managed" && current.state === "ready" &&
@@ -186,7 +220,7 @@ export default async function models(ctx) {
         const endpoint = form.get("endpoint").trim();
         if (endpoint) return post("/models/external", { role, endpoint, model: form.get("model").trim() });
         if (!form.get("model_id")) throw new Error("请先选择一个模型。");
-        const options = { n_gpu_layers: gpu.value === "cpu" ? 0 : -1 };
+        const options = { n_gpu_layers: gpu.value === "cpu" ? 0 : -1, ...editor.options() };
         if (!experts.disabled && experts.value === "all") options.n_cpu_moe = -1;
         for (const key of ["n_ctx", "n_gpu_layers", "n_cpu_moe", "parallel"]) {
           if (form.has(key) && form.get(key) !== "") options[key] = Number(form.get(key));
@@ -195,6 +229,7 @@ export default async function models(ctx) {
           strategy: form.has("save_memory") ? "save_memory" : "keep_search" });
       },
     });
+    editor.close();
     if (result?.job_id) track(result);
   }
 
@@ -279,12 +314,15 @@ export default async function models(ctx) {
     return null;
   }
 
-  await refresh();
-  // 模型正在加载时刷新状态；对话框打开时不受影响，因为它在 main 之外
-  ctx.poll(async () => {
-    if (jobRunning) return;
+  // 从其他页面或服务重启进入时可能没有 job_id。按状态变化刷新，不能在
+  // loading 结束时漏掉最后一次刷新，也不用每次轮询都重新扫描模型目录。
+  await ctx.poll(async () => {
+    if (!displayed) return refresh();
     const o = await ctx.get("/manager/overview");
+    if (!ctx.current() || !displayed) return;
     if (o.index.building_job_id && !jobRunning) track({ job_id: o.index.building_job_id });
-    else if (["embedding", "reranker"].some((r) => o.models[r].state === "loading")) await refresh();
+    else if (["embedding", "reranker"].some((role) =>
+      o.models[role].state !== displayed[role].state || o.models[role].model_id !== displayed[role].model_id
+      || o.models[role].error !== displayed[role].error)) await refresh();
   }, 5000);
 }

@@ -1,5 +1,6 @@
 import secrets
 from contextlib import asynccontextmanager
+from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -32,9 +33,6 @@ def create_app(config=None, templates_dir=None):
     app.add_middleware(Security, auth=service.auth)
     app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
     templates = Jinja2Templates(directory=str(templates_dir or ROOT / "templates"))
-    # Absolute URLs would name the scheme of the proxy connection, which the
-    # content policy of an HTTPS page rejects.
-    templates.env.globals["asset"] = lambda name: app.url_path_for("static", path=name)
     version = service.update["commit"] or __version__
 
     @app.exception_handler(Problem)
@@ -75,22 +73,35 @@ def create_app(config=None, templates_dir=None):
     @app.get("/manager/{section}")
     @app.get("/login")
     def page(request: Request):
-        path = request.url.path
+        path = request.state.route
+        prefix = request.state.connection.prefix
         name = "reader"
         if path == "/login":
             name = "login"
-            dest = request.query_params.get("next", "/")
+            dest = request.query_params.get("next", prefix + "/")
+            # A browser resolves percent-encoded dot segments before navigation.
+            # Validate only the path, preserving search terms such as "../file".
+            dest_path = unquote(dest.split("?", 1)[0].split("#", 1)[0])
             if (
-                not dest.startswith("/")
-                or dest.startswith("//")
-                or "\\" in dest
+                not dest.startswith(prefix + "/")
+                or dest_path[len(prefix) :].startswith("//")
+                or ".." in dest_path.split("/")
+                or "\\" in dest_path
                 or any(ord(c) < 32 for c in dest)
             ):
                 raise Problem("登录跳转地址必须是站内路径。")
         elif path.startswith("/manager"):
             name = "manager"
+        # A direct request and several proxy mounts can share this application.
+        # Keep paths per request and relative to the browser's own origin.
         return templates.TemplateResponse(
-            request=request, name=name + ".html", context={"asset_version": version}
+            request=request,
+            name=name + ".html",
+            context={
+                "asset_version": version,
+                "base_path": prefix,
+                "asset": lambda name: prefix + app.url_path_for("static", path=name),
+            },
         )
 
     for module in (account, library, manager, settings, legacy):

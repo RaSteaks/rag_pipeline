@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from .forwarded import base_url
 from .proxy import ProxyMode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,10 +114,15 @@ class Options(BaseModel):
     model_config = ConfigDict(extra="allow", allow_inf_nan=False)
 
 
+AccessMode = Literal["local", "proxy", "public"]
+
+
 class Access(Options):
-    mode: Literal["local", "public"] = "local"
+    mode: AccessMode = "local"
     public_read: bool = False
     trusted_proxies: list[str] = []
+    proxy_url: str = ""
+    _proxy_url = field_validator("proxy_url")(base_url)
     username: str = "admin"
     password_hash: str = ""
     api_token: str = ""
@@ -134,7 +140,7 @@ class Access(Options):
         # The manager's ID list is a projection of the folder flags, never a YAML option.
         if self.model_extra:
             self.model_extra.pop("guest_folders", None)
-        if self.mode == "public" and (not self.password_hash or self.password_hash == MASK):
+        if self.mode != "local" and (not self.password_hash or self.password_hash == MASK):
             raise ValueError("请先在本机设置管理员密码。")
         return self
 
@@ -277,6 +283,7 @@ class Config(Options):
 
     @model_validator(mode="after")
     def binding(self):
+        # A same-host proxy needs public-mode authentication, but no LAN listener.
         self.server.host = "0.0.0.0" if self.access.mode == "public" else "127.0.0.1"
         roots = []
         for source in self.knowledge_sources:

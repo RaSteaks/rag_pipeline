@@ -9,7 +9,7 @@ import pymupdf
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .. import __version__, book_views, dependencies, mineru
+from .. import __version__, book_views, dependencies, mineru, placement
 from ..config import Folder, Problem, validate_endpoint
 from ..jobs import present
 from ..models import external
@@ -32,6 +32,8 @@ class Options(BaseModel):
     parallel: int = Field(1, ge=1, le=32)
     n_gpu_layers: int = Field(-1, ge=-1, le=1000)
     n_cpu_moe: int = Field(0, ge=-1, le=1000)
+    gpu_device: str | None = Field(None, pattern=f"^{placement.DEVICE_ID}$")
+    gpu_reserve_mb: int | None = Field(None, ge=0, le=65536)
 
 
 class Selection(BaseModel):
@@ -245,6 +247,15 @@ def router(s):
     @api.get("/models")
     def list_models():
         return models.describe()
+
+    @api.get("/models/placement")
+    def preview_placement(
+        model_id: str | None = None,
+        gpu_device: str | None = Query(None, pattern=f"^{placement.DEVICE_ID}$"),
+        gpu_reserve_mb: int = Query(placement.DEFAULT_RESERVE_MB, ge=0, le=65536),
+        n_cpu_moe: int = Query(0, ge=-1, le=1000),
+    ):
+        return models.placement(model_id, gpu_device, gpu_reserve_mb, n_cpu_moe)
 
     @api.put("/models/settings")
     def model_settings(body: Runtime):

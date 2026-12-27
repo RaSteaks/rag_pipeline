@@ -1,4 +1,5 @@
 // Markdown → 安全的 DOM。依赖全局的 markdownit、DOMPurify、katex（见 static/vendor）。
+import { appPath } from "./paths.js";
 
 const md = window.markdownit({ html: true, linkify: true, breaks: false });
 
@@ -98,11 +99,18 @@ md.inline.State.prototype.scanDelims = function scan(start, split) {
   return out;
 };
 
+// 正文里的站内链接由服务端生成，已含部署前缀。按浏览器规范化后的路径
+// 判断归属，防止 ../ 等片段把图片请求带到同域的其他应用。
+function localPath(address) {
+  if (!address.startsWith("/") || address.startsWith("//") || /[\\\r\n\t]/.test(address)) return null;
+  return appPath(new URL(address, location.origin).pathname);
+}
+
 const purify = window.DOMPurify(window);
 purify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName === "A" && node.hasAttribute("href")) {
     const href = node.getAttribute("href");
-    if (/^\/read\/[^/]/.test(href)) return; // 知识库里的另一份文档，在本页打开
+    if (/^\/read\/[^/]/.test(localPath(href))) return; // 知识库里的另一份文档，在本页打开
     // 相对地址在这里没有对应的文件，保留文字，不做成点不开的链接
     if (!/^(#|[a-z][a-z\d+.-]*:|\/\/)/i.test(href)) { node.removeAttribute("href"); return; }
     node.setAttribute("rel", "noopener noreferrer nofollow");
@@ -111,7 +119,7 @@ purify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName === "IMG") {
     const src = node.getAttribute("src") || "";
     // 只允许本站图片，避免打开文档时向外部发请求
-    if (!src.startsWith("/api/v1/library/")) node.removeAttribute("src");
+    if (!localPath(src)?.startsWith("/api/v1/library/")) node.removeAttribute("src");
     node.setAttribute("loading", "lazy");
     if (!/^\d{1,2}(\.\d+)?%$|^\d{2,4}$/.test(node.getAttribute("width") || "")) node.removeAttribute("width");
   }

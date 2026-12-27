@@ -1,9 +1,7 @@
-from typing import Literal
-
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
-from ..config import Problem, Retrieval, dump, parse, redact
+from ..config import AccessMode, Problem, Retrieval, dump, parse, redact
 from ..proxy import ProxyMode
 from .library import Limit, Offset
 
@@ -11,10 +9,11 @@ BASE = "/api/v1/manager"
 
 
 class AccessPatch(BaseModel):
-    mode: Literal["local", "public"] | None = None
+    mode: AccessMode | None = None
     public_read: bool | None = None
     guest_folders: list[str] | None = None
     trusted_proxies: list[str] | None = None
+    proxy_url: str | None = None
 
 
 class SettingsPatch(BaseModel):
@@ -54,15 +53,24 @@ def router(s):
     db = s.db
 
     @api.get(BASE + "/settings")
-    def read():
+    def read(request: Request):
         with s.watch.edit, settings.lock:
             cfg = settings.cfg
             access = cfg.access.model_dump(include={"mode", "public_read", "trusted_proxies"})
+            if cfg.access.proxy_url:
+                access["proxy_url"] = cfg.access.proxy_url
             access["guest_folders"] = [
                 row["id"] for row in db.rows("SELECT id FROM folders WHERE guest_access ORDER BY name")
             ]
+        client = request.state.connection
         return {
             "access": access,
+            "connection": {
+                "peer": request.client.host if request.client else None,
+                "trusted": client.trusted,
+                "forwarded": client.forwarded,
+                "url": client.origin + client.prefix,
+            },
             "port": cfg.server.port,
             "download_proxy": cfg.download_proxy,
             "deleted_retention_days": cfg.deleted_retention_days,
@@ -83,8 +91,8 @@ def router(s):
                 if selected.difference(ids.values()):
                     raise Problem("所选文件夹不存在，请刷新后重试。")
             if (
-                body.access.mode == "public"
-                and cfg.access.mode != "public"
+                body.access.mode in ("public", "proxy")
+                and cfg.access.mode != body.access.mode
                 or body.access.public_read
                 and not cfg.access.public_read
             ):
@@ -114,7 +122,7 @@ def router(s):
                         [(f.guest_access, f.path, f.guest_access) for f in sources],
                     )
                     settings.save(**changes, knowledge_sources=sources)
-            return read()
+            return read(request)
 
     @api.get(BASE + "/config")
     def config():

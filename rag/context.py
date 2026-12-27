@@ -196,7 +196,7 @@ def pack(plan, rows, budget):
     return groups, truncated
 
 
-def citation(group, number, dictionary):
+def citation(group, number, dictionary, prefix):
     first = group[0]
     path = json.loads(first["path"])
     names = set()
@@ -228,7 +228,7 @@ def citation(group, number, dictionary):
         "section_id": first["section_id"],
         "path": path,
         "page_start": hit["page_start"],
-        "url": url,
+        "url": prefix + url,
         "deleted": first["deleted_at"] is not None,
         "chunk_ids": [r["chunk_id"] for r in group],
         "sources": sources,
@@ -297,7 +297,7 @@ def sufficiency(plan, evidence):
     return ("partial" if missing else "sufficient"), list(dict.fromkeys(missing))
 
 
-def build_context(service, body, *, guest=False):
+def build_context(service, body, *, guest=False, prefix=""):
     started = time.monotonic()
     scope = SearchScope(service.db, body.folder_id, guest)
     hits = retrieve(service, body.query, body.top_k, scope)
@@ -318,7 +318,7 @@ def build_context(service, body, *, guest=False):
     related = associations(db, hits, scope, seeds, dictionary) if body.follow_links else []
     extra = surroundings(db, hits, scope, seeds, body.neighbors, body.include_parent)
     groups, truncated = pack(plan, seeds + related + extra, body.max_tokens)
-    evidence = [citation(g, i, dictionary) for i, g in enumerate(groups, 1)]
+    evidence = [citation(g, i, dictionary, prefix) for i, g in enumerate(groups, 1)]
     status, missing = sufficiency(plan, evidence)
     check_publication(db, hits.version, scope, [k for e in evidence for k in e["chunk_ids"]])
     context = render_context(evidence, body.max_tokens)

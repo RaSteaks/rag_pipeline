@@ -51,5 +51,6 @@ export default async function indexes(ctx) {
     shown = next;
     put(legacyBox, legacyPanel(d, async () => showLegacy(await post("/indexes/legacy/check"))));
   }
-  await ctx.poll(async () => { await refresh(); showLegacy(await ctx.get("/manager/indexes/legacy")); }, 5000);
+  ctx.poll(async () => { showLegacy(await ctx.get("/manager/indexes/legacy")); }, 5000, { optional: true });
+  await ctx.poll(refresh, 5000);
 }

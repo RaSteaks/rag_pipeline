@@ -1,4 +1,5 @@
 import { h, dialog, num } from "./dom.js";
+import { basePath } from "./paths.js";
 
 export function store(key, value) {
   try {
@@ -8,15 +9,11 @@ export function store(key, value) {
   return null;
 }
 
-// 访客和管理员的阅读记录分开存。同一个浏览器退出登录后，不能露出读过的未开放文档
-let recentKey = "kb.recent";
-export const browseAsGuest = () => { recentKey = "kb.recent.guest"; };
-export const recents = (list) => store(recentKey, list) || [];
-
-// 搜索、收集和读过的章节也是个人记录，同样分开。访客用另一套键名
+// 浏览器存储按域名共享。把同域各知识库和访客记录分开，根路径仍沿用原有键名。
 let suffix = "";
 export const separate = (guest) => { suffix = guest ? ".guest" : ""; };
-export const personal = (key) => key + suffix;
+export const personal = (key) => key + suffix + basePath;
+export const recents = (list) => store(personal("kb.recent"), list) || [];
 
 function apply(prefs) {
   const root = document.documentElement;

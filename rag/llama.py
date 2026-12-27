@@ -16,6 +16,7 @@ from pathlib import Path
 import psutil
 import requests
 
+from . import placement
 from .catalog import encode, uid
 from .config import Problem, atomic
 from .inference import Slots
@@ -40,7 +41,7 @@ def digest(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()[:32]
 
 
-def gguf(path):
+def gguf(path, *, weights=False):
     # Skip tokenizer arrays and tensors without mapping multi-GB weights into memory.
     stat = path.stat()
     with path.open("rb") as stream:
@@ -100,13 +101,21 @@ def gguf(path):
             else:
                 raise ValueError
         params = 0
+        # Detailed placement is only needed for the selected model, never
+        # for every file in a folder scan. Bound the optional offset table.
+        offsets = [] if weights and tensors <= 100_000 else None
         for _ in range(tensors):
-            string(True)
+            tensor = string(skip=offsets is None)
             dims = number("I")
             if dims > 8:
                 raise ValueError
             params += math.prod(number("Q") for _ in range(dims))
-            stream.seek(12, 1)
+            if offsets is None:
+                stream.seek(12, 1)
+            else:
+                stream.seek(4, 1)
+                offsets.append((number("Q"), tensor[:128]))
+        header_size = stream.tell()
     arch = meta.get("general.architecture")
     if not isinstance(arch, str):
         arch = ""
@@ -127,7 +136,7 @@ def gguf(path):
     elif re.search(r"embed|bge|e5-|bert|nomic", hint) or pooling in {"mean", "cls", "last"}:
         role = "embedding"
     quant = re.search(r"(?:^|[-.])((?:I?Q\d|F16|BF16|F32)[_A-Z0-9]*)$", name.upper())
-    return {
+    info = {
         "model_id": digest([str(path), stat.st_size, stat.st_mtime_ns]),
         "name": name,
         "path": str(path),
@@ -144,6 +153,20 @@ def gguf(path):
         "quantization": quant[1] if quant else None,
         "pooling": pooling,
     }
+    alignment = meta.get("general.alignment", 32)
+    if weights and meta.get("split.count", 1) != 1:
+        # One shard cannot tell us the weight budget for the complete model.
+        info["sharded"] = True
+    elif (
+        offsets
+        and info["n_layer"]
+        and info["n_layer"] < 1000
+        and type(alignment) is int
+        and 0 < alignment <= 65536
+    ):
+        start = header_size + (-header_size % alignment)
+        info["block_sizes"] = placement.block_sizes(offsets, info["n_layer"], stat.st_size - start)
+    return info
 
 
 def find_server(settings):
@@ -188,6 +211,28 @@ def server_process_options(server):
     env = os.environ.copy()
     env[key] = str(directory) + (os.pathsep + env[key] if env.get(key) else "")
     return {"cwd": directory, "env": env}
+
+
+def memory_status(settings):
+    """Probe the model host, not the computer running the browser."""
+    server = find_server(settings)
+    output = ""
+    if server:
+        try:
+            probe = subprocess.run(
+                [server, "--list-devices"],
+                capture_output=True,
+                timeout=4,
+                check=False,
+                **server_process_options(server),
+            )
+            if not probe.returncode:
+                output = (probe.stdout + b"\n" + probe.stderr).decode("utf-8", "replace")
+        except (OSError, subprocess.TimeoutExpired):
+            # Older servers may not support enumeration. Leave manual and
+            # built-in automatic loading available without inventing VRAM.
+            pass
+    return placement.memory_snapshot(output, installed=bool(server))
 
 
 def cleanup(data):
@@ -279,7 +324,8 @@ class Client:
                 "未找到可执行的 llama-server，请在模型设置中检查程序路径、安装目录和执行权限。"
             )
         path = Path(self.spec["path"])
-        info = gguf(path) if path.is_file() else None
+        reserve = self.spec.get("gpu_reserve_mb")
+        info = gguf(path, weights=reserve is not None) if path.is_file() else None
         if not info or info["model_id"] != self.spec["model_id"]:
             raise Problem("模型文件已移动或变更，请重新选择。")
         context = self.spec["n_ctx"]
@@ -292,12 +338,27 @@ class Client:
         requested = self.spec.get("n_gpu_layers", -1)
         automatic = requested == -1 or (requested == 99 and "n_cpu_moe" not in self.spec)
         experts = self.spec.get("n_cpu_moe", 0)
-        limits = [requested]
+        device = self.spec.get("gpu_device")
+        first = requested
+        if device or reserve is not None:
+            # Reread free memory after any previous model was released. The
+            # preview is advisory and can be stale after waiting in the queue.
+            memory = memory_status(self.settings)
+            estimate = placement.plan(
+                info, memory, device=device, reserve_mb=reserve or 0, cpu_moe=experts
+            )
+            if automatic and reserve is not None and estimate["suggested_gpu_layers"] is not None:
+                first = estimate["suggested_gpu_layers"]
+                if len(memory["devices"]) > 1:
+                    device = estimate["device"]
+                job(f"按当前可用内存分配，GPU 最多加载 {first} 层")
+        limits = [first]
         if automatic:
             # Some servers cannot auto-fit when expert tensor overrides are present.
-            layers = min(info["n_layer"] or 0, 1000 if requested == -1 else requested)
+            layers = min(info["n_layer"] or 0, 1000 if first == -1 else first)
             limits.extend(layers // divisor for divisor in (2, 4) if layers >= divisor)
-            limits.append(0)
+            if first:
+                limits.append(0)
 
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -334,14 +395,16 @@ class Client:
             args = [*base, "--gpu-layers", str(limit)]
             if limit == 0:
                 args.extend(["--device", "none"])
-            elif experts == -1:
+            elif device:
+                args.extend(["--device", device])
+            if limit and experts == -1:
                 args.append("--cpu-moe")
-            elif experts:
+            elif limit and experts:
                 args.extend(["--n-cpu-moe", str(experts)])
-            if limit != requested:
-                placement = f"GPU 最多加载 {limit} 层" if limit else "仅使用 CPU"
-                job(f"显存不足，重试加载（{placement}）")
-                job.db.log(f"{self.name} 显存分配失败，改为{placement}。", "WARNING")
+            if limit != first:
+                retry = f"GPU 最多加载 {limit} 层" if limit else "仅使用 CPU"
+                job(f"显存不足，重试加载（{retry}）")
+                job.db.log(f"{self.name} 显存分配失败，改为{retry}。", "WARNING")
             with logfile.open("a+b") as log:
                 start = log.tell()
                 try:
@@ -373,10 +436,20 @@ class Client:
                     self.stop_server()
                     self.stopping = False
                     continue
+                # Some builds include an output layer in this count. Keep the
+                # runtime's own denominator separate from the GGUF block count.
+                log.seek(start)
+                offload = re.search(rb"offloaded (\d+)/(\d+) layers to GPU", log.read(65536))
             # Keep the requested policy in the saved spec so a later restart can use freed VRAM.
             self.profile.update(
                 n_gpu_layers=requested,
                 gpu_layer_limit=limit,
+                gpu_layer_initial=first,
+                gpu_device=self.spec.get("gpu_device"),
+                gpu_device_used=device if limit else None,
+                gpu_reserve_mb=reserve,
+                offloaded_layers=int(offload[1]) if offload else None,
+                offload_total=int(offload[2]) if offload else None,
                 n_cpu_moe=experts,
                 parallel=parallel,
                 n_layer=info["n_layer"],

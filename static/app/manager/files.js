@@ -1,4 +1,4 @@
-import { api, query } from "../api.js";
+import { api, isOffline, query } from "../api.js";
 import { h, put, num, ago, purgeText, empty, pager, toast } from "../dom.js";
 import { heading, action, post, confirm, renameBook, table, cell, jobActive } from "./common.js";
 
@@ -9,7 +9,8 @@ const STATUS = {
 export default async function files(ctx) {
   const limit = 50;
   const get = (k) => ctx.params.get(k) || "";
-  if (get("book")) return bookFiles(ctx, get("book"));
+  const retrying = new Set();
+  if (get("book")) return bookFiles(ctx, get("book"), retrying);
   const state = { folder: get("folder"), status: get("status"), q: get("q"), offset: Number(get("offset")) || 0 };
   const update = (c) => ctx.go(`/manager/files${query({ ...state, offset: 0, ...c, ...(c.offset ? {} : { offset: "" }) })}`);
   const search = h("input", { type: "search", value: state.q, placeholder: "按文件名筛选", "aria-label": "按文件名筛选" });
@@ -28,7 +29,7 @@ export default async function files(ctx) {
     if (!ctx.current()) return;
     count.textContent = data.items.some((f) => f.kind === "book") ? `${num(data.total)} 项` : `${num(data.total)} 份`;
     if (!data.items.length) { put(box, empty("没有符合条件的文件")); return; }
-    put(box, table(COLUMNS, data.items.map((f) => (f.kind === "book" ? bookRow(f, refresh) : fileRow(ctx, f, refresh))), "文件列表"),
+    put(box, table(COLUMNS, data.items.map((f) => (f.kind === "book" ? bookRow(f, refresh) : fileRow(ctx, f, refresh, retrying))), "文件列表"),
     pager({ total: data.total, limit, offset: state.offset, go: (offset) => update({ offset }) }));
   }
   await ctx.poll(refresh, 4000);
@@ -53,7 +54,7 @@ const bookActions = (b, refresh) => h("div", { class: "actions" },
   action("重新解析", async () => { await post(`/books/${encodeURIComponent(b.book_id)}/reparse`); await refresh(); }, { success: "整本书已重新加入处理队列" }));
 
 /* 一本书的全部文件，按目录顺序 */
-async function bookFiles(ctx, id) {
+async function bookFiles(ctx, id, retrying) {
   const top = h("div");
   const box = h("div");
   put(ctx.main, top, box);
@@ -66,21 +67,43 @@ async function bookFiles(ctx, id) {
       put(top, heading(book.title, ...bookActions(book, refresh).childNodes),
         h("p", { class: "lead" }, h("a", { href: "/manager/files" }, "全部文件"), `，${book.source ? `章节顺序来自 ${book.source}` : "章节按文件名排列"}`));
     }
-    put(box, table(COLUMNS, data.items.map((f) => fileRow(ctx, f, refresh, false)), `“${book.title}”的文件`));
+    put(box, table(COLUMNS, data.items.map((f) => fileRow(ctx, f, refresh, retrying, false)), `“${book.title}”的文件`));
   }
   await ctx.poll(refresh, 4000);
 }
 
 /* 单个文件。of 为真时注明它属于哪本书 */
-function fileRow(ctx, f, refresh, of = true) {
+function fileRow(ctx, f, refresh, retrying, of = true) {
   async function retry() {
-    const job = await post(`/files/${f.doc_id}/retry`);
+    if (retrying.has(f.doc_id)) return;
+    // 代理响应可能慢于列表刷新。按钮重建后也要挡住同一文件的重复提交。
+    retrying.add(f.doc_id);
+    let job;
+    try {
+      job = await post(`/files/${f.doc_id}/retry`);
+      if (!job.job_id) throw new Error("未收到重试任务编号，请检查反向代理是否正确转发了 API 请求。");
+    } catch (e) {
+      retrying.delete(f.doc_id);
+      throw e;
+    }
     if (!ctx.current()) return;
-    if (!job.job_id) throw new Error("未收到重试任务编号，请检查反向代理是否正确转发了 API 请求。");
     // 扫描件可能在列表第一次刷新前就再次失败，按任务结果区分入队和处理成功。
     let waiting = false;
+    let failures = 0;
     await ctx.poll(async (stop) => {
-      const result = await ctx.get(`/manager/jobs/${job.job_id}`);
+      let result;
+      try {
+        result = await ctx.get(`/manager/jobs/${job.job_id}`);
+        failures = 0;
+      } catch (e) {
+        if (!ctx.current() || e.name === "AbortError") return;
+        // 任务已提交，只重查状态。单个任务接口一直被代理拦截时不要无限轮询。
+        if (isOffline(e) && ++failures < 3) throw e;
+        stop();
+        retrying.delete(f.doc_id);
+        toast(`“${f.title}”已提交重试，暂时无法读取结果，请到任务列表确认。`, "error");
+        return;
+      }
       if (!ctx.current()) return;
       if (jobActive(result)) {
         if (waiting) return;
@@ -88,13 +111,14 @@ function fileRow(ctx, f, refresh, of = true) {
         toast(`“${f.title}”已加入重试队列`);
       } else {
         stop();
+        retrying.delete(f.doc_id);
         if (result.state === "succeeded") toast(`“${f.title}”重试成功`);
         else if (result.state === "cancelled") toast(`“${f.title}”已取消重试`);
         else if (result.state === "failed") toast(`“${f.title}”重试失败。${result.error}`, "error");
         else toast("未能读取重试结果，请查看任务列表。", "error");
       }
       await refresh();
-    }, 1200);
+    }, 1200, { optional: true });
   }
   return h("tr", {},
     cell("文件", ["ready", "deleted"].includes(f.status) ? h("a", { href: `/read/${encodeURIComponent(f.doc_id)}` }, f.title) : h("strong", {}, f.title),

@@ -6,11 +6,12 @@ import threading
 import time
 from pathlib import Path
 
+from . import placement
 from .catalog import encode
 from .config import Problem
 from .inference import Inference
 from .jobs import Cancelled, Progress
-from .llama import Client, cleanup, digest, find_server, gguf, server_process_options
+from .llama import Client, cleanup, digest, find_server, gguf, memory_status, server_process_options
 
 ROLES = ("embedding", "reranker")
 
@@ -108,14 +109,36 @@ class Models:
                     continue
         return items
 
+    def placement(self, model_id, device, reserve_mb, cpu_moe):
+        memory = memory_status(self.settings)
+        if not model_id:
+            return memory | {"plan": None}
+        item = next((m for m in self.available() if m["model_id"] == model_id), None)
+        if not item:
+            raise Problem("未找到该 GGUF，请刷新模型目录。", 404)
+        try:
+            info = gguf(Path(item["path"]), weights=True)
+        except (OSError, ValueError, struct.error):
+            raise Problem("无法读取模型的权重信息，请检查 GGUF 文件。", 409) from None
+        if info["model_id"] != model_id:
+            raise Problem("模型文件已更新，请重新选择。", 409)
+        return memory | {
+            "plan": placement.plan(info, memory, device=device, reserve_mb=reserve_mb, cpu_moe=cpu_moe)
+        }
+
     def select(self, role, model_id, options):
         for item in self.available():
             if item["model_id"] == model_id:
+                layers = options.get("n_gpu_layers", -1)
+                if layers != -1 and options.get("gpu_reserve_mb") is not None:
+                    raise Problem("只有自动分配可以设置预留显存。")
+                if layers == 0 and options.get("gpu_device"):
+                    raise Problem("仅使用 CPU 时不能指定 GPU 设备。")
                 cpu_moe = options.get("n_cpu_moe", 0)
                 if cpu_moe:
                     if not item["is_moe"]:
                         raise Problem("只有 MoE 模型可以单独设置专家权重。")
-                    if options.get("n_gpu_layers") == 0:
+                    if layers == 0:
                         raise Problem("仅使用 CPU 时全部权重已在系统内存中，无需设置专家层数。")
                     if item["n_layer"] and cpu_moe > item["n_layer"]:
                         raise Problem(f"专家层数不能超过模型的 {item['n_layer']} 层。")

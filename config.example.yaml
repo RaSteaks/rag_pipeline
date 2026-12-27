@@ -2,9 +2,12 @@
 server:
   port: 8900
 access:
+  # 首次在本机创建管理员后再切换访问模式，保存并重启服务。示例见 docs/reverse-proxy.md。
+  # local 仅本机（匿名阅读，请勿转发），proxy 同机反向代理，public 局域网或跨机代理。
   mode: local
-  public_read: false       # public 模式下设为 true 开启访客模式，只开放设有 guest_access: true 的文件夹
-  trusted_proxies: []
+  public_read: false       # proxy 和 public 可启用访客模式，只开放设有 guest_access: true 的文件夹
+  trusted_proxies: []      # 受控代理的 IP 或 CIDR 列表。proxy 模式额外信任回环地址
+  proxy_url: ""            # 可信代理的固定外部地址，如 https://kb.example.com:8901/rag，留空按转发头识别
 data_dir: data
 download_proxy: auto       # auto 自动，system 系统代理，tun 交给系统路由（需自行开启 TUN）
 deleted_retention_days: 3

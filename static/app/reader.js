@@ -1,6 +1,7 @@
 import { api, loginUrl, query, toLogin } from "./api.js";
+import { appPath, sitePath } from "./paths.js";
 import { h, $, put, icon, empty, navigation } from "./dom.js";
-import { browseAsGuest, openPrefs, separate } from "./prefs.js";
+import { openPrefs, separate } from "./prefs.js";
 import { results, library } from "./browse.js";
 import { network, added, onResize, searchInPlace } from "./network.js";
 import { uploadFiles } from "./upload.js";
@@ -12,7 +13,8 @@ let cleanup = null;
 let token = 0;
 
 export function go(url, { replace = false } = {}) {
-  if (url !== location.pathname + location.search) history[replace ? "replaceState" : "pushState"]({}, "", url);
+  const target = sitePath(url);
+  if (target !== location.pathname + location.search) history[replace ? "replaceState" : "pushState"]({}, "", target);
   return route();
 }
 
@@ -28,7 +30,7 @@ function topbar(session, showSearch) {
   ]);
   put($("#topbar"),
     h("a", { class: "brand", href: "/", "aria-label": "知识库" }, h("img", { src: "/static/art/reader.webp", alt: "", width: "30", height: "30" }), h("span", {}, "知识库")),
-    h("a", { href: "/library", class: "nav", "aria-current": location.pathname === "/library" ? "page" : null }, "全部文档"),
+    h("a", { href: "/library", class: "nav", "aria-current": appPath() === "/library" ? "page" : null }, "全部文档"),
     showSearch && h("form", { class: "top-search", role: "search", onsubmit: (e) => {
       e.preventDefault();
       const ranking = isAdmin() && params.get("ranking") === "1" ? 1 : undefined;
@@ -65,10 +67,10 @@ async function route() {
   const mine = (token += 1);
   cleanup?.();
   cleanup = null;
-  const url = new URL(location.href);
-  const params = url.searchParams;
-  const match = url.pathname.match(/^\/read\/([^/]+)$/);
-  const isHome = !match && url.pathname !== "/library" && (!params.get("q")?.trim() || searchInPlace());
+  const path = appPath();
+  const params = new URLSearchParams(location.search);
+  const match = path.match(/^\/read\/([^/]+)$/);
+  const isHome = !match && path !== "/library" && (!params.get("q")?.trim() || searchInPlace());
   topbar(session, !isHome);
   document.body.dataset.view = match ? "read" : isHome ? "home" : "browse";
   const ctx = {
@@ -80,7 +82,7 @@ async function route() {
   };
   try {
     if (match) await read(ctx, decodeURIComponent(match[1]));
-    else if (url.pathname === "/library") await library(ctx);
+    else if (path === "/library") await library(ctx);
     else if (!isHome) await results(ctx);
     else await network(ctx);
   } catch (e) {
@@ -94,14 +96,15 @@ document.addEventListener("click", (event) => {
   const a = event.target.closest("a[href]");
   if (!a || event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   if (a.target === "_blank" || a.hasAttribute("download") || a.origin !== location.origin) return;
-  if (!(a.pathname === "/" || a.pathname === "/library" || a.pathname.startsWith("/read/"))) return;
+  const path = appPath(a.pathname);
+  if (!(path === "/" || path === "/library" || path?.startsWith("/read/"))) return;
   if (a.hash && a.pathname === location.pathname && a.search === location.search) return;
   event.preventDefault();
   scrollTo(0, 0);
-  go(a.pathname + a.search);
+  go(path + a.search);
 });
 addEventListener("popstate", route);
-onResize(() => { if (location.pathname === "/" && new URLSearchParams(location.search).get("q")) route(); }); // 结果留在首页，还是用单独的结果页
+onResize(() => { if (appPath() === "/" && new URLSearchParams(location.search).get("q")) route(); }); // 结果留在首页，还是用单独的结果页
 document.addEventListener("keydown", (event) => {
   if (event.key !== "/" || event.target.closest("input, textarea, select, dialog")) return;
   const input = $("input[type=search]");
@@ -110,7 +113,6 @@ document.addEventListener("keydown", (event) => {
 
 try {
   session = await api("/auth/session", { redirect: false });
-  if (session.guest) browseAsGuest();
   separate(session.guest);
   if (session.can_read) mountTray();
   if (!session.can_read) toLogin();

@@ -1,4 +1,4 @@
-import { api } from "../api.js";
+import { api, isOffline } from "../api.js";
 import { h, put, num, dateTime, ago, dialog, toast } from "../dom.js";
 import { heading, panel, facts, action, post, confirm, passwordField, updateLabel } from "./common.js";
 
@@ -150,7 +150,7 @@ export default async function update(ctx) {
       await refresh();
     } catch (e) {
       // 重启时可能已经断线，后续轮询会在服务就绪后重新载入页面。
-      if (e.status !== 0) throw e;
+      if (!isOffline(e)) throw e;
     }
   }
   await ctx.poll(refresh, 2500);

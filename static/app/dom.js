@@ -1,10 +1,12 @@
 // DOM 辅助。所有文本都通过 textContent 写入，不拼接 HTML。
+import { sitePath } from "./paths.js";
 
 export function h(tag, props, ...children) {
   const el = document.createElement(tag);
   for (const [key, value] of Object.entries(props || {})) {
     if (value == null || value === false) continue;
     if (key === "class") el.className = value;
+    else if (key === "href" || key === "src") el.setAttribute(key, sitePath(value));
     else if (key === "dataset") Object.assign(el.dataset, value);
     else if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
     else if (key in el && typeof value !== "string") el[key] = value;

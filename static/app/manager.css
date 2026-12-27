@@ -68,6 +68,90 @@ progress:indeterminate::-moz-progress-bar { background: transparent; }
 .job-list > li + li { border-top: 1px solid var(--rule); }
 .job-main { flex: 1; min-width: 0; display: grid; gap: 0.4rem; }
 
+/* 模型与设备共用同一套端口。拖线只需要中间的走线区，长文件名在节点内截断。 */
+.deployment { margin-bottom: 1rem; }
+.deployment > .hint:empty { display: none; }
+.device-map {
+  position: relative; isolation: isolate; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center; column-gap: 19%; padding: 1.2rem clamp(1rem, 3vw, 2.5rem);
+  border-radius: var(--round); user-select: none; -webkit-user-select: none;
+  background-color: var(--ground);
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--ink-2) 19%, transparent) 0.8px, transparent 1px);
+  background-size: 14px 14px;
+}
+.model-sources, .device-targets { display: grid; gap: 1rem; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.device-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: none; }
+.device-line { stroke: var(--rule); stroke-dasharray: 3 6; stroke-linecap: round; transition: stroke-width var(--quick), opacity var(--quick); }
+[data-device=gpu], .gpu-text { --device-color: var(--accent); }
+[data-device=cpu], .cpu-text { --device-color: var(--link); }
+.device-line.attached { stroke: var(--device-color); stroke-dasharray: none; opacity: 0.5; }
+.device-line.selected.attached { opacity: 1; }
+.wire-handle { pointer-events: stroke; stroke: transparent; stroke-width: 19px; cursor: grab; touch-action: none; }
+.moving-wire { stroke: var(--ink); stroke-width: 2.5px; stroke-dasharray: 5 5; }
+.connecting .device-line { opacity: 0.25; }
+.model-source, .device-target {
+  position: relative; display: flex; gap: 0.9rem; align-items: center; text-align: left;
+  padding: 0.85rem 1.1rem; min-width: 0; min-height: 6rem; appearance: none;
+  background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--round-l);
+  color: var(--ink); font: inherit; line-height: 1.35; box-shadow: var(--lift-1); cursor: pointer;
+  transition: border-color var(--quick), background var(--quick), box-shadow var(--quick);
+}
+.model-source { cursor: grab; touch-action: none; -webkit-touch-callout: none; }
+.model-source[aria-pressed=true] { border-color: var(--ink-2); }
+.model-source:not(:disabled):hover { box-shadow: var(--lift-2); }
+.model-source:disabled, .device-target:disabled { opacity: 0.65; cursor: default; }
+.model-source .pile { display: block; flex: none; width: 3.75rem; height: 3.75rem; pointer-events: none; }
+.model-source .pile[style] { z-index: 1; }
+.device-map.connecting .model-source[aria-pressed=true] { cursor: grabbing; z-index: 1; }
+.chip-art { width: 3rem; flex: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; fill: none; color: var(--device-color); }
+.node-copy { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.2rem; min-width: 0; }
+.node-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 0.875rem; }
+.device-target:hover:not(:disabled), .device-target.drop-here {
+  background: color-mix(in srgb, var(--device-color) 7%, var(--sheet)); border-color: var(--device-color);
+}
+.device-target.drop-here { box-shadow: 0 0 0 3px color-mix(in srgb, var(--device-color) 25%, transparent); }
+.capacity { height: 0.3rem; overflow: hidden; border-radius: 1rem; background: var(--fill); margin: 0.15rem 0; }
+.capacity > span { display: block; background: var(--device-color); height: 100%; transition: width var(--quick); }
+.port {
+  position: absolute; width: 0.9rem; height: 0.9rem; top: 50%; right: 0; translate: 50% -50%;
+  background: var(--ink-2); border: 2px solid var(--sheet); border-radius: 50%; box-shadow: 0 0 0 1px var(--ink-2);
+}
+.device-target .port { left: 0; right: auto; translate: -50% -50%; background: var(--device-color); box-shadow: 0 0 0 1px var(--device-color); }
+.model-picker { max-height: 11.5rem; overflow: auto; }
+.dialog:has(.placement-editor) { scroll-padding-bottom: 5rem; }
+.dialog:has(.placement-editor) .dialog-actions {
+  position: sticky; bottom: 0; z-index: 2; padding-block: 0.75rem;
+  background: var(--sheet); border-top: 1px solid var(--rule);
+}
+.placement-editor { display: grid; gap: 0.55rem; grid-template-columns: minmax(0, 1fr); }
+.placement-editor .device-map { padding: 0.85rem; column-gap: 14%; }
+.placement-editor .device-target { min-height: 5rem; padding-block: 0.65rem; }
+.placement-editor .device-targets { gap: 0.65rem; }
+.placement-editor .split-line { display: flex; align-items: center; gap: 0.25rem; justify-content: space-between; min-height: 2.25rem; }
+.split-line strong { color: var(--device-color); font-variant-numeric: tabular-nums; }
+.placement-editor input[type=range] {
+  appearance: none; width: 100%; margin: -0.45rem 0; padding: 0; border: 0; cursor: ew-resize;
+  --layers: repeating-linear-gradient(to right, transparent 0 calc(var(--layer-step) - 1px), var(--sheet) 0 var(--layer-step)),
+    linear-gradient(to right, var(--accent-solid) 0 var(--gpu-share), var(--link) var(--gpu-share) 100%);
+  background: transparent;
+}
+.placement-editor input[type=range]::-webkit-slider-runnable-track { background: var(--layers); height: 0.85rem; border-radius: 0.25rem; }
+.placement-editor input[type=range]::-moz-range-track { background: var(--layers); height: 0.85rem; border-radius: 0.25rem; }
+.placement-editor input[type=range]::-webkit-slider-thumb { appearance: none; margin-top: -0.475rem; width: 1.1rem; height: 1.8rem; border: 2px solid var(--sheet); border-radius: 0.45rem; background: var(--ink); box-shadow: var(--lift-1); }
+.placement-editor input[type=range]::-moz-range-thumb { width: 1.1rem; height: 1.8rem; border: 2px solid var(--sheet); border-radius: 0.45rem; background: var(--ink); box-shadow: var(--lift-1); }
+@media (max-width: 45rem) {
+  .device-map, .placement-editor .device-map { padding: 0.65rem; column-gap: 13%; grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.06fr); }
+  .model-source, .device-target { padding: 0.75rem 0.8rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
+  .model-source .pile, .chip-art { width: 2rem; height: 2rem; }
+  .node-name { font-size: 0.8rem; }
+  .node-copy strong { font-size: 0.85rem; }
+  .node-copy .hint { font-size: 0.75rem; }
+  .device-targets, .model-sources { gap: 0.75rem; }
+  .port { width: 0.75rem; height: 0.75rem; }
+  .split-line { font-size: 0.85rem; }
+  .placement-editor .split-line .btn { padding: 0.2rem; font-size: 0.8rem; }
+}
+
 .model-name { font-size: 1.125rem; font-weight: 650; overflow-wrap: anywhere; }
 .memory-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); align-items: start; gap: 1rem; }
 .memory-options .stack { gap: 0.65rem; margin-top: 0; }

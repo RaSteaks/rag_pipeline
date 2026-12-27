@@ -56,7 +56,12 @@ def router(s):
     @api.post("/auth/logout")
     def logout(request: Request, response: Response):
         s.db.write("DELETE FROM sessions WHERE digest=?", (digest(request.cookies.get(COOKIE, "")),))
-        response.delete_cookie(COOKIE)
+        response.delete_cookie(
+            COOKIE,
+            path=request.state.connection.prefix or "/",
+            secure=request.state.connection.scheme == "https",
+            httponly=True,
+        )
         return auth.session("anonymous")
 
     @api.post("/manager/account")

@@ -1,17 +1,20 @@
 import { api } from "./api.js";
+import { appPath, sitePath } from "./paths.js";
 import { h, $, put, field } from "./dom.js";
 
 const main = $("#main");
 
 // 只允许跳回本站页面
 function nextUrl() {
-  const raw = new URLSearchParams(location.search).get("next") || "/manager";
+  const raw = new URLSearchParams(location.search).get("next");
+  if (!raw) return sitePath("/manager");
   try {
     const url = new URL(raw, location.origin);
-    // 路径规范化后可能以 // 开头。保留已经校验的来源，避免跳转时重新解释为主机名。
-    if (url.origin === location.origin && !url.pathname.startsWith("/login") && !url.pathname.startsWith("//")) return url.href;
+    // 规范化后再次确认没有跳出挂载目录，也不会回到登录页。
+    const path = appPath(url.pathname);
+    if (url.origin === location.origin && path && !path.startsWith("/login") && !path.startsWith("//")) return url.href;
   } catch { /* 地址无效时用默认页 */ }
-  return "/manager";
+  return sitePath("/manager");
 }
 
 const art = () => h("div", { class: "login-art" }, h("img", { src: "/static/art/login.webp", alt: "", width: "706", height: "792" }));

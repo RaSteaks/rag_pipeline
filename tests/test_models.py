@@ -8,6 +8,7 @@ import time
 import psutil
 import pytest
 
+from rag import placement
 from rag.catalog import encode
 from rag.config import Problem
 from rag.jobs import Cancelled, Progress
@@ -119,12 +120,106 @@ def test_model_memory_options_validated_before_queue(admin, settings, tmp_path):
         (sparse, {"n_cpu_moe": -2}),
         (sparse, {"n_cpu_moe": 3, "n_gpu_layers": 0}),
         (sparse, {"n_gpu_layers": -2}),
+        (sparse, {"n_gpu_layers": 0, "gpu_device": "CUDA0"}),
+        (dense, {"gpu_device": "--other-argument"}),
+        (dense, {"gpu_reserve_mb": -1}),
+        (dense, {"n_gpu_layers": 10, "gpu_reserve_mb": 128}),
     ]:
         result = admin.post(
             api + "/select", json={"role": "reranker", "model_id": model_id, "options": options}
         )
         assert result.status_code == 422
     assert admin.get("/api/v1/manager/jobs").json()["total"] == 0
+
+
+def layered_model(path):
+    """A tiny sparse GGUF. Block sizes differ and two MiB are shared input weights."""
+
+    def string(text):
+        return struct.pack("<Q", len(text)) + text.encode()
+
+    tensors = [
+        ("token_embd.weight", 0),
+        ("blk.0.attn.weight", 2),
+        ("blk.1.attn.weight", 3),
+        ("blk.2.attn.weight", 5),
+        ("blk.3.attn.weight", 8),
+        ("blk.3.ffn_down_exps.weight", 10),
+        ("output.weight", 12),
+    ]
+    header = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 3)
+    header += string("general.architecture") + struct.pack("<I", 8) + string("qwen3moe")
+    header += string("qwen3moe.block_count") + struct.pack("<II", 4, 4)
+    header += string("qwen3moe.expert_count") + struct.pack("<II", 4, 8)
+    for name, offset in reversed(tensors):
+        header += string(name) + struct.pack("<IQIQ", 1, 256, 0, offset * 1048576)
+    with path.open("wb") as stream:
+        stream.write(header)
+        stream.truncate((len(header) + 31) // 32 * 32 + 13 * 1048576)
+    return gguf(path)["model_id"]
+
+
+def test_model_placement_uses_weight_offsets_and_real_device_budget(admin, local_server, tmp_path):
+    model = layered_model(tmp_path / "embedding.gguf")
+    devices = local_server / "devices"
+    devices.write_text(
+        "BLAS: Accelerate (0 MiB, 0 MiB free)\nCUDA0: A (16 MiB, 8 MiB free)\nCUDA1: B (16 MiB, 5 MiB free)"
+    )
+    url = "/api/v1/manager/models/placement"
+    args = {"model_id": model, "gpu_reserve_mb": 1}
+    snapshot = admin.get(url, params=args).json()
+    assert [d["id"] for d in snapshot["devices"]] == ["CUDA0", "CUDA1"]
+    assert snapshot["ram"]["total_bytes"] > 0
+    plan = snapshot["plan"]
+    assert plan["basis"] == "tensors" and plan["device"] == "CUDA0"
+    # The runtime counts one output layer in addition to the four GGUF blocks.
+    assert plan["gpu_weight_bytes"] == [n * 1048576 for n in (0, 1, 5, 8, 10, 11)]
+    assert plan["suggested_gpu_layers"] == 2
+    gpu1 = admin.get(url, params=args | {"gpu_device": "CUDA1"}).json()["plan"]
+    assert gpu1["suggested_gpu_layers"] == 1
+    experts = admin.get(url, params=args | {"n_cpu_moe": -1}).json()["plan"]
+    assert experts["suggested_gpu_layers"] == 3
+    assert admin.get(url, params=args | {"gpu_device": "CUDA9"}).status_code == 409
+    assert admin.get(url, params={"model_id": "missing"}).status_code == 404
+    assert not (local_server / "launches.jsonl").exists()
+    devices.unlink()
+    unknown = admin.get(url, params=args).json()
+    assert unknown["status"] == "unknown" and unknown["plan"]["suggested_gpu_layers"] is None
+
+
+def test_apple_unified_budget_is_not_added_to_available_ram(monkeypatch):
+    monkeypatch.setattr(placement.sys, "platform", "darwin")
+    monkeypatch.setattr(placement.platform, "machine", lambda: "arm64")
+    memory = placement.memory_snapshot(
+        "MTL0: Apple GPU (99999999 MiB, 99999999 MiB free)", installed=True
+    )
+    assert memory["devices"][0]["shared"]
+    assert memory["devices"][0]["available_bytes"] == memory["ram"]["available_bytes"]
+
+
+def test_adaptive_deployment_rechecks_vram_and_preserves_the_policy(
+    service, job, local_server, tmp_path
+):
+    model = layered_model(tmp_path / "reranker.gguf")
+    models = service.models
+    devices = local_server / "devices"
+    devices.write_text("CUDA0: First (16 MiB, 16 MiB free)")
+    assert models.placement(model, "CUDA0", 1, 0)["plan"]["suggested_gpu_layers"] == 5
+    spec = models.select("reranker", model, {"gpu_device": "CUDA0", "gpu_reserve_mb": 1})
+    devices.write_text("CUDA0: First (16 MiB, 8 MiB free)")
+    (local_server / "capacity").write_text("1")
+    loaded = models.load(job, spec)["profile"]
+    assert loaded["gpu_layer_initial"] == 2 and loaded["gpu_layer_limit"] == 1
+    assert loaded["offloaded_layers"] == 1 and loaded["offload_total"] == 5
+    attempts = [json.loads(row) for row in (local_server / "launches.jsonl").read_text().splitlines()]
+    assert [args[args.index("--gpu-layers") + 1] for args in attempts] == ["2", "1"]
+    assert all(args[args.index("--device") + 1] == "CUDA0" for args in attempts)
+    assert models.choose()[0]["reranker"]["n_gpu_layers"] == -1
+    devices.write_text("CUDA0: First (16 MiB, 0 MiB free)")
+    retry = models.load(job, slot="reranker")["profile"]
+    assert retry["gpu_layer_limit"] == 0 and retry["gpu_reserve_mb"] == 1
+    args = models.clients["reranker"].process.args
+    assert args[args.index("--device") + 1] == "none"
 
 
 @pytest.fixture
@@ -145,6 +240,12 @@ version = Path("version.txt").read_text()
 if sys.argv[1:] == ["--version"]:
     print(version)
     sys.exit()
+if sys.argv[1:] == ["--list-devices"]:
+    if not Path("devices").is_file():
+        sys.exit("unknown option")
+    print("Available devices:")
+    print(Path("devices").read_text())
+    sys.exit()
 args=sys.argv
 def get(flag):
     return args[args.index(flag)+1]
@@ -156,6 +257,7 @@ if Path("capacity").exists():
     limit = int(get("--gpu-layers"))
     if limit < 0 or limit > int(Path("capacity").read_text()):
         sys.exit("CUDA error: out of memory")
+    print(f"offloaded {limit}/5 layers to GPU", flush=True)
 assert get("--host")=="127.0.0.1"
 assert int(get("--ubatch-size"))>=int(get("--ctx-size"))//int(get("--parallel"))
 class Handler(BaseHTTPRequestHandler):

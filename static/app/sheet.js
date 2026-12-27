@@ -1,6 +1,7 @@
 // 从首页下方弹出的正文。平时一栏，也可以把另一份放到右边，两份并排读。
 
 import { api } from "./api.js";
+import { appPath, sitePath } from "./paths.js";
 import { h, $, put, icon, num, pages, purgeText, empty, roam } from "./dom.js";
 import { recents, store } from "./prefs.js";
 import { contents } from "./books.js";
@@ -104,7 +105,7 @@ function createColumn({ url, bookOf, hits, place, done }) {
         remember(doc, section);
         cached.section = section;
         const { content, firstHit } = sectionContent(doc, tree, node, section, chunkId, cached.url);
-        full.href = readUrl(docId, node.section_id, firstHit && chunkId);
+        full.href = sitePath(readUrl(docId, node.section_id, firstHit && chunkId));
         full.hidden = false;
         put(article, content);
         body.scrollTop = 0;
@@ -115,7 +116,7 @@ function createColumn({ url, bookOf, hits, place, done }) {
       } catch (e) {
         if (e.name === "AbortError" || !ctx.current()) return true;
         if (!cached) put(title, "没有打开");
-        const again = empty("内容没有加载出来", e.message, h("button", { class: "btn", onclick: () => ctx.go(location.pathname + location.search) }, "重试"));
+        const again = empty("内容没有加载出来", e.message, h("button", { class: "btn", onclick: () => ctx.go(appPath() + location.search) }, "重试"));
         put(article, e.status === 404 ? ctx.missing?.() ?? empty("找不到这份文档", "它可能已被清理，或者链接有误。") : again);
         if (opening) body.focus({ preventScroll: true });
       } finally {

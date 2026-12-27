@@ -1,4 +1,4 @@
-"""Local administration and the original search/sync/stats/shutdown commands."""
+"""Local account setup and service commands over loopback or a reverse proxy."""
 
 import argparse
 import getpass
@@ -10,10 +10,16 @@ import requests
 
 from rag.auth import set_account, setup_code
 from rag.config import Problem, Settings
+from rag.forwarded import base_url
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--base-url",
+        default=os.getenv("RAG_BASE_URL"),
+        help="服务根地址，可含反向代理子路径。默认使用本机配置的端口。",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("search", "context"):
         query = commands.add_parser(name)
@@ -39,7 +45,17 @@ def main():
     account.add_argument("--username")
     args = vars(parser.parse_args())
     command = args.pop("command")
-    settings = Settings()
+    remote = args.pop("base_url")
+    if remote:
+        if command in ("setup-code", "set-password"):
+            raise Problem("账户初始化和密码重设只能在服务所在电脑运行，请移除远程地址设置。")
+        try:
+            base = base_url(remote)
+        except ValueError:
+            raise Problem("无效的服务根地址，请填写不含凭证和查询参数的 HTTP(S) 地址。") from None
+    else:
+        settings = Settings()
+        base = f"http://127.0.0.1:{settings.cfg.server.port}"
     if command == "setup-code":
         print(setup_code(settings))
         return
@@ -53,24 +69,30 @@ def main():
     token = os.getenv("RAG_API_TOKEN")
     client = requests.Session()
     client.trust_env = False
+    if remote and os.getenv("REQUESTS_CA_BUNDLE"):
+        client.verify = os.environ["REQUESTS_CA_BUNDLE"]
     if token:
         client.headers["Authorization"] = "Bearer " + token
     endpoint = "api/v1/context" if command == "context" else command
-    url = f"http://127.0.0.1:{settings.cfg.server.port}/{endpoint}"
+    url = f"{base}/{endpoint}"
     try:
         response = client.request(
             "GET" if command == "stats" else "POST",
             url,
             json=args or None,
             timeout=args.get("timeout_seconds", 110) + 10,
+            allow_redirects=False,
         )
+        if response.is_redirect:
+            raise Problem("服务返回重定向，请检查外部协议、端口和反向代理子路径。")
         print(json.dumps(response.json(), ensure_ascii=False, indent=2))
         if not response.ok:
             return 1
     except (requests.RequestException, ValueError) as exc:
-        # Only a refused connection proves that nothing is running.
+        # A remote connection failure says nothing about the backend process.
         if (
             command == "shutdown"
+            and not remote
             and isinstance(exc, requests.ConnectionError)
             and not isinstance(exc, requests.Timeout)
         ):

@@ -1,4 +1,5 @@
 import { api, query } from "./api.js";
+import { appPath, sitePath } from "./paths.js";
 import { h, $, put, icon, ago, num, purgeText, roam, toast } from "./dom.js";
 import { recents, store } from "./prefs.js";
 import { createGraph } from "./graph.js";
@@ -64,7 +65,7 @@ export async function network(ctx) {
   const at = Object.fromEntries(["folder", "book", "doc", "section", "chunk", "doc2", "section2", "chunk2", "q", "ranking"].map((k) => [k, ctx.params.get(k)?.trim() || null]));
   unfolded = PHONE.matches && ctx.params.get("view") === "map" ? "map" : null;
   if (!unfolded && listFirst() && !at.doc && !at.folder && !at.book) { leave(); return home(ctx, "", PHONE.matches && mapCard); }
-  ctx.onCleanup(() => { if (location.pathname !== "/" || (new URLSearchParams(location.search).get("q") && !searchInPlace())) leave(); });
+  ctx.onCleanup(() => { if (appPath() !== "/" || (new URLSearchParams(location.search).get("q") && !searchInPlace())) leave(); });
   if (!mounted || !ctx.main.contains(mounted.root)) {
     leave();
     document.title = "知识库";
@@ -402,7 +403,7 @@ function mount(ctx, summary, first) {
         describe();
         // 打开处理中的文档时没有目录，完成后补载正文，不能一直停在“正在处理”。
         if (opened?.status === "processing" && now.has(at.doc) && now.get(at.doc).status !== "processing") {
-          ctx.go(location.pathname + location.search);
+          ctx.go(appPath() + location.search);
         }
       }
       for (const d of now.values()) {
@@ -499,7 +500,7 @@ function mount(ctx, summary, first) {
     added(saved) { for (const s of saved) waiting.add(s.doc_id); refresh(); },
     async show(now, next) {
       const book = data.books.find((b) => (next.book ? b.book_id === next.book : b.whole_folder && b.folder.id === next.folder));
-      const from = at.doc && spot({ doc: at.doc, section: at.section, chunk: at.chunk });
+      const from = at.doc && sitePath(spot({ doc: at.doc, section: at.section, chunk: at.chunk }));
       at = { ...next, folder: book?.folder.id || (!solo() && data.folders.some((f) => f.id === next.folder) ? next.folder : null), book: book?.book_id || null };
       peek.hide();
       if (input.value.trim() !== (at.q || "")) input.value = at.q || "";

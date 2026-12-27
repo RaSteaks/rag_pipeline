@@ -2,7 +2,6 @@
 
 import hashlib
 import hmac
-import ipaddress
 import secrets
 import threading
 import time
@@ -11,8 +10,10 @@ from collections import deque
 from fastapi import Request
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
+from starlette.routing import Match
 
 from .config import Problem, atomic
+from .forwarded import PROXY_HEADERS, base_url, connection
 
 COOKIE = "rag_session"
 CSP = (
@@ -69,7 +70,7 @@ def setup_code(settings):
 
 
 def is_guest(role, mode, public_read):
-    return role == "anonymous" and mode == "public" and public_read
+    return role == "anonymous" and mode != "local" and public_read
 
 
 def allowed(path, role, mode, public_read):
@@ -97,8 +98,12 @@ class Auth:
 
     @property
     def mode(self):
-        # While transitioning from public to local the listening socket is still public.
-        return "public" if "public" in (self.settings.mode, self.settings.cfg.access.mode) else "local"
+        # Never grant anonymous local access while a previously exposed
+        # listener is still running or a new external mode is taking effect.
+        modes = (self.settings.mode, self.settings.cfg.access.mode)
+        if "public" in modes:
+            return "public"
+        return "proxy" if "proxy" in modes else "local"
 
     def session(self, role):
         cfg = self.settings.cfg.access
@@ -155,7 +160,8 @@ class Auth:
         response.set_cookie(
             COOKIE,
             cookie,
-            secure=request.state.proto == "https",
+            path=request.state.connection.prefix or "/",
+            secure=request.state.connection.scheme == "https",
             httponly=True,
             samesite="lax",
             max_age=86400,
@@ -163,26 +169,31 @@ class Auth:
         return self.session("admin")
 
 
-def client_info(request, proxies):
-    source = request.client.host if request.client else ""
-    proto = request.url.scheme
-    trusted = False
-    networks = [ipaddress.ip_network(p, strict=False) for p in proxies]
-    try:
-        if any(ipaddress.ip_address(source) in net for net in networks):
-            trusted = True
-            forwarded = request.headers.get("x-forwarded-proto", "").split(",")[-1].strip().lower()
-            if forwarded in ("http", "https"):
-                proto = forwarded
-            for address in reversed(request.headers.get("x-forwarded-for", "").split(",")):
-                if not address.strip():
-                    continue
-                source = str(ipaddress.ip_address(address.strip()))
-                if not any(ipaddress.ip_address(source) in net for net in networks):
-                    break
-    except ValueError:
-        pass
-    return source, proto, trusted
+def route_path(scope, client):
+    """Give routing, permissions and redirects the same view of the public mount."""
+    path = scope["path"]
+    prefix = client.prefix
+    if prefix:
+        # Support gateways that strip the prefix as well as ones that pass it
+        # through. Starlette expects the full path and removes root_path itself.
+        included = path == prefix or path.startswith(prefix + "/")
+        if included and not scope.get("root_path"):
+            # A mount may share a name with a route, e.g. /manager/manager/logs.
+            # Prefer a valid native route after proxy stripping. Ask the actual
+            # router so new endpoints don't need a second route table here.
+            probe = scope | {"path": path.rstrip("/") or "/"}
+            included = not any(r.matches(probe)[0] == Match.FULL for r in scope["app"].routes)
+        if included:
+            path = path[len(prefix) :] or "/"
+        elif "raw_path" in scope:
+            scope["raw_path"] = prefix.encode("ascii") + scope["raw_path"]
+        scope["path"] = prefix + path
+        scope["root_path"] = prefix
+    if client.forwarded:
+        scope["scheme"] = client.scheme
+        scope["headers"] = [(k, v) for k, v in scope["headers"] if k != b"host"]
+        scope["headers"].append((b"host", client.host.encode("ascii")))
+    return path
 
 
 class Security:
@@ -194,7 +205,8 @@ class Security:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         request = Request(scope)
-        path = scope["path"].rstrip("/") or "/"
+        cfg = self.auth.settings.cfg.access
+        path = ""
 
         async def secure(message):
             if message["type"] == "http.response.start":
@@ -209,10 +221,15 @@ class Security:
                 )
             await send(message)
 
-        cfg = self.auth.settings.cfg.access
-        source, proto, trusted = client_info(request, cfg.trusted_proxies)
-        request.state.source = source
-        request.state.proto = proto
+        try:
+            client = connection(request, cfg)
+        except ValueError:
+            return await error(Problem("站点地址或反向代理转发头无效。", 400))(scope, receive, secure)
+        route = route_path(scope, client)
+        path = route.rstrip("/") or "/"
+        request.state.source = client.source
+        request.state.connection = client
+        request.state.route = route
         role = (
             await run_in_threadpool(self.auth.identify, request)
             if COOKIE in request.cookies
@@ -222,20 +239,31 @@ class Security:
         mode = self.auth.mode
         request.state.guest = is_guest(role, mode, cfg.public_read)
         try:
-            if (
-                mode == "local"
-                and request.url.hostname not in ("127.0.0.1", "localhost", "::1", "testserver")
-                and not trusted
+            if mode == "local" and (
+                client.forwarded
+                or request.url.hostname not in ("127.0.0.1", "localhost", "::1", "testserver")
+                # A gateway can replace Host with the loopback address. Even
+                # ignored headers must not grant anonymous access to local data.
+                or role == "anonymous"
+                and any(k in request.headers for k in PROXY_HEADERS)
+                and not allowed(path, role, "public", False)
             ):
-                raise Problem("本地模式仅允许通过回环地址访问。", 403)
+                raise Problem("仅本机模式不接受代理访问，请先在本机设置反向代理或外部访问。", 403)
             if not allowed(path, role, mode, cfg.public_read):
                 if role == "anonymous":
                     raise Problem("请先登录管理员账户。", 401)
                 raise Problem("此操作需要管理员登录。", 403)
             if request.method not in ("GET", "HEAD", "OPTIONS") and role != "api":
-                origin = request.headers.get("origin")
-                if origin and origin.lower() != f"{proto}://{request.headers.get('host', '')}".lower():
-                    raise Problem("请求来源与当前站点不符。", 403)
+                origins = request.headers.getlist("origin")
+                if origins:
+                    try:
+                        same_origin = len(origins) == 1 and base_url(origins[0]) == client.origin
+                    except ValueError:
+                        same_origin = False
+                    if not same_origin:
+                        raise Problem(
+                            "请求来源与当前站点不符，请检查可信代理、外部协议、域名和端口。", 403
+                        )
                 if (role == "admin" or path.startswith(AUTH)) and request.headers.get(
                     "x-requested-with"
                 ) != "rag":
@@ -243,7 +271,7 @@ class Security:
             if len(scope["query_string"]) > 8192 or len(path) > 4096:
                 raise Problem("请求地址过长。", 413)
             # Only this authenticated endpoint counts actual bytes as it streams to disk.
-            if role == "admin" and request.method == "POST" and scope["path"] == UPLOAD:
+            if role == "admin" and request.method == "POST" and route == UPLOAD:
                 return await self.app(scope, receive, secure)
             body = bytearray()
             while True:

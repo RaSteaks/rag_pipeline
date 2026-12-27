@@ -1,4 +1,5 @@
 import { api, query } from "./api.js";
+import { appPath, sitePath } from "./paths.js";
 import { h, $, put, icon, num, pages, present, purgeText, empty, toast } from "./dom.js";
 import { contents, spots, STATE, trail } from "./books.js";
 import { css as tintOf } from "./glass.js";
@@ -266,9 +267,11 @@ export function sectionContent(doc, tree, node, section, chunkId, url) {
     }
     const el = h("div", { class: `block ${block.type}`, dataset: { page: block.page || page || "", chunk: block.chunk_ids?.[0] || "" } }, renderMarkdown(block.markdown));
     // 正文里指向其他文档的链接，在首页弹出的正文里点开时也留在首页
-    for (const a of el.querySelectorAll('a[href^="/read/"]')) {
-      const to = new URL(a.href);
-      a.setAttribute("href", url(to.searchParams.get("section"), decodeURIComponent(to.pathname.slice(6))));
+    for (const a of el.querySelectorAll('a[href^="/"]:not([target])')) {
+      const path = appPath(a.pathname);
+      if (!path?.startsWith("/read/")) continue;
+      const sectionId = new URLSearchParams(a.search).get("section");
+      a.href = sitePath(url(sectionId, decodeURIComponent(path.slice(6))));
     }
     const hit = chunkId && block.chunk_ids?.includes(chunkId);
     const hitPage = hit && block.chunk_pages?.[chunkId];
@@ -319,7 +322,7 @@ export function sectionContent(doc, tree, node, section, chunkId, url) {
 
 async function showSection(ctx, state, node, chunkId) {
   const { doc, tree, view } = state;
-  ctx.onCleanup(() => { if (!document.contains(view.root) || !location.pathname.startsWith("/read/")) { state.dispose(); cached = null; } });
+  ctx.onCleanup(() => { if (!document.contains(view.root) || !appPath().startsWith("/read/")) { state.dispose(); cached = null; } });
   showToc(state, node);
   view.edge.move(node);
   view.article.setAttribute("aria-busy", "true");
@@ -370,7 +373,7 @@ function sidePanel(ctx, state, section, base) {
   const related = h("section", { class: "related", hidden: true });
   let current = 0;
   let timer = null;
-  const src = (page, width) => `/api/v1${base}/pages/${page}?width=${width}`;
+  const src = (page, width) => sitePath(`/api/v1${base}/pages/${page}?width=${width}`);
   const label = h("span");
   const img = h("img", { alt: "", decoding: "async" });
   const failed = h("p", { class: "meta", hidden: true }, "这一页的原图无法显示。");

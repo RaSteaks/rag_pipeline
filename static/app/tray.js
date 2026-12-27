@@ -1,6 +1,7 @@
 // 证据：把要用的几段收在一起，排序、写备注，再整理成带编号的引文或交给 AI。只存在这个浏览器里，访客和管理员分开存。
 
 import { api, query } from "./api.js";
+import { sitePath } from "./paths.js";
 import { h, icon, num, purgeText, put, toast } from "./dom.js";
 import { heap, slice, tints } from "./glass.js";
 import { renderMarkdown } from "./markdown.js";
@@ -129,7 +130,7 @@ export function mountTray() {
     const note = h("textarea", { class: "proof-note", rows: 1, placeholder: "写点备注", "aria-label": `第 ${i + 1} 条的备注`, oninput: () => { item.note = note.value.trim(); save(); grow(); } });
     const grow = () => { note.style.height = "auto"; note.style.height = `${note.scrollHeight + 2}px`; };
     note.value = item.note || "";
-    const from = h("a", { class: "proof-from", href: link(item), onclick: () => { from.href = place(item); } }, source(item));
+    const from = h("a", { class: "proof-from", href: link(item), onclick: () => { from.href = sitePath(place(item)); } }, source(item));
     const el = h("li", { class: "proof", dataset: { id: item.id } },
       h("button", { type: "button", class: "grab", "aria-label": `第 ${i + 1} 条，拖动或按上下键调整顺序` }, slice(tint(item.folder), 0.3), h("span", {}, num(i + 1))),
       h("div", {}, text, more, from, tag(item), note),

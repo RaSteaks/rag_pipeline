@@ -241,6 +241,7 @@ def router(s):
     @api.get(SECTION)
     def section(doc_id: str, section_id: str, request: Request):
         doc = get(doc_id, request)
+        prefix = request.state.connection.prefix
         row = db.one(
             """SELECT section_id,title,path,page_start,page_end,synthetic,position FROM sections
                       WHERE doc_id=? AND section_id=?""",
@@ -273,9 +274,9 @@ def router(s):
                     b.update(row_pages=row_pages, chunk_pages=pages)
             b["markdown"] = display(b["markdown"], b["type"], doc["format"])
             if b["type"] == "image" and doc["format"] != "md":
-                b["markdown"] = b["markdown"].replace("](assets/", f"]({DOC}/{doc_id}/assets/")
+                b["markdown"] = b["markdown"].replace("](assets/", f"]({prefix}{DOC}/{doc_id}/assets/")
         if doc["format"] == "md":
-            markdown_links.rewrite(db, doc, blocks, guest=request.state.guest)
+            markdown_links.rewrite(db, doc, blocks, guest=request.state.guest, prefix=prefix)
         row["blocks"] = blocks
         for name, delta in (("prev", -1), ("next", 1)):
             row[name] = db.one(
@@ -381,6 +382,6 @@ def router(s):
 
     @api.post("/api/v1/context")
     def context(body: ContextRequest, request: Request):
-        return build_context(s, body, guest=request.state.guest)
+        return build_context(s, body, guest=request.state.guest, prefix=request.state.connection.prefix)
 
     return api

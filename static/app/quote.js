@@ -3,6 +3,7 @@
 import { h, icon, pages, put } from "./dom.js";
 import { plain, renderMarkdown } from "./markdown.js";
 import { readUrl } from "./browse.js";
+import { sitePath } from "./paths.js";
 
 const MATH = ".math-inline, .math-display";
 const SKIP = ".crumbs, .turn, .children, .page-mark";
@@ -179,7 +180,7 @@ export function stillThere(item, section) {
 }
 
 export const source = (item) => [item.book?.title, item.title, item.path.filter((t) => t !== item.title && t !== item.book?.title).join(" › "), item.pages && pages(...item.pages)].filter(Boolean).join("，");
-export const link = (item) => new URL(readUrl(item.doc, item.section, item.chunk), location.origin).href;
+export const link = (item) => new URL(sitePath(readUrl(item.doc, item.section, item.chunk)), location.origin).href;
 const credit = (item) => `[${source(item).replace(/[[\]]/g, "\\$&")}](${link(item)})`;
 
 /* 单独一条：引用块，最后一行是出处 */

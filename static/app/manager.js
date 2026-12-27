@@ -1,4 +1,5 @@
-import { api, toLogin } from "./api.js";
+import { api, isOffline, toLogin } from "./api.js";
+import { appPath, sitePath } from "./paths.js";
 import { h, $, put, icon, empty, dialog, field, toast, navigation } from "./dom.js";
 import overview from "./manager/overview.js";
 import models from "./manager/models.js";
@@ -24,7 +25,8 @@ let token = 0;
 const url = (id) => (id ? `/manager/${id}` : "/manager");
 
 export function go(target) {
-  if (target !== location.pathname + location.search) history.pushState({}, "", target);
+  const path = sitePath(target);
+  if (path !== location.pathname + location.search) history.pushState({}, "", path);
   scrollTo(0, 0);
   return route();
 }
@@ -35,36 +37,70 @@ function nav(active) {
   $("[aria-current]", $("#sections"))?.scrollIntoView({ block: "nearest" });
 }
 
-// 离线提示：更新或重启期间服务会短暂断开
+// 同一栏目可能同时刷新模型和任务。各自恢复后才能撤掉离线提示。
+const disconnected = new Set();
 let offline = null;
-function connection(ok) {
-  if (ok) { offline?.remove(); offline = null; } else if (!offline) {
+function connection(source, ok) {
+  if (ok) disconnected.delete(source);
+  else disconnected.add(source);
+  if (!disconnected.size) { offline?.remove(); offline = null; } else if (!offline) {
     offline = h("p", { class: "offline", role: "status" }, "与服务的连接中断，正在重试。更新或重启期间这是正常现象。");
     $("#topbar").after(offline);
   }
+}
+
+// 首次读取会话或栏目时，常规轮询尚未启动。只重试这条 GET，不重放表单或任务。
+async function initialGet(path, options) {
+  const source = Symbol();
+  let delay = 1500;
+  try {
+    for (;;) {
+      try {
+        return await api(path, options);
+      } catch (e) {
+        if (!isOffline(e)) throw e;
+        connection(source, false);
+        await new Promise((resolve) => {
+          const timer = setTimeout(done, delay);
+          function done() {
+            clearTimeout(timer);
+            options.signal?.removeEventListener("abort", done);
+            resolve();
+          }
+          options.signal?.addEventListener("abort", done, { once: true });
+        });
+        options.signal?.throwIfAborted();
+        delay = Math.min(30000, delay * 2);
+      }
+    }
+  } finally { connection(source, true); }
 }
 
 async function route() {
   const mine = (token += 1);
   cleanups.forEach((fn) => fn());
   cleanups = [];
-  const id = location.pathname.replace(/^\/manager\/?/, "").replace(/\/$/, "");
+  const path = appPath();
+  const id = path.replace(/^\/manager\/?/, "").replace(/\/$/, "");
   const section = SECTIONS.find((s) => s[0] === id);
   nav(id);
-  if (!section && location.pathname === "/manager/overview") { location.replace("/manager"); return; }
+  if (!section && path === "/manager/overview") { location.replace(sitePath("/manager")); return; }
   if (!section) { put(main, empty("没有这个栏目", "", h("a", { class: "btn", href: "/manager" }, "回到概览"))); return; }
   document.title = `${section[1]} - 管理`;
   const abort = new AbortController();
   cleanups.push(() => abort.abort());
+  let initializing = true;
   const ctx = {
     main, go, params: new URLSearchParams(location.search), signal: abort.signal,
     current: () => mine === token,
     onCleanup: (fn) => cleanups.push(fn),
-    get: (path) => api(path, { signal: abort.signal }),
+    get: (path) => initializing ? initialGet(path, { signal: abort.signal }) : api(path, { signal: abort.signal }),
     // 页面隐藏时暂停。单个任务可以在结束时停止轮询，无需等到切换栏目。
-    poll(fn, ms) {
+    poll(fn, ms, { optional = false } = {}) {
       if (abort.signal.aborted) return;
+      initializing = false;
       let timer = null;
+      let delay = ms;
       let running = false;
       let stopped = false;
       const run = async () => {
@@ -72,17 +108,24 @@ async function route() {
         if (stopped || running) return;
         if (!document.hidden) {
           running = true;
-          try { await fn(stop); connection(true); } catch (e) {
-            if (e.name === "AbortError") return;
-            connection(e.status !== 0);
-            if (e.status !== 0) console.warn(e);
+          try {
+            await fn(stop);
+            delay = ms;
+            if (!optional) connection(stop, true);
+          } catch (e) {
+            if (stopped || e.name === "AbortError") return;
+            if (!optional) connection(stop, !isOffline(e));
+            if (!optional && e.code === "invalid_response" && delay === ms) toast(e.message, "error");
+            if (!isOffline(e) && e.code !== "invalid_response") console.warn(e);
+            delay = Math.min(30000, delay * 2);
           } finally { running = false; }
         }
-        if (!stopped) timer = setTimeout(run, ms);
+        if (!stopped) timer = setTimeout(run, delay);
       };
       const wake = () => { if (!document.hidden) run(); };
       const stop = () => {
         stopped = true;
+        if (!optional) connection(stop, true);
         clearTimeout(timer);
         document.removeEventListener("visibilitychange", wake);
         abort.signal.removeEventListener("abort", stop);
@@ -97,8 +140,9 @@ async function route() {
     await section[2](ctx);
   } catch (e) {
     if (e.name === "AbortError" || !ctx.current()) return;
+    abort.abort();
     put(main, h("h1", {}, section[1]), empty("没有读取到数据", e.message, h("button", { class: "btn", onclick: route }, "重试")));
-  }
+  } finally { initializing = false; }
 }
 
 async function logout() {
@@ -109,7 +153,7 @@ async function logout() {
     toast(`退出登录失败，${e.message}`, "error");
     return;
   }
-  location.assign("/");
+  location.assign(sitePath("/"));
 }
 
 function account(session) {
@@ -135,14 +179,16 @@ function account(session) {
 document.addEventListener("click", (event) => {
   const a = event.target.closest("a[href]");
   if (!a || event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  if (a.origin !== location.origin || !/^\/manager(\/|$)/.test(a.pathname) || a.target === "_blank") return;
+  const path = appPath(a.pathname);
+  if (a.origin !== location.origin || !/^\/manager(\/|$)/.test(path) || a.target === "_blank" || a.hasAttribute("download")) return;
+  if (a.hash && a.pathname === location.pathname && a.search === location.search) return;
   event.preventDefault();
-  go(a.pathname + a.search);
+  go(path + a.search);
 });
 addEventListener("popstate", route);
 
 try {
-  const session = await api("/auth/session", { redirect: false });
+  const session = await initialGet("/auth/session", { redirect: false });
   if (session.role !== "admin") toLogin();
   else {
     put($("#topbar"), h("a", { class: "brand", href: "/manager", "aria-label": "管理" }, h("img", { src: "/static/art/manager.webp", alt: "", width: "30", height: "30" }), h("span", {}, "管理")),

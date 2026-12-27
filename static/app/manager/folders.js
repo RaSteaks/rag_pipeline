@@ -102,7 +102,7 @@ export default async function folders(ctx) {
       legacy.dataset.n = old.items.length;
       put(legacy, `发现 ${num(old.items.length)} 处旧版索引文件，新版不再使用。 `, h("a", { href: "/manager/indexes" }, "查看位置"));
     }
-  }, 5000);
+  }, 5000, { optional: true });
 
   async function refresh() {
     try {

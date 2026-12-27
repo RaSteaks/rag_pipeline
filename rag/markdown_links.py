@@ -161,7 +161,7 @@ def document_at(db, doc, path, *, guest=False):
     )
 
 
-def rewrite(db, doc, blocks, *, guest=False):
+def rewrite(db, doc, blocks, *, guest=False, prefix=""):
     @lru_cache(maxsize=128)
     def destination(path):
         return document_at(db, doc, path, guest=guest)
@@ -186,7 +186,7 @@ def rewrite(db, doc, blocks, *, guest=False):
                 url = "/read/" + target["doc_id"]
                 if anchor and (section := sections(target["doc_id"]).get(anchor.casefold())):
                     url += "?section=" + section
-            parts.extend((text[last:start], url))
+            parts.extend((text[last:start], prefix + url))
             last = end
         if parts:
             block["markdown"] = "".join(parts) + text[last:]

@@ -22,7 +22,7 @@
 | `/manager`、`/manager/{section}` | `manager.html` | 仅外壳，不含敏感数据；数据接口负责鉴权 |
 | `/login` | `login.html` | 登录及首次设置，`?next=` 只接受站内路径 |
 
-模板只用到 `asset('app/…')`（返回不含域名的 `/static/…` 路径，HTTPS 反向代理后也有效）和变量 `asset_version`（用于缓存刷新）。
+文中的页面和 API 路径相对于服务根地址。挂载在 `https://kb.example.com:8901/rag` 时，管理页面为 `/rag/manager/models`，对应接口为 `/rag/api/v1/manager/models`。模板按请求提供 `base_path`、`asset('app/…')` 和 `asset_version`。静态资源、文档内链接、图片、下载和 `/api/v1/context` 的 `evidence[].url` 都带当前挂载前缀。登录参数 `next` 应包含此前缀，跨站、越出挂载路径或含父目录段的跳转返回 422。
 CSP：`default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'`。前端不使用内联脚本、内联样式或第三方域名。`/static` 响应带 `Cache-Control: no-cache`（配合 ETag 校验），保证更新代码后不会混用新旧脚本。
 
 ## 3. 通用规则
@@ -31,37 +31,47 @@ CSP：`default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self';
 - 成功直接返回对象。失败使用恰当的 HTTP 状态码，响应体为 `{"error":{"code":"snake_case","message":"给用户看的中文"}}`。
 - 401 `login_required`（未登录或会话失效）、`wrong_password`（密码输错，会话仍有效）；403 `forbidden`；409 `conflict` 类；422 `invalid_request`；429 `too_many_attempts`（带 `Retry-After`）；503 `not_ready`。
 - 列表接口支持 `limit`、`offset`，返回 `{"items":[],"total":0}`。
-- 使用 cookie 的写请求必须带 `X-Requested-With: rag`，且 `Origin`（若有）与站点一致。
+- 登录、首次设置和管理员会话的写请求必须带 `X-Requested-With: rag`。非 Bearer 身份的写请求如带 `Origin`，必须与服务识别的外部协议、主机及端口一致，默认端口归一化后比较。挂载前缀不属于 Origin。
 - 耗时操作返回 202 `{"job_id":"..."}`，前端轮询 `GET /api/v1/manager/jobs/{id}`。
 
 ## 4. 访问控制
 
-两种模式 `access.mode`：
+服务通过 `access.mode` 决定监听地址和访问权限。
 
-- `local`（默认）：只监听回环地址。阅读接口与 `/search` `/sync` `/status` `/stats` 可匿名使用（保持现状）。其余旧接口（`/config/*` `/logs` `/reload-config` `/shutdown`）改为需要管理员会话，或在下述范围内使用 Bearer token。
-- `public`：允许外网访问，监听 `0.0.0.0`。除 `/health`、登录、静态资源和页面外壳外都需要会话或 Bearer token。`access.public_read=true` 时开启访客模式：未登录也能使用阅读接口（library、`/api/v1/search`、`/api/v1/context`），但只限对访客开放的文件夹，也不能下载原文件。不能依据来源是回环地址而放行，因为反向代理和内网穿透都表现为回环。未设置密码时拒绝启用 public，也拒绝以 public 启动。
+- `local`（默认）只监听 `127.0.0.1`。本机可匿名使用阅读接口与 `/search`、`/sync`、`/status`、`/stats`。禁止通过代理发布此模式。
+- `proxy` 只监听 `127.0.0.1`，供同机反向代理或隧道使用。额外信任回环地址转发的请求。
+- `public` 监听 `0.0.0.0`，适用于跨机代理或局域网直连。
+
+`proxy` 和 `public` 都要求已设置管理员密码。除健康检查、认证入口、静态资源、页面外壳和明确开放给访客的内容外，数据接口需要管理员会话或相应的令牌权限。切回 `local` 后，服务重启前仍执行外部访问的鉴权规则。
 
 身份：
 
-- 管理员会话（cookie：HttpOnly、SameSite=Lax、HTTPS 时 Secure）：全部权限。
+- 管理员会话 `rag_session` 有全部权限。Cookie 设置 HttpOnly、SameSite=Lax，按外部协议决定 Secure。登录和退出使用相同的 Path，即挂载前缀或 `/`。
 - Bearer `api_token`：阅读、检索、`/sync`、`/status`、`/stats`、`/reload-config`、`/shutdown`。不能访问 `/api/v1/manager/*`、`/config/*`、`/logs`。
 - `/api/v1/manager/*` 在任何模式下都需要管理员会话。
 
-仅当 `access.trusted_proxies` 命中时才采信 `X-Forwarded-Proto/For`。登录按来源和全局限速，失败信息不区分用户名与密码。改密码后旧会话全部失效。首次设置需要一次性设置码：服务启动且无密码时生成，打印在本机控制台，也可用 `python cli.py setup-code` 查看；设置成功即作废。也支持 `python cli.py set-password`。
+登录按来源和全局限速，失败信息不区分用户名与密码。改密码后旧会话全部失效。首次设置需要一次性设置码，服务启动且无密码时生成，打印在本机控制台，也可用 `python cli.py setup-code` 查看。设置成功即作废。重置密码可用 `python cli.py set-password`。这两个命令仅支持本机配置。
 
 任何接口和日志都不得返回 `api_key`、`password_hash`、`session_secret`、`api_token` 明文；配置原文中以 `"********"` 代替，保存时遇到该占位符保留原值。
 
 ```
 GET  /api/v1/auth/session   -> {authenticated, role:"admin"|"api"|"anonymous", username|null,
-                               setup_required, can_read, guest, access_mode}
+                               setup_required, can_read, guest, access_mode:"local"|"proxy"|"public"}
 POST /api/v1/auth/login     {username,password}               -> session 对象
 POST /api/v1/auth/setup     {setup_code,username,password}    -> session 对象（密码至少 10 位）
 POST /api/v1/auth/logout
 ```
 
+### 反向代理
+
+- 只有直接连接后端的代理命中 `access.trusted_proxies` 中的 IP 或 CIDR，或在 `proxy` 模式下来自回环地址时，才采信转发头。多级代理从最右侧向前检查地址，遇到首个不可信来源即停止。入口代理应覆盖客户端传来的转发头。
+- 使用 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host` 和 `X-Forwarded-Port`。外部 Host 已带端口时优先使用其中的端口。没有这四类头时，支持 `Forwarded` 的 `for`、`proto`、`host` 字段。无地址链时可用 `X-Real-IP`。子路径由 `X-Forwarded-Prefix` 指定，建议由代理剥离该前缀后再向后端转发。
+- 可选 `access.proxy_url` 以固定的 HTTP(S) 站点根地址覆盖外部协议、主机、端口和挂载前缀，仅适用于可信且带转发头的请求。空字符串恢复自动识别。地址不得包含凭证、查询或片段。挂载路径用 `/` 分隔，只允许英文字母、数字、`.`、`_`、`~`、`-`，不接受空段、`.`、`..` 或百分号转义。无效的代理站点地址或路径前缀会触发 400。
+- 示例和故障排查见 [反向代理部署与排错](reverse-proxy.md)。
+
 ### 访客模式
 
-访客是 `public` 模式下、`access.public_read=true` 时没有登录也没有令牌的请求，`session.guest` 为 true。其他情况 `guest` 为 false。`local` 模式的匿名访问就是本机使用者，范围不变。管理员和接口令牌不受限制。
+访客是 `proxy` 或 `public` 模式下、`access.public_read=true` 时没有登录也没有令牌的请求，`session.guest` 为 true。其他情况 `guest` 为 false。`local` 模式的匿名访问就是本机使用者，范围不变。管理员和接口令牌不受访客文件夹范围限制。
 
 - 文件夹新增 `guest_access`（配置项 `knowledge_sources[].guest_access`，默认 `false`）。访客只能看到和搜索 `enabled` 且 `guest_access` 都为 true 的文件夹。升级后的旧配置没有此项，一律视为不开放，需要管理员逐个选择。
 - 范围由服务端决定，请求参数不能扩大。未开放的文件夹、书、文档、章节、图片和原页，对访客的响应与不存在时完全一致：详情类 404，列表和搜索为空结果，不返回“无权查看”。
@@ -240,6 +250,7 @@ ModelState = {state:"not_selected"|"loading"|"ready"|"failed"|"stopped"|"disable
 Profile = {name,runtime,architecture|null,n_ctx_train|null,n_ctx|null,max_input_tokens,n_embd|null,
            n_params|null,size_bytes|null,quantization|null,pooling|null,latency_ms,
            n_layer?,is_moe?,n_expert?,n_expert_used?,parallel?,n_gpu_layers?,gpu_layer_limit?,n_cpu_moe?,
+           gpu_layer_initial?,gpu_device?,gpu_device_used?,gpu_reserve_mb?,offloaded_layers?,offload_total?,
            checks:[{name,ok,detail}],detected_at}
 GET  /models -> {llama_server:{configured_path,found,path|null,version|null}, directories:[],
                  items:[{model_id,name,path,size_bytes,role:"embedding"|"reranker"|"other",
@@ -248,7 +259,12 @@ GET  /models -> {llama_server:{configured_path,found,path|null,version|null}, di
                  embedding:ModelState, reranker:ModelState,
                  candidate:{model:ModelState,job_id|null}|null}
 PUT  /models/settings {directories?:[], llama_server_path?:string}
-POST /models/select {role, model_id, options?:{n_ctx,n_gpu_layers,n_cpu_moe,parallel},
+GET  /models/placement?model_id=&gpu_device=&gpu_reserve_mb=1024&n_cpu_moe=0
+  -> {status:"ready"|"cpu"|"unknown"|"missing",ram:{total_bytes,available_bytes},
+      devices:[{id,name,total_bytes,available_bytes,shared}],
+      plan:null|{model_id,device|null,reserve_mb,suggested_gpu_layers|null,
+                 gpu_weight_bytes:[int],basis:"tensors"|"file"|"unknown"}}
+POST /models/select {role, model_id, options?:{n_ctx,n_gpu_layers,n_cpu_moe,parallel,gpu_device?,gpu_reserve_mb?},
                      strategy?:"keep_search"|"save_memory"}                     -> job
 POST /models/external {role, endpoint, model}                                  -> job
 POST /models/reranker/disable
@@ -256,9 +272,12 @@ DELETE /models/candidate
 POST /models/{role}/restart                                                    -> job
 ```
 - `llama_server_path` 可填安装目录或程序文件，相对路径以配置文件所在目录为准。留空时从 PATH 查找。`configured_path` 保留配置原值，`path` 返回实际找到的可执行文件绝对路径。
-- 本地 Embedding 和 Reranker 分别保存参数。`n_gpu_layers` 省略或为 `-1` 时优先使用 GPU，`0` 为纯 CPU，`1–1000` 为手动 GPU 层数上限。自动模式遇到内存分配错误时依次降低上限至模型层数的一半、四分之一和 0，跳过未知或不足一层的档位。旧记录中未带 `n_cpu_moe` 的 99 层配置保留首次尝试，也支持回退。
+- `GET /models/placement` 仅供管理员使用。省略 `model_id` 时只读服务端系统内存和已配置 llama-server 的 `--list-devices` 输出，不加载模型。指定已扫描的本地 GGUF 时同时返回分层预估。找不到模型返回 404，指定设备不在检测结果中返回 409。无法检测时不虚构显存。Apple Silicon 的 Metal 预算同时受系统可用内存限制。
+- `gpu_weight_bytes[i]` 为 GPU 层数上限取 i 时的预计权重字节数，数组从 0 开始。估算按一个输出位置和末尾的重复层计算，MoE 专家权重按所在层扣减。优先使用 GGUF 的张量偏移，无法可靠识别层布局时按文件大小粗估。未标注层数或多文件分片时不提供分层曲线。估算不计运行缓冲区。
+- 本地 Embedding 和 Reranker 分别保存参数。`n_gpu_layers` 省略或为 `-1` 时优先使用 GPU，`0` 为纯 CPU，`1–1000` 为手动 GPU 层数上限。自动模式遇到内存分配错误时依次尝试较低的上限和纯 CPU，手动模式保留指定上限。旧记录中未带 `n_cpu_moe` 的 99 层配置保留首次尝试，也支持回退。
+- 自动模式可设置 `gpu_reserve_mb`（0–65536 MiB，网页默认 1024）。服务取当前可用显存减去预留量，选择预算内的最大层数。启动前重新检测，不能估算时回到 llama.cpp 的自动策略。旧调用未指定预留量时沿用原来的运行时分配。`gpu_device` 可固定到枚举出的设备，纯 CPU 不接受该选项。多卡自动估算使用空闲显存最多的单卡，不叠加各卡容量。
 - `n_cpu_moe` 默认为 0，专家权重跟随模型层。`-1` 对应 `--cpu-moe`，正整数对应 `--n-cpu-moe N`，只将前 N 层中的专家权重放在 CPU。N 不超过 1000 和已知的模型层数。非 MoE 模型、纯 CPU 模式不能指定非零值。只改变分配策略不会改变模型 ID。
-- 本地检测结果中 `n_gpu_layers` 是请求值，`gpu_layer_limit` 是本次成功传给 llama-server 的策略值或上限，实际显存分布由运行时决定。自动重试不覆盖保存的参数。外部模型不接收本地加载参数。
+- 本地检测结果中 `n_gpu_layers` 是请求值，`gpu_layer_initial` 是初次尝试的上限，`gpu_layer_limit` 是成功启动时的上限。`gpu_device` 是指定的设备，`gpu_device_used` 是实际传入的设备编号。日志明确报告时才返回 `offloaded_layers` 和 `offload_total`，其余情况为空。运行时计数可能多含一个输出层。自动重试不覆盖保存的参数。外部模型不接收本地加载参数。
 - 选择模型后用空闲端口启动候选进程并检测。Reranker 通过即切换，Embedding 通过后成为 `candidate`，构建完索引才真正切换。默认保留旧进程到新模型通过检测。Reranker 选择 `save_memory` 会先停止旧模型，期间跳过重排，失败或取消时尝试恢复旧模型。
 - 模型进程退出、外部模型连不上或启动时加载失败，都会自动重试，间隔从 1 秒逐步加到 5 分钟。
 - 配置文件里的 `embedding`、`reranker` 在选择模型之后又被改动时，重启后以配置文件为准；`enabled: false` 时不向该模型发送任何内容。
@@ -340,7 +359,7 @@ DELETE /uploads/{id}
 - `duplicate` 表示知识库里已有内容完全相同的文件，只提醒，不阻止。源文件已删除的记录不算。
 - `suggestion` 只读取文件开头的一部分来计算，不写入索引。向量模型不可用、文件夹为空等情况返回 `folder_id:null` 和中文 `reason`，仍可以手动选择。
 - 保存后立即入库，不等下一轮扫描，也不受 `auto_index=false` 影响。`doc_id` 立刻出现在网状图里，状态为 `processing`。
-- 单个文件上限 `uploads.max_mb`，默认 512。超出返回 413，磁盘空间不足返回 507，都用中文说明。
+- 单个文件上限 `uploads.max_mb`，默认 512 MiB。仅管理员的 `POST /uploads` 使用流式读取。其他请求体上限为 1 MiB。超过上限返回 413，磁盘空间不足返回 507。反向代理也需放行对应大小的请求体。
 
 ### 任务
 ```
@@ -388,12 +407,16 @@ POST /service/restart     POST /service/shutdown {force=false}
 
 ### 设置、账户、日志、历史
 ```
-GET/PATCH /settings -> {access:{mode,public_read,guest_folders:[folder_id],trusted_proxies:[]},port,deleted_retention_days,
+GET/PATCH /settings -> {access:{mode,public_read,guest_folders:[folder_id],trusted_proxies:[],proxy_url?},
+                        connection:{peer|null,trusted,forwarded,url},port,deleted_retention_days,
                         download_proxy:"auto"|"system"|"tun",
                         retrieval:{vector_top_k,bm25_top_k,rrf_top_k,final_top_k,max_chunks_per_doc,
                                    rrf_k,max_expansions,diversity,aliases},
                         restart_required}
-                      启用 public 或 public_read 时 PATCH 需带 password
+                      切换到 proxy、public 或开启 public_read 时 PATCH 需带 password
+                      access.proxy_url 为空时响应省略此字段，PATCH 传空字符串清除
+                      connection 为当前请求的只读诊断信息，peer 是直连地址，trusted 表示来源受信任
+                      forwarded 表示采纳了转发信息，url 是服务识别的浏览器站点根地址
                       access.guest_folders 是对访客开放的完整名单，省略则不变，与其他设置一次写入；含不存在的 ID 时 422，整体不保存
 GET  /config -> {yaml_text,path,version}
 PUT  /config {yaml_text,version} -> {yaml_text,path,version,job_id:string|null}
