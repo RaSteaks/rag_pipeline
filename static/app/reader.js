@@ -21,7 +21,7 @@ function topbar(session, showSearch) {
     type: "search", name: "q", value: params.get("q") || "", placeholder: "搜索知识库", "aria-label": "搜索知识库", maxlength: "1024", enterkeyhint: "search",
   });
   const shortcuts = () => navigation("快捷操作", [
-    h("a", { href: "/library" }, icon("list"), "全部文档"),
+    h("a", { href: "/library" }, icon("library"), "全部文档"),
     isAdmin() && h("button", { type: "button", onclick: () => upload() }, icon("upload"), "上传文件"),
     h("a", { href: "/manager" }, icon("settings"), "管理"),
   ]);
@@ -36,9 +36,9 @@ function topbar(session, showSearch) {
       go(`/${query({ q: input.value.trim(), folder: params.get("folder"), ranking })}`);
     } }, icon("search"), input),
     h("span", { class: "spacer" }),
-    isAdmin() && h("button", { class: "btn quiet upload-button", onclick: () => upload(), title: "上传文件", "aria-label": "上传文件" }, icon("upload"), h("span", { class: "wide" }, "上传")),
-    h("button", { class: "btn quiet", onclick: openPrefs, title: "阅读显示", "aria-label": "阅读显示" }, icon("type")),
-    h("a", { href: "/manager", class: "nav" }, "管理"),
+    isAdmin() && h("button", { class: "btn quiet upload-button", onclick: () => upload(), "aria-label": "上传文件" }, icon("upload"), h("span", { class: "wide" }, "上传")),
+    h("button", { class: "btn quiet", onclick: openPrefs, "aria-label": "阅读显示", dataset: { tip: "颜色和字号" } }, icon("type")),
+    h("a", { href: "/manager", class: "nav" }, icon("settings"), "管理"),
     showSearch && h("button", { class: "btn quiet compact-nav", "aria-label": "快捷操作", "aria-haspopup": "dialog", onclick: shortcuts }, icon("menu")));
 }
 

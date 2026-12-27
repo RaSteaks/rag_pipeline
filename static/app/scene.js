@@ -55,7 +55,7 @@ uniform vec3 uFog, uPlate, uShade;
 uniform vec4 uLamp[8]; uniform float uPower[8]; uniform int uLamps;
 in vec3 vN; in vec3 vW; in vec3 vL; in float vUp; flat in vec4 vTint; flat in vec2 vState;
 out vec4 o;
-const vec3 GOLD = vec3(1., .76, .27), PALE = vec3(1., .955, .74), WHITE = vec3(1.);
+const vec3 GOLD = vec3(1., .76, .27), GLOW = vec3(1., .6, .4), PALE = vec3(1., .955, .74), WHITE = vec3(1.);
 const vec2 SUN = vec2(${SUN.join(",")});
 float bar(vec2 p, float y, float x0, float x1) {
   vec2 d = abs(p - vec2((x0 + x1) * .5, y)) - vec2((x1 - x0) * .5 - .028, 0.);
@@ -97,10 +97,11 @@ void main() {
     float shine = pow(max(dot(N, normalize(vec3(-SUN * .45, .9) + V)), 0.), 34.);
     col = mix(col, WHITE, (shine * .4 * (1. - smoothstep(.9, 1., abs(vUp))) + pow(1. - max(dot(N, V), 0.), 4.) * .18) * lift);
   } else if (vTint.w > 1.5) {
-    // 文件夹的底盘：磨砂玻璃，颜色集中在边缘
-    float rim = smoothstep(.72, 1., length(vL.xy));
-    vec3 face = mix(uPlate, c, (.035 + .13 * rim) * mix(1., 1.5, uDark) + .10 * vState.x);
-    vec3 edge = mix(uPlate, c, mix(.55, .7, uDark) + .3 * vState.x);
+    // 文件夹的底盘：接近中性的磨砂玻璃，不和切片抢颜色。光从左后方穿过，颜色聚在右前方的边缘
+    float side = dot(vL.xy, SUN), rim = smoothstep(.8, 1., length(vL.xy)) * (.3 + .7 * smoothstep(-.3, 1., side));
+    vec3 face = mix(uPlate, c, .03 + .15 * rim + .07 * vState.x);
+    face = mix(face, WHITE, .05 * lift * (1. - smoothstep(-1., .5, side)));
+    vec3 edge = mix(uPlate, c, min(1., .6 + .4 * vState.x));
     col = mix(edge, face, top);
     col = mix(col, WHITE, .35 * lift * smoothstep(.25, .6, N.z) * (1. - top) * (.4 + facing));
   } else {
@@ -126,15 +127,17 @@ void main() {
     float edge = pow(max(dot(N, normalize(vec3(-SUN * .45, .9) + V)), 0.), 26.) * (1. - top * .75);
     col = mix(col, WHITE, edge * .55 * lift + pow(1. - max(dot(N, V), 0.), 4.) * .22 * lift);
   }
-  // 发光的切片把周围照暖
+  // 发光的切片把周围照暖。灰色照上黄光会发橄榄色，所以底盘和没有颜色的切片改用偏珊瑚的光
+  float hue = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+  vec3 beam = mix(GLOW, GOLD, vTint.w > 1.5 && vTint.w < 2.5 ? 0. : smoothstep(.1, .4, hue));
   for (int i = 0; i < uLamps; i++) {
     vec3 d = uLamp[i].xyz - vW;
     float a = exp(-dot(d, d) / (uLamp[i].w * uLamp[i].w)) * uPower[i];
     float wrap = .55 + .45 * max(dot(N, normalize(d + vec3(0., 0., .01))), 0.);
     float hold = vTint.w > 1.5 ? .5 : .85 * (1. - vState.x);
     // 叠加而不是混合，黄光照在蓝色上才不会发绿
-    col = 1. - (1. - col) * (1. - GOLD * a * wrap * hold);
-    col = mix(col, mix(GOLD, PALE, a), a * wrap * hold * .3);
+    col = 1. - (1. - col) * (1. - beam * a * wrap * hold);
+    col = mix(col, mix(beam, PALE, a), a * wrap * hold * .3);
   }
   col = mix(uFog, col, vState.y);
   o = vec4(col * uAlpha, uAlpha);

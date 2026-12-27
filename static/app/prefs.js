@@ -29,7 +29,9 @@ export function openPrefs() {
   const change = (key) => (value) => {
     prefs[key] = value;
     store("kb.prefs", prefs);
-    apply(prefs);
+    // 换颜色时整页淡过去，不突然跳亮或跳暗
+    if (key === "theme" && document.startViewTransition && !matchMedia("(prefers-reduced-motion: reduce)").matches) document.startViewTransition(() => apply(prefs));
+    else apply(prefs);
   };
   return dialog({
     title: "阅读显示",

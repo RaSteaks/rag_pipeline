@@ -86,16 +86,27 @@ export function pages(start, end) {
   return end && end !== start ? `第 ${start}–${end} 页` : `第 ${start} 页`;
 }
 
-/* 提示条 */
+// 等离场动画放完再从页面里拿掉。动画被打断或没有动画时也不会一直留着
+export function retire(el) {
+  const done = Promise.allSettled(el.getAnimations({ subtree: true }).map((a) => a.finished));
+  return Promise.race([done, new Promise((resolve) => { setTimeout(resolve, 600); })]).then(() => el.remove());
+}
+
+/* 提示条。同一句话连着出现时只留一条，重新计时 */
 export function toast(message, kind = "info") {
   let box = $("#toasts");
   if (!box) {
-    box = h("div", { id: "toasts", role: "status", "aria-live": "polite" });
+    box = h("div", { id: "toasts", role: "status", "aria-live": "polite", popover: "manual" });
     document.body.append(box);
   }
-  const item = h("div", { class: `toast ${kind}` }, message);
-  box.append(item);
-  setTimeout(() => item.remove(), kind === "error" ? 7000 : 3500);
+  // 放到最上层，否则对话框打开时提示会被压在遮罩下面
+  if (box.showPopover) { if (box.matches(":popover-open")) box.hidePopover(); box.showPopover(); }
+  const last = box.lastElementChild;
+  const again = last && !last.hidden && last.textContent === message;
+  const item = again ? last : h("div", { class: `toast ${kind}` }, message);
+  if (!again) box.append(item);
+  clearTimeout(item.timer);
+  item.timer = setTimeout(() => { item.hidden = true; retire(item); }, kind === "error" ? 7000 : 3500);
 }
 
 /* 对话框。submit 返回 false 或抛错时保持打开。 */
@@ -118,6 +129,7 @@ export function dialog({ title, body, submitText, cancelText = "取消", danger 
       if (!ok || ok.disabled) return;
       error.hidden = true;
       ok.disabled = true;
+      ok.ariaBusy = "true";
       cancel.disabled = lockWhileSubmitting;
       try {
         const value = submit ? await submit(new FormData(form)) : true;
@@ -129,13 +141,38 @@ export function dialog({ title, body, submitText, cancelText = "取消", danger 
         error.hidden = false;
       } finally {
         ok.disabled = false;
+        ok.ariaBusy = null;
         cancel.disabled = false;
       }
     });
-    el.addEventListener("close", () => { el.remove(); resolve(result); });
-    document.body.append(el);
-    el.showModal();
+    el.addEventListener("close", () => resolve(result));
+    // 没有要提交的内容时，点外面就能关。有表单的不行，免得误触丢掉已填的内容
+    present(el, !submitText);
   });
+}
+
+/* 打开对话框，并管它怎么收起。light 为真时点外面也能关 */
+export function present(el, light) {
+  const shut = el.close.bind(el);
+  let leaving = null;
+  // Safari 一关闭就把对话框藏起来，写在样式里的离场过渡放不出来。所以关闭后让它以普通元素的样子留在原处，
+  // 放完动画再拿掉。这时它已经不挡操作
+  el.close = () => {
+    if (!el.open) return;
+    shut();
+    el.classList.add("leaving");
+    leaving = retire(el);
+  };
+  el.addEventListener("cancel", (e) => { if (!e.defaultPrevented) { e.preventDefault(); el.close(); } });
+  if (light) {
+    let down = false; // 按下和松手都要在外面，从里面拖选文字到外面不算
+    el.addEventListener("pointerdown", (e) => { down = e.target === el; });
+    el.addEventListener("click", (e) => { if (down && e.target === el) el.close(); });
+  }
+  document.body.append(el);
+  el.showModal();
+  // 完全离开页面之后
+  return new Promise((resolve) => { el.addEventListener("close", () => (leaving || retire(el)).then(resolve)); });
 }
 
 // 窄屏共用原生对话框的焦点与 Esc 行为，链接仍交给各自页面的路由。
@@ -167,34 +204,39 @@ export function pager({ total, limit, offset, go }) {
   const page = Math.floor(offset / limit) + 1;
   const last = Math.ceil(total / limit);
   return h("nav", { class: "pager", "aria-label": "分页" },
-    h("button", { class: "btn", disabled: page <= 1, onclick: () => go(offset - limit) }, "上一页"),
+    h("button", { class: "btn", disabled: page <= 1, onclick: () => go(offset - limit) }, icon("back"), "上一页"),
     h("span", {}, `${page} / ${last}`),
-    h("button", { class: "btn", disabled: page >= last, onclick: () => go(offset + limit) }, "下一页"));
+    h("button", { class: "btn forward", disabled: page >= last, onclick: () => go(offset + limit) }, "下一页", icon("back")));
 }
 
+// 同一套画法：24 的格子，四周留 3.5，线端和转角都是圆的，文档的右上角切掉一块。粗细在 .icon 里统一设
 const ICONS = {
-  search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l5 5",
-  list: "M4 6h16M4 12h10M4 18h13",
-  page: "M6 3h9l4 4v14H6zM15 3v4h4",
-  type: "M4 20 10 5l6 15M6.2 15h7.6M16 11h5M18.5 11v9",
-  upload: "M12 16V4M7 9l5-5 5 5M4 20h16",
-  close: "M5 5l14 14M19 5 5 19",
-  back: "M14 6l-6 6 6 6",
-  plus: "M12 5v14M5 12h14",
-  minus: "M5 12h14",
-  net: "M12 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM5 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM10.5 8.6 6.5 15.4M13.5 8.6l4 6.8M8 18h8",
-  menu: "M4 7h16M4 12h16M4 17h16",
+  search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.2 15.2 20 20",
+  library: "M4.5 4v16M8.5 7v13M12.5 4v16M16.2 5.5l3.8 14.3",
+  list: "M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01",
+  outline: "M4 6.5h12M8 12h12M8 17.5h8",
+  page: "M7 3.5h5.5l6 6V19a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5zM12.5 3.5V8A1.5 1.5 0 0 0 14 9.5h4.5",
+  expand: "M14 4.5h5.5V10M19.5 4.5 13 11M10 19.5H4.5V14M4.5 19.5 11 13",
+  type: "M2.75 18.5 7 5.5l4.25 13M4.25 14h5.5M20.5 12v6.5M20.5 15.25a3 3.25 0 1 1-6 0 3 3.25 0 0 1 6 0z",
+  upload: "M12 15.5v-11M7.5 9 12 4.5 16.5 9M4.5 15.5V18a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2.5",
+  close: "M6.5 6.5l11 11M17.5 6.5l-11 11",
+  back: "M14.5 6l-6 6 6 6",
+  plus: "M12 5.5v13M5.5 12h13",
+  minus: "M5.5 12h13",
+  fit: "M4.5 9V6.5a2 2 0 0 1 2-2H9M15 4.5h2.5a2 2 0 0 1 2 2V9M19.5 15v2.5a2 2 0 0 1-2 2H15M9 19.5H6.5a2 2 0 0 1-2-2V15",
+  net: "M12 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM5.5 20a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18.5 20a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM10.8 7.7l-4.1 7.6M13.2 7.7l4.1 7.6M8 17.5h8",
+  menu: "M4.5 7h15M4.5 12h15M4.5 17h15",
   // 管理页栏目
-  overview: "M4 4h7v9H4zM13 4h7v5h-7zM13 12h7v8h-7zM4 16h7v4H4z",
-  models: "M12 3 3 7.5l9 4.5 9-4.5zM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5",
-  folders: "M3 6h6l2 2.5h10V19H3z",
-  files: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h4",
-  jobs: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5V12l3 2",
-  indexes: "M5 5c0-1.5 3-2.5 7-2.5S19 3.5 19 5v14c0 1.5-3 2.5-7 2.500S5 20.5 5 19zM5 5c0 1.5 3 2.5 7 2.500S19 6.5 19 5M5 12c0 1.5 3 2.5 7 2.500s7-1 7-2.5",
-  dependencies: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
-  update: "M20 11a8 8 0 1 0-2.3 6.300M20 5v6h-6",
-  settings: "M4 7h9M17 7h3M4 17h3M11 17h9M15 4.500v5M9 14.500v5",
-  logs: "M4 5h16v14H4zM7.5 9.500l2.5 2.5-2.5 2.500M13 15h4",
+  overview: "M5.5 4H9a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H5.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM15 4h3.5a1 1 0 0 1 1 1v2.5a1 1 0 0 1-1 1H15a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM15 12h3.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H15a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM5.5 15.5H9a1 1 0 0 1 1 1V19a1 1 0 0 1-1 1H5.5a1 1 0 0 1-1-1v-2.5a1 1 0 0 1 1-1z",
+  models: "M12 3.5 3.5 8l8.5 4.5L20.5 8zM3.5 12.25l8.5 4.5 8.5-4.5M3.5 16.25l8.5 4.5 8.5-4.5",
+  folders: "M3.5 7a2 2 0 0 1 2-2h3.6a2 2 0 0 1 1.5.7L12 7.25h6.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z",
+  files: "M7 3.5h5.5l6 6V19a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5zM12.5 3.5V8A1.5 1.5 0 0 0 14 9.5h4.5M9 13.5h6M9 17h3.5",
+  jobs: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 7.5V12l3 2",
+  indexes: "M12 3.5c-4.1 0-7.5 1.3-7.5 3s3.4 3 7.5 3 7.5-1.3 7.5-3-3.4-3-7.5-3zM4.5 6.5v11c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-11M4.5 12c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3",
+  dependencies: "M9 3.5V8M15 3.5V8M6 8h12v3a6 6 0 0 1-12 0zM12 17v3.5",
+  update: "M19.5 12a7.5 7.5 0 1 1-2.2-5.3L19.5 9M19.5 4.5V9H15",
+  settings: "M4.5 7.5h6.75M16.75 7.5h2.75M14 10a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM4.5 16.5h2.75M12.75 16.5h6.75M10 19a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z",
+  logs: "M5.5 4.5h13a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2zM7.5 9.5 10 12l-2.5 2.5M12.5 14.5H16",
 };
 export function icon(name) {
   const ns = "http://www.w3.org/2000/svg";

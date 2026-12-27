@@ -103,15 +103,16 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 
 /* 首页网状图 */
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-/* 画布伸到顶栏后面，切片不会在顶栏边上被切断 */
-.net { --panel: clamp(19rem, 26vw, 25rem); position: relative; height: 100vh; height: 100dvh; margin-top: calc(var(--topbar) * -1); overflow: hidden; }
+/* 画布伸到顶栏后面，切片不会在顶栏边上被切断。用 clip 而不是 hidden：目录自动滚到当前章节时，hidden 会让整个首页跟着滚走 */
+.net { --panel: clamp(19rem, 26vw, 25rem); position: relative; height: 100vh; height: 100dvh; margin-top: calc(var(--topbar) * -1); overflow: hidden; overflow: clip; }
+.net :is(.net-index, .net-tools, .net-legend, .peek) { user-select: none; -webkit-user-select: none; } /* 在这些地方拖动不会选中一片文字 */
 .net canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .net-glass { pointer-events: none; }
 .net-marks { touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; }
 .net-marks:focus-visible { outline-offset: -3px; }
 
-/* 切片移到标题和搜索框下面时，用天色把它们隔开 */
-.net::before { content: ""; position: absolute; z-index: 1; inset: 0 auto 0 0; width: calc(var(--panel) + 6rem); background: linear-gradient(90deg, var(--veil) 62%, transparent); opacity: 0.9; pointer-events: none; transition: opacity 0.2s; }
+/* 切片移到标题和搜索框下面时，用同一片天色把它们隔开，这样看不出接缝 */
+.net::before { content: ""; position: absolute; z-index: 1; inset: 0 auto 0 0; width: calc(var(--panel) + 6rem); background: var(--sky) 0 0 / 100vw 100dvh no-repeat; mask: linear-gradient(90deg, #000 62%, transparent); opacity: 0.9; pointer-events: none; transition: opacity 0.2s; }
 .net.reading::before { opacity: 0; }
 .net-panel { position: absolute; z-index: 1; top: var(--topbar); bottom: calc(var(--gutter) + var(--safe-bottom)); left: var(--gutter); width: var(--panel); display: flex; flex-direction: column; pointer-events: none; }
 .net-ask { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.95rem; padding-block: clamp(0.75rem, 3vh, 2rem) 0.9rem; }
@@ -127,9 +128,15 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .net-index section + section { margin-top: 0.6rem; padding-top: 0.6rem; border-top: 1px solid var(--rule); }
 .net-index h2 { padding: 0.25rem 0.6rem 0.35rem; font-size: 0.8125rem; color: var(--ink-2); }
 .net-index li a { display: flex; align-items: center; gap: 0.7rem; padding: 0.4rem 0.6rem; border-radius: var(--round); color: var(--ink); text-decoration: none; transition: background var(--quick); }
-.net-index li a:is(:hover, .on) { background: var(--lit-fill); }
+.net-index li a:is(:hover, .on) { background: var(--lit-fill); box-shadow: inset 0 0 0 1px var(--lit-edge); }
 .net-index .name { flex: 1; min-width: 0; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .net-index .count { flex: none; color: var(--ink-2); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
+/* 还能往下滚时底边渐隐，滚到底就消失。浏览器不支持滚动时间线时没有这一层 */
+@supports (animation-timeline: scroll()) {
+  :is(.net-index, .peek-toc)::after { content: ""; position: sticky; bottom: 0; display: block; height: 2.25rem; margin-top: -2.25rem; background: linear-gradient(transparent, var(--sheet)); opacity: 0; pointer-events: none; animation: more linear both; animation-timeline: scroll(nearest); animation-range: calc(100% - 2.5rem) 100%; }
+  .net-index::after { bottom: -0.6rem; margin-inline: -0.6rem; }
+  @keyframes more { from { opacity: 1; } to { opacity: 0; } }
+}
 /* 书名总是写全；书在文件夹里时缩进一级 */
 .net-index :is(.book, .pages) .name { white-space: normal; overflow: visible; overflow-wrap: anywhere; line-height: 1.4; }
 .net-index .book .name { font-weight: 650; }
@@ -146,21 +153,24 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .net-recent .name span { color: var(--ink-2); font-size: 0.8125rem; font-weight: 400; }
 .net-index .more { display: block; padding: 0.5rem 0.6rem; font-size: 0.875rem; }
 
+body[data-view="home"] #toasts { bottom: calc(var(--gutter) + var(--safe-bottom) + 3.25rem); } /* 让开右下角的按钮 */
 .net-tools { position: absolute; right: var(--gutter); bottom: calc(var(--gutter) + var(--safe-bottom)); display: flex; gap: 0.5rem; }
 .net-tools .group { display: flex; }
 .net-tools .group .btn { border-radius: 0; margin-left: -1px; }
-.net-tools .group .btn:hover { z-index: 1; }
+.net-tools .group .btn:is(:hover, :focus-visible) { z-index: 1; }
 .net-tools .group .btn:first-child { border-radius: var(--round) 0 0 var(--round); margin-left: 0; }
 .net-tools .group .btn:last-child { border-radius: 0 var(--round) var(--round) 0; }
 .net-legend { position: absolute; left: calc(var(--panel) + var(--gutter) + 1rem); max-width: calc(100% - var(--panel) - 2 * var(--gutter) - 21rem); bottom: calc(var(--gutter) + var(--safe-bottom)); min-height: 2.25rem; padding: 0.2rem 0.85rem; border-radius: var(--round); background: var(--glass); display: flex; flex-wrap: wrap; align-items: center; gap: 0.1rem 1.25rem; color: var(--ink-2); font-size: 0.8125rem; pointer-events: none; }
 .net-legend li { display: flex; align-items: center; gap: 0.4rem; }
 .net-legend svg { width: 1.4rem; height: 1.4rem; }
-.arc path { fill: none; stroke: var(--scene-glow); stroke-width: 2; }
-.arc circle { fill: var(--scene-glow); }
-.net-drop { position: absolute; z-index: 4; left: 50%; bottom: 5rem; translate: -50% 0; max-width: calc(100% - 2rem); padding: 0.7rem 1.2rem; border-radius: var(--round); background: var(--accent); color: var(--accent-ink); font-weight: 600; box-shadow: var(--lift-2); pointer-events: none; }
+.arc path { fill: none; stroke: var(--scene-arc); stroke-width: 2; }
+.arc circle { fill: var(--scene-arc); }
+.net-drop { position: absolute; z-index: 4; left: 50%; bottom: 5rem; translate: -50% 0; max-width: calc(100% - 2rem); padding: 0.7rem 1.2rem; border-radius: var(--round); background: var(--accent-solid); color: var(--accent-ink); font-weight: 600; box-shadow: var(--lift-2); pointer-events: none; }
 
 /* 指着文档时的目录预览 */
-.peek { position: absolute; z-index: 2; display: flex; flex-direction: column; gap: 0.1rem; width: max-content; min-width: 9rem; max-width: min(23rem, calc(100% - 1rem)); overflow: auto; padding: 0.85rem 1rem; background: var(--sheet); box-shadow: var(--lift-2); font-size: 0.875rem; }
+.peek { position: absolute; z-index: 2; display: flex; flex-direction: column; gap: 0.1rem; width: max-content; min-width: 9rem; max-width: min(23rem, calc(100% - 1rem)); overflow: auto; padding: 0.85rem 1rem; background: var(--sheet); box-shadow: var(--lift-2); font-size: 0.875rem; transition: opacity 0.14s, scale var(--quick), display 0.18s allow-discrete; }
+.peek[hidden] { opacity: 0; scale: 0.97; pointer-events: none; }
+@starting-style { .peek { opacity: 0; scale: 0.94; } }
 .peek:has(.peek-toc) { width: 23rem; }
 .peek > strong { line-height: 1.45; padding-right: 1rem; overflow-wrap: anywhere; }
 .peek .peek-toc { position: static; min-height: 0; max-height: 14.5rem; margin: 0.6rem -0.6rem -0.45rem; padding: 0.4rem 0 0; border-top: 1px solid var(--rule); }
@@ -181,8 +191,11 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .sheet { --cut: 2.25rem; position: absolute; z-index: 3; left: 50%; bottom: 0; width: min(68rem, 100%); height: 68%; margin-left: max(-34rem, -50%); display: flex; flex-direction: column; background: var(--sheet); border-radius: 18px var(--cut) 0 0; corner-top-right-shape: bevel; box-shadow: 0 -10px 50px -10px rgb(var(--shadow) / 0.3); translate: 0 103%; visibility: hidden; transition: translate 0.4s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0.4s; }
 .sheet.open { translate: 0 0; visibility: visible; transition: translate 0.4s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s; }
 .sheet.open.dragging { transition: none; }
+.sheet::after { content: ""; position: absolute; inset: 100% 0 auto; height: 9rem; background: inherit; } /* 往上拖时下面不露出空隙 */
 .sheet-head { position: relative; display: flex; align-items: center; gap: 1rem; padding: 1.25rem 2.5rem 0.85rem 1.75rem; border-bottom: 1px solid var(--rule); touch-action: none; cursor: grab; }
-.grip { position: absolute; top: 0.5rem; left: 50%; translate: -50% 0; width: 2.5rem; height: 4px; border-radius: 2px; background: var(--rule); }
+.sheet.dragging .sheet-head { cursor: grabbing; }
+.grip { position: absolute; top: 0.5rem; left: 50%; translate: -50% 0; width: 2.5rem; height: 4px; border-radius: 2px; background: var(--rule); transition: background var(--quick), width var(--quick); }
+.sheet-head:hover .grip, .sheet.dragging .grip { width: 3.25rem; background: var(--ink-2); }
 .sheet-title { flex: 1; min-width: 0; }
 .sheet-title .meta span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .sheet-title .doc-title { font-size: 1.0625rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -227,14 +240,18 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .results-head .meta { grid-column: 1 / -1; }
 .hit-ranking { margin-top: 0.35rem; padding-top: 0.6rem; border-top: 1px solid var(--rule); font-variant-numeric: tabular-nums; }
 .hits { display: grid; gap: 0.7rem; }
-.hit-item { display: grid; grid-template-columns: 2.5rem minmax(0, 1fr); gap: 0 1rem; background: var(--sheet); padding: 1.1rem 1.5rem 1.1rem 1.1rem; box-shadow: var(--lift-1); }
+.hit-item { display: grid; grid-template-columns: 2.5rem minmax(0, 1fr); gap: 0 1rem; background: var(--sheet); padding: 1.1rem 1.5rem 1.1rem 1.1rem; box-shadow: var(--lift-1); cursor: pointer; transition: box-shadow var(--quick); }
+.hit-item:hover { box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--ink-2) 45%, transparent), var(--lift-1); }
+.hit-item:has(h2 a:focus-visible) { outline: 2px solid var(--link); outline-offset: 2px; }
+.hit-item h2 a:focus-visible { outline: none; }
 .hit-item .pile { width: 2.5rem; height: 2.5rem; }
 .hit-item > div { display: grid; gap: 0.35rem; min-width: 0; overflow-wrap: anywhere; }
 .hit-item h2 a { color: var(--ink); text-decoration: none; }
-.hit-item h2 a:hover { text-decoration: underline; }
+.hit-item:hover h2 a { text-decoration: underline; }
 .hit-item .snippet { line-height: 1.75; overflow-wrap: anywhere; max-width: 46rem; }
 .hit-item .source { color: var(--ink); font-weight: 600; }
-.hit-item:first-child { background: linear-gradient(100deg, var(--lit-fill), var(--sheet) 75%); }
+.hit-item:first-child { background: linear-gradient(100deg, var(--lit-fill), var(--sheet) 75%); box-shadow: inset 0 0 0 1px var(--lit-edge), var(--lift-1); }
+.hit-item:first-child:hover { box-shadow: inset 0 0 0 1.5px var(--lit-edge), var(--lift-1); }
 .hit-item:first-child h2 { font-size: 1.25rem; }
 .results-body > .notice { margin-bottom: 0.75rem; }
 
@@ -242,7 +259,7 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .read-layout { display: grid; grid-template-columns: 2.75rem clamp(14rem, 18vw, 18rem) minmax(0, 1fr) clamp(16rem, 21vw, 20rem); align-items: start; max-width: 96rem; margin: 0 auto; }
 .read-layout > .side { grid-column: 4; }
 /* 书口：整份文档侧面看过去的样子，每一章是一片玻璃，正在读的那片抽出来 */
-.fore-edge { position: sticky; top: calc(var(--topbar) + 1rem); height: calc(100dvh - var(--topbar) - 2rem - var(--safe-bottom)); margin: 0 0.4rem 0 0.9rem; grid-column: 1; }
+.fore-edge { z-index: 4; position: sticky; top: calc(var(--topbar) + 1rem); height: calc(100dvh - var(--topbar) - 2rem - var(--safe-bottom)); margin: 0 0.4rem 0 0.9rem; grid-column: 1; }
 .fore-edge .leaf { position: absolute; left: 0; width: 1rem; border-radius: 3px; background: linear-gradient(90deg, color-mix(in oklab, var(--tint), white 38%), var(--tint) 45%); opacity: 0.85; transition: width var(--quick), opacity var(--quick); }
 .fore-edge .leaf:is(:hover, :focus-visible) { width: 1.3rem; opacity: 1; }
 .fore-edge .leaf.on { width: 1.5rem; opacity: 1; background: linear-gradient(90deg, #fff0b8, var(--lit) 60%); box-shadow: 0 0 14px 2px color-mix(in oklab, var(--lit) 55%, transparent); z-index: 1; }
@@ -255,7 +272,7 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .toc-row { display: flex; align-items: flex-start; }
 .toc a { flex: 1; min-width: 0; padding: 0.3rem 0.6rem; border-radius: 6px; color: var(--ink-2); text-decoration: none; overflow-wrap: anywhere; line-height: 1.45; }
 .toc a:hover { color: var(--ink); background: var(--fill); }
-.toc a[aria-current] { color: var(--ink); font-weight: 650; background: var(--lit-fill); }
+.toc a[aria-current] { color: var(--ink); font-weight: 650; background: var(--lit-fill); box-shadow: inset 0 0 0 1px var(--lit-edge); }
 .toc-group { flex: 1; min-width: 0; padding: 0.3rem 0.6rem; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
 .toc-row .tag { flex: none; margin: 0.3rem 0.4rem 0 0; font-size: 0.75rem; }
 .synthetic { font-style: normal; color: var(--ink-2); }
@@ -279,7 +296,7 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .article h1 { font-size: 1.7em; margin-bottom: 1.1rem; overflow-wrap: anywhere; }
 .crumbs { color: var(--ink-2); font-size: 0.8125rem; line-height: 1.5; margin-bottom: 0.4rem; font-family: var(--sans); }
 .block { margin-bottom: 1.1em; }
-.block.hit { background: var(--lit-fill); border-radius: var(--round); margin-inline: -1rem; padding: 0.65rem 1rem; }
+.block.hit { background: var(--lit-fill); box-shadow: inset 0 0 0 1px var(--lit-edge); border-radius: var(--round); margin-inline: -1rem; padding: 0.65rem 1rem; }
 .page-mark { display: flex; align-items: center; gap: 0.75rem; margin: 1.6rem 0; color: var(--ink-2); font: 0.8125rem/1 var(--sans); }
 .page-mark::after { content: ""; flex: 1; border-top: 1px dashed var(--rule); }
 
@@ -313,6 +330,10 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .turn a { display: grid; padding: 0.8rem 1.1rem; border-radius: var(--round-l); background: var(--ground); color: var(--ink); text-decoration: none; align-content: start; transition: background var(--quick); }
 .turn a:hover { background: var(--fill); }
 .turn span { color: var(--ink-2); font-size: 0.8125rem; }
+.turn .icon { transition: translate var(--quick); }
+.turn .next .icon { rotate: 180deg; }
+.turn .prev:hover .icon { translate: -3px; }
+.turn .next:hover .icon { translate: 3px; }
 .turn strong { font-weight: 600; overflow-wrap: anywhere; }
 .turn .next { grid-column: 2; text-align: right; }
 
@@ -329,10 +350,9 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .related .meta { gap: 0; }
 
 .zoom { width: min(70rem, calc(100% - 2 * (var(--safe-side) + 1rem))); max-width: none; height: calc(100dvh - 2rem - var(--safe-top) - var(--safe-bottom)); max-height: none; border-radius: var(--round-l); }
-.zoom[open] { display: flex; flex-direction: column; }
+.zoom:is([open], .leaving) { display: flex; flex-direction: column; }
 .zoom-bar { display: flex; align-items: center; gap: 0.75rem; padding: 0.7rem 1rem; border-bottom: 1px solid var(--rule); font-variant-numeric: tabular-nums; }
 .zoom-bar > span { white-space: nowrap; }
-.zoom-bar .forward .icon { rotate: 180deg; }
 .zoom-page { flex: 1; overflow: auto; background: var(--fill); overscroll-behavior: contain; }
 .zoom-image { display: block; margin-inline: auto; padding: 0; border: 0; width: 100%; background: #fff; cursor: zoom-in; }
 .zoom-image img { display: block; width: 100%; height: auto; }
@@ -340,6 +360,10 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .zoom-image[aria-pressed="true"] img { width: auto; }
 .zoom-image:focus-visible { outline-offset: -3px; }
 .drawer { margin: 0 0 0 auto; width: calc(min(24rem, 90vw) + var(--safe-side)); max-width: 100%; height: 100dvh; max-height: none; padding: 0 var(--safe-side) var(--safe-bottom) 0; border-radius: 18px 0 0 18px; }
+.drawer[open] { animation-name: slide-in; }
+.drawer.leaving { animation: slide-out 0.22s cubic-bezier(0.4, 0, 1, 1) both; }
+@keyframes slide-in { from { translate: 100% 0; } }
+@keyframes slide-out { to { translate: 100% 0; box-shadow: 0 0 0 100vmax rgb(14 12 26 / 0); } }
 .drawer-head { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; align-items: center; padding: calc(0.6rem + var(--safe-top)) 0.6rem 0.6rem 1.25rem; background: var(--sheet); border-bottom: 1px solid var(--rule); }
 .drawer .toc, .drawer .side { display: block; position: static; max-height: none; padding: 1rem; font-size: 0.9375rem; }
 .drawer .related { margin-top: 1.75rem; }
@@ -382,7 +406,7 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 
 /* 常规平板和手机竖屏横向浏览目录，矮横屏保留左栏，避免挤掉画布。 */
 @media (max-width: 56rem) and (min-height: 30rem), (max-width: 33.99rem) {
-  .net::before { width: auto; inset: 0 0 auto; height: 15rem; background: linear-gradient(var(--veil) 78%, transparent); }
+  .net::before { width: auto; inset: 0 0 auto; height: 15rem; mask: linear-gradient(#000 78%, transparent); }
   .net-panel { position: relative; top: auto; bottom: auto; left: auto; width: auto; padding: var(--topbar) var(--gutter) 0; }
   .net-ask { gap: 0.6rem; padding-block: 0.5rem 0.25rem; }
   .net-heading.root { display: flex; justify-content: space-between; align-items: baseline; gap: 0.35rem; }
@@ -390,7 +414,7 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
   .net-heading.root .meta { justify-content: flex-end; }
   .net-ask h1, .net-ask h1.long { font-size: clamp(1.25rem, 6vw, 1.65rem); }
   .net-index { display: flex; gap: 0.5rem; align-items: center; margin-inline: calc(-1 * var(--gutter)); padding: 0.2rem var(--gutter) 0.55rem; background: none; border: 0; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; scrollbar-width: none; scroll-padding-inline: var(--gutter); scroll-snap-type: x proximity; }
-  .net-index :is(h2, .net-recent) { display: none; }
+  .net-index :is(h2, .net-recent), .net-index::after { display: none; }
   .net-index section { display: flex; flex: none; align-items: center; gap: 0.5rem; }
   .net-index section + section { margin: 0; padding: 0; border: 0; }
   .net-index .more { flex: none; }
@@ -441,6 +465,7 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
   .topbar .compact-nav { display: inline-flex; }
   .topbar .wide { display: none; }
   .topbar .nav { padding-inline: 0.55rem; }
+  .topbar .nav .icon { display: none; }
   .hero .big-search input[type=search] { font-size: 1.0625rem; }
   .hero .big-search .btn, .big-search .btn { min-height: 2.75rem; padding-inline: 1rem; }
   .rank-option { min-height: 2.5rem; }

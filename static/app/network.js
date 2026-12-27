@@ -61,16 +61,19 @@ function mount(ctx, summary, first) {
   const panel = h("section", { class: "net-panel" },
     h("div", { class: "net-ask" }, headingRow, searchBox(ctx, { folder: () => at.folder, keywordOnly: !summary.index_ready })),
     index);
+  // 用 aria-disabled 而不是 disabled：连按到头时焦点还留在按钮上
+  const tool = (run, attrs, ...content) => h("button", { class: "btn", ...attrs, onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") run(); } }, ...content);
+  const closer = tool(() => graph.zoom(1.5), { "aria-label": "放大", dataset: { tip: "放大　+", side: "up" } }, icon("plus"));
+  const farther = tool(() => graph.zoom(1 / 1.5), { "aria-label": "缩小", dataset: { tip: "缩小　−", side: "up" } }, icon("minus"));
+  const whole = tool(() => graph.fit(), { dataset: { tip: "回到全览　0", side: "up" } }, icon("fit"), "全部显示");
   const tools = h("div", { class: "net-tools" },
-    h("div", { class: "group" },
-      h("button", { class: "btn", "aria-label": "放大", title: "放大", onclick: () => graph.zoom(1.4) }, icon("plus")),
-      h("button", { class: "btn", "aria-label": "缩小", title: "缩小", onclick: () => graph.zoom(1 / 1.4) }, icon("minus")),
-      h("button", { class: "btn", onclick: () => graph.fit() }, "全部显示")),
+    h("div", { class: "group" }, closer, farther, whole),
     h("button", { class: "btn", onclick: () => { store("kb.home", "list"); ctx.go("/"); } }, icon("list"), "列表"));
-  const bookLegend = h("li", { hidden: !data.books.length }, bookIcon(0), "一本书收着整组 Markdown，一片是一章");
+  const sample = colour.get(data.folders[0]?.id) ?? 0; // 图例和图中第一个文件夹同色
+  const bookLegend = h("li", { hidden: !data.books.length }, bookIcon(sample), "一本书收着整组 Markdown，一片是一章");
   const arcLegend = h("li", { hidden: !data.links.length }, arcMark(), "弧线连接内容相近的文档");
   const legend = h("ul", { class: "net-legend" },
-    h("li", {}, pile(0, 4), "一摞是一份文档，一层是一章"),
+    h("li", {}, pile(sample, 4), "一摞是一份文档，一层是一章"),
     bookLegend, arcLegend);
   const dropHint = h("p", { class: "net-drop", role: "status", hidden: true });
   // 书占满整个文件夹时，地址里只写文件夹
@@ -106,6 +109,11 @@ function mount(ctx, summary, first) {
     },
     choose: (nodes, place) => peek.choose(nodes, place),
     pan: () => peek.hide(),
+    view(now) {
+      closer.setAttribute("aria-disabled", !now.closer);
+      farther.setAttribute("aria-disabled", !now.farther);
+      whole.setAttribute("aria-disabled", !now.moved);
+    },
     leave: (e) => { if (!peek.el.contains(e.relatedTarget)) { peek.away(); graph.blur(); } },
   }, () => {
     // 画布铺到顶栏后面。直接读取目录和工具栏实际占用的位置，
@@ -282,6 +290,9 @@ function mount(ctx, summary, first) {
       if (first) { e.preventDefault(); first.focus({ preventScroll: true }); }
       return;
     }
+    const typing = e.target.closest?.("input, textarea, select") || e.altKey || e.metaKey || e.ctrlKey;
+    const zoom = !typing && !sheet.isOpen() && { "+": closer, "=": closer, "-": farther, 0: whole }[e.key];
+    if (zoom) { e.preventDefault(); zoom.click(); return; }
     if (e.key !== "Escape") return;
     if (peek.isOpen()) peek.hide(true);
     else if (sheet.isOpen()) up();
@@ -353,8 +364,11 @@ function createPeek({ url, blur, back, point }) {
     const tall = Math.min(height, most);
     const x = beside ? (right ? at.x + at.side + 22 : at.x - wide) : at.x - el.offsetWidth / 2;
     const y = beside ? at.y - tall / 2 : under ? at.y + at.r + label + 6 : at.y - at.r - tall - 6;
-    el.style.left = `${Math.max(8, Math.min(box.width - el.offsetWidth - 8, x))}px`;
-    el.style.top = `${Math.max(top + 4, Math.min(box.height - tall - 8, y))}px`;
+    const left = Math.max(8, Math.min(box.width - el.offsetWidth - 8, x));
+    const upper = Math.max(top + 4, Math.min(box.height - tall - 8, y));
+    el.style.left = `${left}px`;
+    el.style.top = `${upper}px`;
+    el.style.transformOrigin = `${at.x - left}px ${at.y - upper}px`; // 从那一摞的位置长出来
   }
   function hide(refocus) {
     clearTimeout(timer);
@@ -421,7 +435,7 @@ function createPeek({ url, blur, back, point }) {
       clearTimeout(timer);
       if (node === shown && !el.hidden) return;
       turn += 1; // 上一个悬停请求可能还没返回，不让旧目录覆盖新的目标。
-      timer = setTimeout(() => show(node, at), 250);
+      timer = setTimeout(() => show(node, at), el.hidden ? 250 : 80); // 已经在看预览时，换一份不必再等
     },
     choose(nodes, at) {
       hide();
@@ -438,8 +452,8 @@ function createSheet({ close, url, part, page, bookOf }) {
   const title = h("p", { class: "doc-title" });
   const meta = h("div", { class: "meta" });
   const toc = h("nav", { class: "toc", "aria-label": "目录" });
-  const outline = h("button", { class: "btn to-outline", onclick: () => drawer("目录", toc) }, icon("list"), "目录");
-  const full = h("a", { class: "btn" }, icon("page"), "完整阅读");
+  const outline = h("button", { class: "btn to-outline", onclick: () => drawer("目录", toc) }, icon("outline"), "目录");
+  const full = h("a", { class: "btn" }, icon("expand"), "完整阅读");
   const article = h("article", { class: "article" });
   const related = h("section", { class: "related", hidden: true });
   const body = h("div", { class: "sheet-body", tabindex: "-1" }, h("div", { class: "sheet-column" }, article, related));
@@ -447,25 +461,38 @@ function createSheet({ close, url, part, page, bookOf }) {
   const grip = h("div", { class: "sheet-head" }, h("span", { class: "grip", "aria-hidden": "true" }),
     h("div", { class: "sheet-title" }, title, meta),
     h("div", { class: "sheet-actions" }, outline, full,
-      h("button", { class: "btn quiet", "aria-label": "关闭正文", title: "关闭", onclick: close }, icon("close"))));
+      h("button", { class: "btn quiet", "aria-label": "关闭正文", dataset: { tip: "关闭　Esc" }, onclick: close }, icon("close"))));
   const el = h("section", { class: "sheet", role: "dialog", "aria-label": "正文", inert: true }, grip, h("div", { class: "sheet-main" }, side, body));
   let shown = false;
   let cached = null;
 
-  // 向下拖动标题栏可以收起
+  // 向下拖动标题栏可以收起，轻轻一甩也行。往上拖有阻力
   let from = null;
+  let trail = [];
   grip.addEventListener("pointerdown", (e) => {
     if (e.button || e.target.closest("a, button")) return;
     if (e.target === title && title.scrollHeight > title.clientHeight) return;
     from = e.clientY;
+    trail = [];
     grip.setPointerCapture(e.pointerId);
     el.classList.add("dragging");
   });
-  grip.addEventListener("pointermove", (e) => { if (from !== null) el.style.translate = `0 ${Math.max(0, e.clientY - from)}px`; });
+  grip.addEventListener("pointermove", (e) => {
+    if (from === null) return;
+    const y = e.clientY - from;
+    trail.push([y, e.timeStamp]);
+    if (trail.length > 6) trail.shift();
+    el.style.translate = `0 ${y > 0 ? y : (y * 66) / (120 - 0.55 * y)}px`;
+  });
   const drop = (e) => {
     if (from === null) return;
-    const far = e.type === "pointerup" && e.clientY - from > 110;
     from = null;
+    const [first, last] = [trail[0], trail.at(-1)];
+    const y = last?.[0] ?? 0;
+    const speed = last && last[1] > first[1] && e.timeStamp - last[1] < 60 ? (y - first[0]) / (last[1] - first[1]) : 0; // 每毫秒多少像素
+    const far = e.type === "pointerup" && speed > -0.2 && (y > 110 || (y > 16 && speed > 0.5));
+    // 收起的速度接上松手时的速度
+    el.style.transitionDuration = far && speed > 0.5 ? `${Math.round(Math.max(160, Math.min(400, (el.offsetHeight - y) / speed)))}ms` : "";
     el.classList.remove("dragging");
     el.style.translate = "";
     if (far) close();
@@ -483,7 +510,7 @@ function createSheet({ close, url, part, page, bookOf }) {
     el,
     isOpen: () => shown,
     chapter: (i) => cached && chapters(cached.tree)[i]?.section_id,
-    show() { shown = true; el.inert = false; el.classList.add("open"); },
+    show() { shown = true; el.inert = false; el.style.transitionDuration = ""; el.classList.add("open"); },
     hide() { shown = false; cached = null; el.inert = true; el.classList.remove("open"); }, // 文档可能已更新，下次打开重新读取
     async load(ctx, docId, sectionId, opening) {
       article.setAttribute("aria-busy", "true");

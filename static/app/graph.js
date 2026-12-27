@@ -17,9 +17,35 @@ const CORE = 58; // 中心那一摞的宽
 const CASE = 2.6; // 封面和封底的厚度
 const OPEN = [0.42, 2.62]; // 指着时封面掀起的角度，打开时翻到左边的角度
 const LEAVES = 40; // 一本书最多画几片，再多就按目录的分组合并
+const NEAREST = 6; // 最多放大到几倍
 const [COS, SIN] = [Math.cos(TURN), Math.sin(TURN)];
 const REACH = 0.5 * Math.abs(COS) + (PAGE / 2) * Math.abs(SIN); // 切片在屏幕上的半宽
 const single = (n) => n?.kind === "doc" || n?.kind === "book"; // 可以打开来读的，区别于文件夹
+
+/* 拖过边缘后越拖越重，像拉橡皮筋。taut 是反过来算：半路抓住正在弹回的画面时，从看到的位置接着拖 */
+const PULL = 0.55;
+const soft = (v, [low, high], room) => {
+  const over = v < low ? low - v : v > high ? v - high : 0;
+  return over ? clamp(v, low, high) + Math.sign(v - low) * ((over * room * PULL) / (room + PULL * over)) : v;
+};
+const taut = (v, [low, high], room) => {
+  const seen = Math.min(room * 0.9, v < low ? low - v : v > high ? v - high : 0);
+  return seen ? clamp(v, low, high) + Math.sign(v - low) * ((seen * room) / (PULL * (room - seen))) : v;
+};
+
+/* 松手前 100 毫秒的速度，每毫秒多少像素。停住再松手就没有惯性 */
+function flung(track, now) {
+  const last = track.at(-1);
+  const first = last && track.find((p) => last[2] - p[2] < 100);
+  if (!last || now - last[2] > 60 || last[2] - first[2] < 8) return null;
+  const [x, y] = [0, 1].map((i) => (last[i] - first[i]) / (last[2] - first[2]));
+  const speed = Math.hypot(x, y);
+  const cap = Math.min(1, 3 / speed);
+  return speed > 0.12 ? { x: x * cap, y: y * cap } : null;
+}
+
+/* 鼠标滚轮一格一格地报，触控板报连续的小数值。macOS 的滚轮以 4.000244 为单位 */
+const notched = (e) => e.deltaMode !== 0 || (!e.deltaX && e.deltaY !== 0 && (Math.abs(e.deltaY) >= 50 || Math.abs(e.deltaY) % 4.000244140625 === 0));
 
 /* 底盘刚好围住里面的文档，points 是 [x, y, 自己占的半径]。圆心和大小都取整到格子上，多一两份文档不会让整张图挪动 */
 function enclose(points) {
@@ -192,12 +218,18 @@ export function createGraph(glass, marks, first, on, inset) {
   let finger = -1; // 指着正在读的文档的哪一层
   let peeked = -1; // 目录预览里指着的那一章
   let drop = null; // 拖入文件时所在的文件夹
+  let pressed = null; // 按着还没松手的节点
+  let mouse = null; // 鼠标在画布上的位置
   let shown = [];
   let tween = null;
+  let glide = null; // 松手后的惯性
   let spread = null;
   let touched = false; // 用户移动过画面后，不再自动调整视野
   let frame = 0;
   let visitTimer = null;
+  let restTimer = null;
+  let entered = 0; // 上次切换浏览范围的时间
+  let told = ""; // 上次告诉工具栏的缩放状态
   let before = 0;
   const kept = new Map(); // 用户调整过的视野，退回上一层时还原
   const colors = {};
@@ -217,14 +249,15 @@ export function createGraph(glass, marks, first, on, inset) {
   const cased = (n) => (n.kind === "book" ? CASE * 2 : 0);
   const full = (n) => n.h + cased(n) + loose(n) * (n.parts.length - 1); // 完全展开的高度
   const lift = (n) => loose(n) * Math.max(n.open, n.pulse || 0);
-  const tall = (n) => (n.h + cased(n) + lift(n) * (n.parts.length - 1)) * grow() * (n.rise ?? 1) + (single(n) ? DISH : 0);
+  const risen = (n) => (n.rise ?? 1) * (1 - 0.1 * (n.press || 0)); // 按下时整摞压低一点
+  const tall = (n) => (n.h + cased(n) + lift(n) * (n.parts.length - 1)) * grow() * risen(n) + (single(n) ? DISH : 0);
 
   function palette() {
     const css = getComputedStyle(document.documentElement);
-    for (const name of ["ground", "sheet", "ink", "ink-2", "accent", "bad", "scene-fog", "scene-plate", "scene-shade", "scene-glow"]) colors[name] = css.getPropertyValue(`--${name}`).trim();
+    for (const name of ["ground", "sheet", "ink", "ink-2", "accent", "bad", "scene-fog", "scene-plate", "scene-shade", "scene-glow", "scene-arc", "scene-idle", "scene-pale"]) colors[name] = css.getPropertyValue(`--${name}`).trim();
     colors.font = css.getPropertyValue("--sans");
     colors.dark = css.getPropertyValue("color-scheme").trim() === "dark";
-    for (const name of ["fog", "plate", "shade", "glow"]) colors[name] = rgb(colors[`scene-${name}`]);
+    for (const name of ["fog", "plate", "shade", "glow", "arc", "idle", "pale"]) colors[name] = rgb(colors[`scene-${name}`]);
     colors.accentRgb = rgb(colors.accent);
     wake();
   }
@@ -275,7 +308,8 @@ export function createGraph(glass, marks, first, on, inset) {
   // 缩放、键盘选择和新增文档共用未被目录与工具栏遮住的中心点。
   const center = (box = inset()) => [(size.w + box.left - box.right) / 2, (size.h + box.top - box.bottom) / 2];
 
-  function frameOf(nodes, most) {
+  // 节点占的范围，y 已经按俯角压扁
+  function extent(nodes) {
     const [se, ce] = tilt();
     let [x1, y1, x2, y2] = [Infinity, Infinity, -Infinity, -Infinity];
     for (const n of nodes) {
@@ -283,7 +317,40 @@ export function createGraph(glass, marks, first, on, inset) {
       x1 = Math.min(x1, n.tx - pad); x2 = Math.max(x2, n.tx + pad);
       y1 = Math.min(y1, (n.ty - pad) * se - (n.kind === "folder" ? (n.book ? 40 : 14) : n.h) * ce); y2 = Math.max(y2, (n.ty + pad) * se);
     }
-    if (!Number.isFinite(x1)) [x1, y1, x2, y2] = [-60, -60, 60, 60];
+    return Number.isFinite(x1) ? [x1, y1, x2, y2] : [-60, -60, 60, 60];
+  }
+
+  // 视野正中始终落在内容里面，整张图不会被拖丢，放大时也不会对着空白。放大后仍能看到最边上的文档
+  function limits(k = view.k) {
+    const [x1, y1, x2, y2] = extent([...(model.root ? [model.root] : []), ...model.folders]).map((v) => v * k);
+    const box = inset();
+    const [cx, cy] = center(box);
+    const x = Math.min((x2 - x1) * 0.22, (size.w - box.left - box.right) * 0.25);
+    const y = Math.min((y2 - y1) * 0.22, (size.h - box.top - box.bottom) * 0.25);
+    return { x: [cx - x2 + x, cx - x1 - x], y: [cy - y2 + y, cy - y1 - y] };
+  }
+  const inside = (to, room = limits(to.k)) => ({ k: to.k, x: clamp(to.x, ...room.x), y: clamp(to.y, ...room.y) });
+  // 停下来时视野中间要看得到一个底盘，否则移到最近的那个，不停在一片空白上
+  function land(to) {
+    const at = inside(to);
+    const box = inset();
+    const [w, h] = [size.w - box.left - box.right, size.h - box.top - box.bottom];
+    const [left, right, top, bottom] = [box.left + w * 0.3, box.left + w * 0.7, box.top + h * 0.3, box.top + h * 0.7]; // 视野中间的一块
+    const se = tilt()[0];
+    let best = null;
+    for (const f of model.folders) {
+      const r = f.reach * at.k * 0.7; // 圆盘里放得下的方形的一半
+      const [x, y] = [f.tx * at.k + at.x, f.ty * se * at.k + at.y];
+      const dx = Math.max(0, left - x - r) - Math.max(0, x - r - right);
+      const dy = Math.max(0, top - y - r * se) - Math.max(0, y - r * se - bottom);
+      const far = Math.hypot(dx, dy);
+      if (!best || far < best.far) best = { far, dx, dy };
+    }
+    return best?.far ? { k: at.k, x: at.x + best.dx, y: at.y + best.dy } : at;
+  }
+
+  function frameOf(nodes, most) {
+    const [x1, y1, x2, y2] = extent(nodes);
     const box = inset();
     const w = Math.max(80, size.w - box.left - box.right);
     const h = Math.max(80, size.h - box.top - box.bottom - 30); // 下方留出文件夹名
@@ -333,24 +400,56 @@ export function createGraph(glass, marks, first, on, inset) {
   }
 
   function moveTo(to, time = 520) {
+    glide = null;
     if (STILL.matches) { Object.assign(view, to); tween = null; }
     else tween = { from: { ...view }, to, start: performance.now(), time };
     wake();
   }
 
+  const around = (from, factor, x, y) => {
+    const k = clamp(from.k * factor, minZoom, NEAREST);
+    return inside({ k, x: x - (x - from.x) * (k / from.k), y: y - (y - from.y) * (k / from.k) });
+  };
+  // 跟着手指走，不加动画
   function zoomAt(factor, x, y) {
-    const k = clamp(view.k * factor, minZoom, 6);
-    view.x = x - (x - view.x) * (k / view.k);
-    view.y = y - (y - view.y) * (k / view.k);
-    view.k = k;
+    Object.assign(view, around(view, factor, x, y));
     touched = true;
-    tween = null;
+    tween = glide = null;
     setHot(null);
     wake();
   }
+  // 按钮、按键和滚轮一格一格地放大时平滑过去。连着按就从上一次的目标接着加
+  function zoomTo(factor, x, y, time) {
+    const to = land(around(tween?.zoom ? tween.to : view, factor, x, y));
+    touched = true;
+    setHot(null);
+    moveTo(to, time);
+    if (tween) tween.zoom = true;
+  }
+  function pan(x, y) {
+    Object.assign(view, inside({ k: view.k, x: view.x + x, y: view.y + y }));
+    touched = true;
+    tween = glide = null;
+    setHot(null);
+    wake();
+  }
+  // 停在边缘外或空白处时滑回来
+  function settleIn() {
+    const to = land(view);
+    if (Math.abs(to.x - view.x) + Math.abs(to.y - view.y) < 0.5) return false;
+    moveTo(to, 380);
+    return true;
+  }
+  // 画面停下后，指针下面的那一摞直接亮起来，不用再晃一下鼠标
+  function rest() {
+    if (mouse && !pointers.size && !scope.node && !tween && !glide) setHot(under(mouse, 2), true);
+  }
+  const restSoon = () => { clearTimeout(restTimer); restTimer = setTimeout(() => { if (tween || glide || pointers.size || !settleIn()) rest(); }, 160); };
 
   function tick(now) {
     frame = 0;
+    const ms = clamp(now - before, 1, 50);
+    before = now;
     if (spread) {
       const t = now - spread.start;
       const e = ease(t / spread.move, 4);
@@ -376,8 +475,20 @@ export function createGraph(glass, marks, first, on, inset) {
       if (t === 1) tween = null;
       wake();
     }
-    settle(Math.min(50, now - before || 16));
-    before = now;
+    if (glide) {
+      const keep = 0.995 ** ms;
+      const room = limits();
+      let past = false; // 冲出了边缘
+      for (const a of ["x", "y"]) {
+        view[a] += glide[a] * ms;
+        const out = view[a] < room[a][0] || view[a] > room[a][1];
+        glide[a] *= out ? keep * 0.8 ** (ms / 8) : keep;
+        past ||= out;
+      }
+      if (Math.hypot(glide.x, glide.y) < (past ? 0.4 : 0.02)) { glide = null; if (!settleIn()) rest(); }
+      wake();
+    }
+    settle(ms);
     draw(now);
   }
 
@@ -407,6 +518,7 @@ export function createGraph(glass, marks, first, on, inset) {
       near(n, "level", level);
       near(n, "open", n === focus || (n.kind === "library" && hot === n) ? 1 : 0);
       near(n, "lit", n === hot || n === drop || n === focus ? 1 : 0);
+      near(n, "press", n === pressed ? 1 : 0);
       if (n.kind === "book") near(n, "hinge", n === scope.node ? OPEN[1] : n === hot ? OPEN[0] : 0);
       if (n === focus || n.slide.some((v) => v > 0)) {
         for (let i = 0; i < n.parts.length; i++) {
@@ -423,7 +535,7 @@ export function createGraph(glass, marks, first, on, inset) {
 
   // 一摞切片从上到下的位置。每层是 { z, th, slide }
   function* slabs(n) {
-    const s = grow() * (n.rise ?? 1);
+    const s = grow() * risen(n);
     const step = lift(n) * s;
     const seam = Math.min(2, (n.h / n.parts.length) * 0.3) * s;
     let z = tall(n) - (cased(n) / 2) * s;
@@ -436,7 +548,8 @@ export function createGraph(glass, marks, first, on, inset) {
     }
   }
 
-  function arc(l, from, colour, alpha, width, grown = 1) {
+  // soft 让弧线中段变淡，两头仍看得清连着哪两份
+  function arc(l, from, colour, alpha, width, grown = 1, soft = 0) {
     const [se, ce] = tilt();
     const [a, b] = from === l.b ? [l.b, l.a] : [l.a, l.b];
     const [za, zb] = [tall(a) + 1, tall(b) + 1];
@@ -447,7 +560,7 @@ export function createGraph(glass, marks, first, on, inset) {
       const t = (i / 28) * grown;
       const [x, y] = [a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t];
       const z = (1 - t) * (1 - t) * za + 2 * t * (1 - t) * (2 * top - (za + zb) / 2) + t * t * zb;
-      points.push([x * view.k + view.x, (y * se - z * ce) * view.k + view.y, y * ce + z * se, ...colour, alpha]);
+      points.push([x * view.k + view.x, (y * se - z * ce) * view.k + view.y, y * ce + z * se, ...colour, alpha * (1 - soft * Math.sin(Math.PI * t))]);
     }
     batch.arcs.add(points, width);
   }
@@ -493,7 +606,7 @@ export function createGraph(glass, marks, first, on, inset) {
       }
     };
     const last = (n) => Math.max(1, n.parts.length - 1);
-    const grey = mixed(colors.shade, colors.plate, 0.45);
+    const grey = colors.idle;
     // 封底、书脊和封面。封面绕着书脊翻开，里面的章节才看得见
     const bindery = (n) => {
       const s = foot(n);
@@ -505,7 +618,7 @@ export function createGraph(glass, marks, first, on, inset) {
       batch.boards.add(n.x, n.y, top - th, th, s, TURN, n.hinge, n.level, ...c, 3);
       // 翻到左边的封面也有影子
       const wide = Math.max(0, -Math.cos(n.hinge)) * s;
-      if (wide > 1) batch.shadows.add(n.x - COS * (s * 0.5 + wide * 0.5), n.y - SIN * (s * 0.5 + wide * 0.5), DISH + 0.06, s * 0.9, TURN, 5 + top * 0.8, 9, (colors.dark ? 0.4 : 0.22) * n.level * (wide / s), ...c, 0);
+      if (wide > 1) batch.shadows.add(n.x - COS * (s * 0.5 + wide * 0.5), n.y - SIN * (s * 0.5 + wide * 0.5), DISH + 0.06, s * 0.9, TURN, 5 + top * 0.8, 9, (colors.dark ? 0.4 : 0.22) * n.level * (wide / s), ...(colors.dark ? mixed(c, colors.shade, 0.7) : c), 0);
     };
     for (const n of model.docs) {
       const s = foot(n);
@@ -515,7 +628,7 @@ export function createGraph(glass, marks, first, on, inset) {
       const base = shade(n.folder.tint, 0.3);
       if (state !== "deleted") batch.shadows.add(n.x, n.y, DISH + 0.06, s, TURN, 5 + h * 0.62, 3.4, (colors.dark ? 0.55 : 0.42) * n.level * n.rise, ...base, 0);
       const beat = STILL.matches ? 0.5 : 0.5 + 0.5 * Math.sin(now / 340 + n.slot);
-      const pale = (at) => mixed(shade(n.folder.tint, at), colors.plate, 0.62 - beat * 0.2);
+      const pale = (at) => mixed(shade(n.folder.tint, at), colors.pale, 0.62 - beat * 0.2);
       if (n.kind === "book") {
         // 每一章各有状态，没处理好的那几片单独变淡或变灰
         busy ||= n.states.includes("processing");
@@ -528,7 +641,7 @@ export function createGraph(glass, marks, first, on, inset) {
         n.pulse = beat * 0.6;
         stack(n, n, (i) => pale(i / last(n)), true);
       } else if (state === "failed") stack(n, n, () => grey, true);
-      else stack(n, n, (i) => shade(n.folder.tint, n.parts.length > 1 ? i / last(n) : 0.15), state !== "deleted");
+      else stack(n, n, (i) => shade(n.folder.tint, n.parts.length > 1 ? i / last(n) : 0.05), state !== "deleted");
       if (n === focus && n.lit > 0.05) lamps.push({ at: [n.x + s * 0.5, n.y + s * 0.7, DISH + 2, s * 1.5], power: n.lit * 0.4 });
     }
     const root = model.root;
@@ -549,9 +662,9 @@ export function createGraph(glass, marks, first, on, inset) {
         const other = l.a === focus ? l.b : l.a;
         if (e > 0.6) lamps.push({ at: [other.x, other.y, tall(other) + 5, foot(other) * 0.8], power: (e - 0.6) * 1.5 });
       }
-      // 图缩得越小，弧线越细越淡，不盖过文档
+      // 平时是安静的浅色，指着文档时才用黄色。图缩得越小，弧线越细越淡，不盖过文档
       const near = clamp(FOOT * k / 16, 0.3, 1);
-      for (const l of shown) arc(l, l.a, glow, 0.8 * near * Math.min(l.a.level, l.b.level) ** 2 * (focus || drop ? 0.25 : 1), 1 + 0.8 * near);
+      for (const l of shown) arc(l, l.a, colors.arc, 0.75 * near * Math.min(l.a.level, l.b.level) ** 2 * (focus || drop ? 0.25 : 1), 1 + 0.6 * near, 1, 0.6);
     }
     scene.render({ ...size, ...view, se, ce, dark: colors.dark, fog: colors.fog, plate: colors.plate, shade: colors.shade, lamps }, { ...batch, near: FOOT * k > 11 });
     return busy;
@@ -749,6 +862,10 @@ export function createGraph(glass, marks, first, on, inset) {
   function draw(now = 0) {
     const busy = model3d(now);
     captions();
+    // 到头了的缩放按钮、已经在全览时的“全部显示”都不必再点
+    const state = { closer: view.k < NEAREST * 0.999, farther: view.k > minZoom * 1.001, moved: touched };
+    const text = JSON.stringify(state);
+    if (text !== told) { told = text; on.view(state); }
     if (busy && !STILL.matches) wake();
   }
 
@@ -810,10 +927,12 @@ export function createGraph(glass, marks, first, on, inset) {
     return { x, y, r: (height / 2) * tilt()[1] * view.k + front(n), side: foot(n) * (REACH + 0.36) * view.k };
   };
 
-  // quiet：由左侧目录引起的，不弹出预览
+  // quiet：由左侧目录或画面停下引起的，不弹出预览。之后鼠标真的动了再弹
+  let hushed = false;
   function setHot(n, quiet) {
-    if (hot === n) return;
+    if (hot === n && (quiet || !hushed || !n)) return;
     hot = n;
+    hushed = !!quiet;
     peeked = -1;
     marks.style.cursor = n ? "pointer" : "";
     on.hover(n, single(n) && at(n), quiet);
@@ -836,6 +955,7 @@ export function createGraph(glass, marks, first, on, inset) {
   const turnTo = (i) => on.part(i, scope.node.heads?.[i]);
 
   const pointers = new Map();
+  const rolling = { at: -1e3, notched: false, scale: 1 }; // 滚轮和触控板正在进行的那一次
   let drag = null;
   const where = (e) => { const box = marks.getBoundingClientRect(); return [e.clientX - box.left, e.clientY - box.top]; };
   const under = (p, slack) => {
@@ -849,12 +969,18 @@ export function createGraph(glass, marks, first, on, inset) {
       marks.setPointerCapture(e.pointerId);
       const p = where(e);
       pointers.set(e.pointerId, p);
-      tween = null;
-      if (pointers.size === 1) drag = { start: p, last: p, moved: false, slack: e.pointerType === "mouse" ? 2 : 12 };
-      else if (drag) drag.moved = true;
+      const caught = !!glide; // 按住正在滑动的画面只是让它停下，不算点击
+      tween = glide = null;
+      if (pointers.size > 1) { pressed = null; if (drag) drag.moved = true; return; }
+      const touch = e.pointerType !== "mouse";
+      drag = { start: p, last: p, moved: false, caught, slack: touch ? 12 : 2, track: [] };
+      pressed = caught || partAt(...p) >= 0 ? null : under(p, drag.slack);
+      if (touch) setHot(pressed, true); // 触屏没有悬停，手指一落下就亮
+      wake();
     },
     pointermove(e) {
       const p = where(e);
+      if (e.pointerType === "mouse") mouse = p;
       if (!pointers.has(e.pointerId)) {
         if (e.pointerType !== "mouse") return;
         const part = partAt(...p);
@@ -872,24 +998,38 @@ export function createGraph(glass, marks, first, on, inset) {
         view.x += m1[0] - m0[0];
         view.y += m1[1] - m0[1];
         zoomAt(gap(now) / gap(old), ...m1);
+        if (drag) drag.raw = null;
         return;
       }
       if (!drag || now.length > 2) return;
       if (!drag.moved && Math.hypot(p[0] - drag.start[0], p[1] - drag.start[1]) < 5) return;
-      if (!drag.moved) { drag.moved = true; setHot(null); on.pan(); marks.style.cursor = "grabbing"; }
-      view.x += p[0] - drag.last[0];
-      view.y += p[1] - drag.last[1];
+      if (!drag.moved) { drag.moved = true; pressed = null; setHot(null); on.pan(); marks.style.cursor = "grabbing"; }
+      if (!drag.raw) { drag.room = limits(); drag.raw = [taut(view.x, drag.room.x, size.w), taut(view.y, drag.room.y, size.h)]; }
+      drag.raw = drag.raw.map((v, i) => v + p[i] - drag.last[i]);
+      view.x = soft(drag.raw[0], drag.room.x, size.w);
+      view.y = soft(drag.raw[1], drag.room.y, size.h);
       drag.last = p;
+      drag.track.push([...p, e.timeStamp]);
+      if (drag.track.length > 16) drag.track.shift();
       touched = true;
       wake();
     },
     pointerup(e) {
       if (!pointers.delete(e.pointerId)) return;
       const done = drag;
+      pressed = null;
+      wake();
       if (!pointers.size) drag = null;
-      else if (done && pointers.size === 1) done.last = pointers.values().next().value;
+      else if (done && pointers.size === 1) Object.assign(done, { last: pointers.values().next().value, raw: null, track: [] });
       if (!done) return;
-      if (done.moved) { marks.style.cursor = ""; return; }
+      if (done.moved) {
+        marks.style.cursor = "";
+        if (pointers.size) return;
+        glide = STILL.matches ? null : flung(done.track, e.timeStamp);
+        if (!glide && !settleIn()) rest();
+        return;
+      }
+      if (done.caught) { rest(); return; }
       const part = partAt(...done.last);
       if (part >= 0) { turnTo(part); return; }
       const found = hits(...done.last, done.slack);
@@ -899,13 +1039,36 @@ export function createGraph(glass, marks, first, on, inset) {
       const n = under(done.last, done.slack);
       if (n) activate(n); else on.pan();
     },
-    pointercancel(e) { pointers.delete(e.pointerId); drag = null; },
-    pointerleave(e) { setFinger(-1); if (e.pointerType === "mouse" && !pointers.size) on.leave(e); },
+    pointercancel(e) { pointers.delete(e.pointerId); drag = pressed = null; settleIn(); wake(); },
+    pointerleave(e) { mouse = null; setFinger(-1); if (e.pointerType === "mouse" && !pointers.size) on.leave(e); },
+    // 触控板双指滑动是平移，捏合是缩放；鼠标滚轮是缩放。按住 ⌘ 滚动总是缩放
     wheel(e) {
       e.preventDefault();
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? size.h : 1;
+      const [x, y] = [e.deltaX * unit, e.deltaY * unit];
+      if (e.timeStamp - rolling.at > 200) rolling.notched = notched(e); // 一次滚动中途不改判断
+      rolling.at = e.timeStamp;
       on.pan();
-      zoomAt(Math.exp(-clamp(e.deltaY * unit, -240, 240) * (e.ctrlKey ? 0.01 : 0.0022)), ...where(e));
+      if (e.ctrlKey) zoomAt(Math.exp(-clamp(y, -60, 60) * 0.01), ...where(e));
+      else if (rolling.notched) zoomTo(Math.exp(-clamp(y, -240, 240) * 0.0022), ...where(e), 180);
+      else if (e.metaKey) zoomAt(Math.exp(-clamp(y, -240, 240) * 0.0044), ...where(e));
+      else pan(-x, -y);
+      restSoon();
+    },
+    // Safari 的触控板捏合不发滚轮事件。不接过来，放大的就是整个网页。触屏上的捏合已由上面的指针事件处理
+    gesturestart(e) { e.preventDefault(); rolling.scale = 1; on.pan(); },
+    gesturechange(e) {
+      e.preventDefault();
+      if (pointers.size) return;
+      zoomAt(e.scale / rolling.scale, ...where(e));
+      rolling.scale = e.scale;
+    },
+    gestureend(e) { e.preventDefault(); restSoon(); },
+    // 双击空白处放大。刚用双击打开一个文件夹时，第二下不能又放大
+    dblclick(e) {
+      const p = where(e);
+      if (e.timeStamp - entered < 700 || under(p, 2) || partAt(...p) >= 0) return;
+      zoomTo(e.altKey || e.shiftKey ? 1 / 1.8 : 1.8, ...p, 320);
     },
     keydown(e) {
       if (e.altKey || e.metaKey || e.ctrlKey) return;
@@ -928,8 +1091,6 @@ export function createGraph(glass, marks, first, on, inset) {
         }
         setHot(n);
       } else if (e.key === "Enter" && hot) activate(hot);
-      else if (e.key === "+" || e.key === "=") zoomAt(1.3, ...center());
-      else if (e.key === "-") zoomAt(1 / 1.3, ...center());
       else return;
       e.preventDefault();
     },
@@ -976,7 +1137,7 @@ export function createGraph(glass, marks, first, on, inset) {
       setHot(null);
       setFinger(-1);
       choose();
-      if (!same) { touched = !!back; moveTo(back || target()); }
+      if (!same) { touched = !!back; entered = performance.now(); moveTo(back || target()); }
       wake();
     },
     part(i, names) { Object.assign(scope, { part: i, names }); wake(); }, // 正在读第几章
@@ -1005,10 +1166,11 @@ export function createGraph(glass, marks, first, on, inset) {
     },
     dropAt(x, y) { const f = x === undefined ? null : folderAt(x, y); if (f !== drop) { drop = f; wake(); } return drop && { id: drop.id, name: drop.label }; },
     blur: () => setHot(null),
-    zoom(factor) { zoomAt(factor, ...center()); },
+    zoom(factor) { zoomTo(factor, ...center(), 260); },
     fit() { touched = false; moveTo(target()); },
     dispose() {
       clearTimeout(visitTimer);
+      clearTimeout(restTimer);
       cancelAnimationFrame(frame);
       frame = -1;
       resize.disconnect();

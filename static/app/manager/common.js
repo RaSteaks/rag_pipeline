@@ -34,12 +34,13 @@ export function updateLabel(update, commit) {
 export function action(label, fn, { kind = "", success } = {}) {
   const button = h("button", { class: `btn ${kind}`.trim(), type: "button", onclick: async () => {
     button.disabled = true;
+    button.ariaBusy = "true";
     try {
       const result = await fn();
       if (result !== null && success) toast(success);
     } catch (e) {
       if (e.name !== "AbortError") toast(e.message, "error");
-    } finally { button.disabled = false; }
+    } finally { button.disabled = false; button.ariaBusy = null; }
   } }, label);
   return button;
 }

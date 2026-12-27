@@ -55,9 +55,9 @@
 .job strong { font-weight: 600; overflow-wrap: anywhere; }
 progress { appearance: none; width: 100%; height: 0.5rem; border: 0; border-radius: 4px; overflow: hidden; background: var(--fill); }
 progress::-webkit-progress-bar { background: var(--fill); }
-progress::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
-progress::-moz-progress-bar { background: var(--accent); border-radius: 4px; }
-progress:indeterminate { background: repeating-linear-gradient(90deg, var(--accent) 0 1rem, var(--fill) 1rem 2rem); opacity: 0.6; }
+progress::-webkit-progress-value { background: var(--accent-solid); border-radius: 4px; }
+progress::-moz-progress-bar { background: var(--accent-solid); border-radius: 4px; }
+progress:indeterminate { background: repeating-linear-gradient(90deg, var(--accent-solid) 0 1rem, var(--fill) 1rem 2rem); opacity: 0.6; }
 progress:indeterminate::-webkit-progress-bar { background: transparent; }
 progress:indeterminate::-moz-progress-bar { background: transparent; }
 .job-box:empty { display: none; }
@@ -137,15 +137,15 @@ textarea.code { font-size: 0.8125rem; line-height: 1.55; white-space: pre; }
 .phases { display: grid; gap: 0.3rem; }
 .phases li { padding-left: 1.5rem; position: relative; color: var(--ink-2); }
 .phases li::before { content: ""; position: absolute; left: 0.2rem; top: 0.45rem; width: 0.6rem; height: 0.6rem; border: 2px solid var(--rule); border-radius: 50%; }
-.phases .done::before { background: var(--accent); border-color: var(--accent); }
+.phases .done::before { background: var(--accent-solid); border-color: var(--accent-solid); }
 .phases .now { color: var(--ink); font-weight: 650; }
-.phases .now::before { border-color: var(--accent); background: var(--lit); }
+.phases .now::before { border-color: var(--accent-solid); background: var(--lit); }
 .commits li { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 0.25rem 0.9rem; padding: 0.5rem 0; border-top: 1px solid var(--rule); align-items: baseline; }
 pre { margin: 0; padding: 0.8rem 1rem; max-height: 20rem; overflow: auto; border-radius: var(--round); background: var(--ground); font: 0.8125rem/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tabs { display: flex; gap: 1.25rem; margin-bottom: 1.25rem; border-bottom: 1px solid var(--rule); }
 .tabs a { padding: 0.5rem 0; color: var(--ink-2); text-decoration: none; }
 .tabs a:hover { color: var(--ink); }
-.tabs a[aria-current] { color: var(--ink); font-weight: 650; box-shadow: 0 2px 0 var(--accent); }
+.tabs a[aria-current] { color: var(--ink); font-weight: 650; box-shadow: 0 2px 0 var(--accent-solid); }
 .log-lines { height: calc(100dvh - 17rem); min-height: 12rem; overflow: auto; border-radius: var(--round-l); box-shadow: var(--lift-1); background: var(--sheet); padding: 1.1rem 1.4rem; font: 0.8125rem/1.65 var(--mono); }
 .log-lines p { overflow-wrap: anywhere; white-space: pre-wrap; }
 .log-lines time { color: var(--ink-2); margin-right: 1rem; }

@@ -1,12 +1,12 @@
-// 玻璃切片的配色和小图形。颜色取自三个页面图标，黄色只留给“找到的那一片”。
+// 玻璃切片的配色和小图形。颜色取自三个页面图标，调到相近的明暗，放在一起时谁也不抢眼。黄色只留给“找到的那一片”。
 
 const TINTS = [
   ["#ff6a4d", "#7d4af2"], // 首页图标：珊瑚到紫
-  ["#4f6bff", "#b64be0"], // 登录页图标：蓝到紫
-  ["#ff9d42", "#ee3a68"], // 管理页图标：橙到红
-  ["#f2569b", "#6b3fd8"],
-  ["#2fa8ee", "#4d50e6"],
-  ["#a65cf2", "#e4477c"],
+  ["#668bfe", "#9f3ecb"], // 登录页图标：蓝到紫
+  ["#fc8f40", "#db305c"], // 管理页图标：橙到红
+  ["#ef72aa", "#6f44da"],
+  ["#41b2ec", "#5055e6"],
+  ["#9c81f7", "#fa6446"], // 晚霞：上面是紫，贴近地面是珊瑚
 ];
 const STEPS = 24;
 
@@ -56,54 +56,79 @@ export function tints(folders) {
 }
 
 const SVG = "http://www.w3.org/2000/svg";
-function shape(points, fill) {
-  const el = document.createElementNS(SVG, "polygon");
-  el.setAttribute("points", points.map((p) => p.map((v) => v.toFixed(1)).join(",")).join(" "));
-  el.setAttribute("fill", fill);
-  return el;
-}
 const mix = (c, to, by) => c.map((v, i) => v + (to[i] - v) * by);
 const WHITE = [1, 1, 1];
-
+const BLACK = [0, 0, 0];
 const GOLD = rgb("#ffc845");
+
+/* 小图形用网状图的角度来画，列表里的一摞和图中的一摞朝向相同。
+   x 沿宽，y 沿长，原点在纸面中心，z 向上。s 是宽度，mid 是纸面中心在画面上的位置 */
+const [COS, SIN, TILT] = [Math.cos(-0.5), Math.sin(-0.5), 0.6];
+const lens = (s, mid) => (x, y, z = 0) => [mid[0] + (COS * x - SIN * y) * s, mid[1] + (SIN * x + COS * y) * TILT * s - z];
+const xy = (p) => p.map((v) => +v.toFixed(2)).join(" ");
 
 function canvas() {
   const svg = document.createElementNS(SVG, "svg");
   svg.setAttribute("viewBox", "0 0 28 28");
   svg.setAttribute("class", "pile");
   svg.setAttribute("aria-hidden", "true");
-  return svg;
+  const draw = (d, attrs) => {
+    const el = document.createElementNS(SVG, "path");
+    for (const [k, v] of Object.entries({ d, ...attrs })) el.setAttribute(k, v);
+    svg.append(el);
+  };
+  return {
+    svg,
+    // round 是圆角，可以给一个数，也可以逐个角指定
+    face(points, fill, round = 0) {
+      const n = points.length;
+      draw(`${points.map((p, i) => {
+        const r = round[i] ?? round;
+        if (!r) return `${i ? "L" : "M"}${xy(p)}`;
+        const [a, b] = [points[(i + n - 1) % n], points[(i + 1) % n]].map((q) => mix(p, q, Math.min(0.5, r / Math.hypot(q[0] - p[0], q[1] - p[1]))));
+        return `${i ? "L" : "M"}${xy(a)}Q${xy(p)} ${xy(b)}`;
+      }).join("")}Z`, { fill: hex(fill) });
+    },
+    line: (points, stroke, width, opacity = 1) => draw(`M${points.map(xy).join("L")}`, { fill: "none", stroke: hex(stroke), "stroke-width": width, "stroke-opacity": opacity, "stroke-linecap": "round", "stroke-linejoin": "round" }),
+  };
 }
 
-/* 一片玻璃：两个侧面和切掉一角的顶面。y 是底边的位置 */
-function slab(svg, y, thick, out, c) {
-  const [left, front, right, back] = [[3 + out, y - 1], [13 + out, y + 5], [25 + out, y - 1.5], [15 + out, y - 7.5]];
-  const up = ([x, v]) => [x, v - thick];
-  svg.append(
-    shape([left, front, up(front), up(left)], hex(mix(c, WHITE, 0.16))),
-    shape([front, right, up(right), up(front)], hex(c)),
-    shape([up(left), up(front), up(right), up([21 + out, y - 4.5]), up([17.5 + out, y - 6.2]), up(back)], hex(mix(c, WHITE, 0.45))));
+/* 一片玻璃：两个侧面，加上切掉一角的纸面。z 是底面高度，out 是抽出来多远，print 为真时画出折角和字 */
+function slab(g, spot, z, thick, out, c, print) {
+  const top = z + thick;
+  const at = (x, y, h) => spot(x + out * 0.3, y + out, h); // 往右前方抽
+  const page = [[-0.5, -0.65], [0.2, -0.65], [0.5, -0.35], [0.5, 0.65], [-0.5, 0.65]];
+  const [left, , , right, front] = page;
+  g.face([at(...left, top), at(...right, top), at(...right, z), at(...front, z), at(...left, z)], mix(c, BLACK, 0.04), [1, 1, 0.9, 0.5, 0.9]);
+  g.face([at(...left, top), at(...front, top), at(...front, z), at(...left, z)], mix(c, WHITE, 0.16), [1, 0, 0.3, 0.9]);
+  g.face(page.map((p) => at(...p, top)), mix(c, WHITE, 0.4), [1.3, 0.3, 0.3, 1.3, 1.3]);
+  if (print) {
+    const ink = mix(c, WHITE, 0.8);
+    g.face([at(0.2, -0.65, top), at(0.5, -0.35, top), at(0.2, -0.35, top)], mix(c, WHITE, 0.72), 0.3);
+    for (const [y, end] of [[-0.14, 0.28], [0.1, 0.28], [0.34, 0]]) g.line([at(-0.3, y, top), at(end, y, top)], ink, 0.85, 0.85);
+  }
+  // 靠近观看者的两条棱受光
+  g.line([at(-0.47, -0.55, top), at(-0.47, 0.61, top), at(0.42, 0.61, top)], WHITE, 0.45, 0.55);
 }
 
 /* 一摞切片的小图，和网状图里的画法一致。layers 是层数，lit 是抽出并点亮的那一层 */
 export function pile(tint, layers = 3, lit = -1) {
   const n = Math.max(1, Math.min(5, layers));
-  const svg = canvas();
-  const [thick, step] = [[7, 0], [4.4, 6], [3, 4.4], [2.3, 3.5], [1.8, 2.8]][n - 1];
-  const base = 14 + ((n - 1) * step + thick) / 2 - 0.5;
+  const g = canvas();
+  const [thick, gap] = [[5, 0], [3.8, 0.8], [3.1, 0.75], [2.5, 0.72], [2.05, 0.68]][n - 1];
+  const high = n * thick + (n - 1) * gap;
+  const at = lens(lit < 0 ? 15.2 : 14, [lit < 0 ? 14 : 12.8, 13.35 + high / 2 - (lit < 0 ? 0 : 0.6)]);
   for (let i = n - 1; i >= 0; i--) {
-    const c = i === lit ? GOLD : shade(tint, n === 1 ? 0.15 : i / (n - 1));
-    const y = base - (n - 1 - i) * step + (i === lit ? 1.6 : 0);
-    slab(svg, y, thick, i === lit ? 3 : 0, c);
+    slab(g, at, (n - 1 - i) * (thick + gap), thick, i === lit ? 0.32 : 0, i === lit ? GOLD : shade(tint, n === 1 ? 0.05 : i / (n - 1)), !i);
   }
-  return svg;
+  return g.svg;
 }
 
 /* 一本书里的某一章，at（0 到 1）是它在书中的位置，颜色和网状图里那一片相同 */
 export function slice(tint, at) {
-  const svg = canvas();
-  slab(svg, 17, 4.6, 0, shade(tint, 0.9 * at));
-  return svg;
+  const g = canvas();
+  slab(g, lens(15.2, [14, 14.9]), 0, 3.2, 0, shade(tint, 0.9 * at), true);
+  return g.svg;
 }
 
 /* 书的封面颜色。同一个文件夹里有很多本书时，在这个文件夹的色带上各取一处，便于区分 */
@@ -116,26 +141,30 @@ export function cover(tint, item) {
 
 /* 一本书的小图：左边是鼓起的书脊，封面和封底之间夹着各章。不传 item 时用于图例 */
 export function book(tint, item) {
-  const svg = canvas();
+  const g = canvas();
   const c = cover(tint, item);
-  // u 沿书的宽，v 沿书脊朝向观看者，z 向上，都是 0 到 1
-  const at = (u, v, z) => [2.6 + 13.4 * u + 10.4 * v, 17.2 - 7.6 * u + 5.6 * v - 8.6 * z];
-  const face = (points, fill) => svg.append(shape(points.map((p) => at(...p)), hex(fill)));
-  const tail = (z0, z1, fill, u0, u1, v) => face([[u0, v, z0], [u1, v, z0], [u1, v, z1], [u0, v, z1]], fill);
-  face([[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]], c);
-  tail(0, 0.16, c, 0, 1, 1);
-  for (let i = 0; i < 4; i++) tail(0.17 + i * 0.17, 0.31 + i * 0.17, mix(shade(tint, 0.9 * (1 - i / 3)), WHITE, 0.14), 0.02, 0.94, 0.95);
-  tail(0.84, 1, c, 0, 1, 1);
+  const at = lens(14.4, [14.3, 17.6]);
+  const [high, board, tall] = [8.8, 1.2, 0.695];
+  const paper = mix(c, WHITE, 0.86);
+  // 封底、各章、封面从下往上
+  const front = (z0, z1, fill, x0, x1, y) => g.face([at(x0, y, z1), at(x1, y, z1), at(x1, y, z0), at(x0, y, z0)], fill);
+  g.face([at(-0.5, -tall), at(0.545, -tall), at(0.545, tall), at(-0.5, tall)].map((p) => [p[0], p[1] - board]), mix(c, BLACK, 0.25), 0.8);
+  front(0, board, mix(c, BLACK, 0.06), -0.5, 0.545, tall);
+  const [low, room] = [board + 0.15, high - 2 * board - 0.3];
+  for (let i = 0; i < 4; i++) front(low + (room * i) / 4, low + (room * (i + 0.82)) / 4, mix(shade(tint, 0.9 * (1 - i / 3)), WHITE, 0.2), -0.47, 0.5, 0.65);
+  front(high - board, high, mix(c, BLACK, 0.06), -0.5, 0.545, tall);
   // 书脊的横截面是半个椭圆
-  const arc = Array.from({ length: 9 }, (_, i) => { const a = (i / 8 - 0.5) * Math.PI; return [-0.13 * Math.cos(a), 0.5 + 0.5 * Math.sin(a)]; });
-  face([...arc.map(([u, z]) => [u, 0, z]).slice(4), ...arc.map(([u, z]) => [u, 1, z]).reverse()], mix(c, WHITE, 0.08));
-  face([...arc.map(([u, z]) => [u, 1, z]), [0.05, 1, 1], [0.05, 1, 0]], mix(c, [0, 0, 0], 0.22));
-  face([[-0.13, 0.2, 0.42], [-0.13, 0.62, 0.42], [-0.1, 0.62, 0.8], [-0.1, 0.2, 0.8]], mix(c, WHITE, 0.72));
-  face([[0, 0, 1], [0, 1, 1], [1, 1, 1], [1, 0, 1]], mix(c, WHITE, 0.24));
-  face([[0.1, 0, 1], [0.1, 1, 1], [0.13, 1, 1], [0.13, 0, 1]], c);
-  face([[0.28, 0.16, 1], [0.28, 0.6, 1], [0.86, 0.6, 1], [0.86, 0.16, 1]], mix(c, WHITE, 0.86));
-  face([[0.38, 0.27, 1], [0.38, 0.33, 1], [0.76, 0.33, 1], [0.76, 0.27, 1]], mix(c, WHITE, 0.25));
-  return svg;
+  const arc = Array.from({ length: 9 }, (_, i) => { const a = (i / 8 - 0.5) * Math.PI; return [-0.5 - 0.085 * Math.cos(a), (high / 2) * (1 + Math.sin(a))]; });
+  g.face([...arc.map(([x, z]) => at(x, -tall, z)), ...arc.map(([x, z]) => at(x, tall, z)).reverse()], mix(c, WHITE, 0.12));
+  g.face([...arc.map(([x, z]) => at(x, tall, z)), at(-0.45, tall, high), at(-0.45, tall, 0)], mix(c, BLACK, 0.2));
+  g.face([at(-0.585, -0.34, high * 0.3), at(-0.585, 0.08, high * 0.3), at(-0.57, 0.08, high * 0.72), at(-0.57, -0.34, high * 0.72)], paper);
+  g.face([at(-0.5, -tall, high), at(0.545, -tall, high), at(0.545, tall, high), at(-0.5, tall, high)], mix(c, WHITE, 0.26), [0.5, 1, 1, 0.5]);
+  g.line([at(-0.39, -tall + 0.03, high), at(-0.39, tall - 0.03, high)], mix(c, BLACK, 0.12), 0.7);
+  g.face([at(-0.22, -0.42, high), at(0.38, -0.42, high), at(0.38, 0.04, high), at(-0.22, 0.04, high)], paper, 0.5);
+  g.line([at(-0.1, -0.26, high), at(0.26, -0.26, high)], mix(c, WHITE, 0.2), 0.8);
+  g.line([at(-0.1, -0.1, high), at(0.1, -0.1, high)], mix(c, WHITE, 0.2), 0.8);
+  g.line([at(-0.42, tall - 0.03, high), at(0.5, tall - 0.03, high)], WHITE, 0.45, 0.5);
+  return g.svg;
 }
 
 /* 由章节数决定画几层 */

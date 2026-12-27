@@ -1,5 +1,5 @@
 import { api, query } from "./api.js";
-import { h, $, put, icon, num, pages, purgeText, empty, toast } from "./dom.js";
+import { h, $, put, icon, num, pages, present, purgeText, empty, toast } from "./dom.js";
 import { contents, spots, STATE, trail } from "./books.js";
 import { css as tintOf } from "./glass.js";
 import { heading, plain, renderMarkdown } from "./markdown.js";
@@ -92,7 +92,7 @@ function layout(ctx, state) {
     onclick: () => drawer(doc.has_page_images ? "原页和相关内容" : "相关内容", side) }, icon("page"), doc.has_page_images ? "原页" : "相关内容");
   const root = h("div", { class: "read-layout" }, edge.el, toc, h("div", { class: "column" },
     h("div", { class: "doc-head" },
-      found && h("a", { class: "back", href: `/${query({ q: hits.q, folder: hits.folder, ranking: hits.ranking })}` }, `返回“${hits.q}”的搜索结果`),
+      found && h("a", { class: "back", href: `/${query({ q: hits.q, folder: hits.folder, ranking: hits.ranking })}` }, icon("back"), `返回“${hits.q}”的搜索结果`),
       h("p", { class: "doc-title" }, book ? book.title : doc.title),
       h("div", { class: "meta" },
         book && h("a", { href: `/library${query({ book: book.book_id })}` }, `共 ${num(book.chapters)} 章`),
@@ -102,7 +102,7 @@ function layout(ctx, state) {
       doc.status === "deleted" && h("p", { class: "notice warn" },
         `源文件已被删除。这份内容仍可阅读和搜索，${purgeText(doc.purge_at)}。`)),
     h("div", { class: "mobile-tools" },
-      h("button", { class: "btn", "aria-haspopup": "dialog", onclick: () => drawer("目录", toc) }, icon("list"), "目录"),
+      h("button", { class: "btn", "aria-haspopup": "dialog", onclick: () => drawer("目录", toc) }, icon("outline"), "目录"),
       sideButton),
     article), side);
   showToc(state, null);
@@ -121,15 +121,16 @@ function layout(ctx, state) {
 
 // 窄屏时把侧栏内容借到抽屉里，关闭后放回原处
 export function drawer(title, content) {
+  content.back?.(); // 上一次还没滑完就又打开时，先放回原处
   const home = document.createComment("");
   content.replaceWith(home);
+  const back = () => { if (content.back === back) { home.replaceWith(content); content.back = null; } };
+  content.back = back;
   const el = h("dialog", { class: "drawer", "aria-label": title },
     h("div", { class: "drawer-head" }, h("strong", {}, title),
       h("button", { class: "btn quiet", "aria-label": "关闭", onclick: () => el.close() }, icon("close"))), content);
-  el.addEventListener("close", () => { home.replaceWith(content); el.remove(); });
-  el.addEventListener("click", (e) => { if (e.target === el || e.target.closest("a")) el.close(); });
-  document.body.append(el);
-  el.showModal();
+  el.addEventListener("click", (e) => { if (e.target.closest("a")) el.close(); });
+  present(el, true).then(back); // 先滑出去，再把内容放回原处，抽屉不会空着离开
   $("[aria-current]", el)?.scrollIntoView({ block: "center" });
 }
 
@@ -192,7 +193,7 @@ function foreEdge(tree, hits, doc) {
   const tops = chapters(tree);
   for (const [i, node] of tops.entries()) {
     const next = tops[i + 1];
-    const a = h("a", { class: "leaf", href: readUrl(doc.doc_id, node.section_id), title: [plain(node.title), pages(node.page_start)].filter(Boolean).join("，"), "aria-label": plain(node.title) });
+    const a = h("a", { class: "leaf", href: readUrl(doc.doc_id, node.section_id), dataset: { tip: [plain(node.title), pages(node.page_start)].filter(Boolean).join("，"), side: "right" }, "aria-label": plain(node.title) });
     a.style.top = pct(at(node));
     a.style.height = `max(4px, calc(${pct((next ? at(next) : total) - at(node))} - 2px))`;
     a.style.setProperty("--tint", tintOf(0, i / Math.max(1, tops.length - 1)));
@@ -202,7 +203,7 @@ function foreEdge(tree, hits, doc) {
   for (const [section, chunk] of hits?.sections || []) {
     const node = tree.nodes.get(section);
     if (!node) continue;
-    const a = h("a", { class: "edge-hit", href: readUrl(doc.doc_id, section, chunk), title: `命中：${plain(node.title)}`, "aria-label": `搜索命中：${plain(node.title)}` });
+    const a = h("a", { class: "edge-hit", href: readUrl(doc.doc_id, section, chunk), dataset: { tip: `命中：${plain(node.title)}`, side: "right" }, "aria-label": `搜索命中：${plain(node.title)}` });
     a.style.top = pct(at(node));
     el.append(a);
   }
@@ -229,13 +230,13 @@ function bookEdge(book, hits, doc) {
   let top = 0;
   all.forEach((p, i) => {
     const hit = hits?.docs.get(p.doc_id);
-    const a = h("a", { class: `leaf${p.doc_id === doc.doc_id ? " on" : ""}`, href: readUrl(p.doc_id), title: p.title, "aria-label": p.title });
+    const a = h("a", { class: `leaf${p.doc_id === doc.doc_id ? " on" : ""}`, href: readUrl(p.doc_id), dataset: { tip: p.title, side: "right" }, "aria-label": p.title });
     a.style.top = `${(top / total) * 100}%`;
     a.style.height = `max(3px, calc(${(sizes[i] / total) * 100}% - 2px))`;
     a.style.setProperty("--tint", tintOf(0, 0.9 * spot.get(p.doc_id)));
     el.append(a);
     if (hit) {
-      const dot = h("a", { class: "edge-hit", href: readUrl(p.doc_id, hit[1], hit[2]), title: `命中：${p.title}`, "aria-label": `搜索命中：${p.title}` });
+      const dot = h("a", { class: "edge-hit", href: readUrl(p.doc_id, hit[1], hit[2]), dataset: { tip: `命中：${p.title}`, side: "right" }, "aria-label": `搜索命中：${p.title}` });
       dot.style.top = `${((top + sizes[i] / 2) / total) * 100}%`;
       el.append(dot);
     }
@@ -291,7 +292,7 @@ export function sectionContent(doc, tree, node, section, chunkId, url) {
     if (!target) return null;
     const other = target.doc_id && target.doc_id !== doc.doc_id;
     return h("a", { class: cls, href: url(target.section_id, target.doc_id) },
-      h("span", {}, `${way}一${other ? "章" : "节"}`), h("strong", {}, heading(other ? target.doc_title : target.title)));
+      h("span", {}, cls === "prev" && icon("back"), `${way}一${other ? "章" : "节"}`, cls === "next" && icon("back")), h("strong", {}, heading(other ? target.doc_title : target.title)));
   };
   const crumbs = trail(doc, tree, section);
   const opening = section.synthetic && doc.book; // 章首没有标题的正文，标题就是章名
@@ -429,8 +430,6 @@ function zoom(start, doc, src) {
     if (e.key === "ArrowRight") move(1);
     e.stopPropagation();
   });
-  el.addEventListener("close", () => el.remove());
   move(0);
-  document.body.append(el);
-  el.showModal();
+  present(el, true);
 }

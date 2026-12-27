@@ -23,6 +23,7 @@ export function searchBox(ctx, { folder = () => "", keywordOnly = false } = {}) 
   return h("form", { class: "home-search", role: "search", onsubmit: (e) => {
     e.preventDefault();
     if (input.value.trim()) ctx.go(`/${query({ q: input.value.trim(), folder: folder(), ranking: ranking?.checked ? 1 : undefined })}`);
+    else input.focus(); // 还没写内容就点搜索，把光标放进去
   } },
     h("div", { class: "big-search" }, icon("search"), input, h("kbd", { "aria-hidden": "true" }, "/"),
       h("button", { class: "btn primary" }, "搜索")),
@@ -120,6 +121,14 @@ function hitRanking(row) {
     h("span", {}, row.rerank == null ? "未重排" : `重排分数 ${row.rerank.toFixed(4)}`));
 }
 
+// 整张结果卡片都能点。正在选文字或点在链接上时不管
+function openHit(e) {
+  const link = !e.target.closest("a") && !String(getSelection()) && e.target.closest(".hit-item")?.querySelector("h2 a");
+  if (!link) return;
+  if (e.metaKey || e.ctrlKey) open(link.href, "_blank", "noopener");
+  else link.click();
+}
+
 export async function results(ctx) {
   const q = ctx.params.get("q").trim();
   const folder = ctx.params.get("folder") || "";
@@ -158,11 +167,12 @@ export async function results(ctx) {
     return;
   }
   // 先显示命中项，文件夹数据返回后只替换图标，保留键盘焦点。
-  const glyph = (item, tint) => (item.book ? bookIcon(tint) : pile(tint));
-  const icons = data.items.map((item) => glyph(item, 0));
+  // 最相关的一条点亮其中一片，和应用图标一样
+  const glyph = (item, tint, i) => (item.book ? bookIcon(tint) : pile(tint, 3, i ? -1 : 1));
+  const icons = data.items.map((item, i) => glyph(item, 0, i));
   const trail = (item) => (item.book ? [item.title !== item.doc_title && item.doc_title, ...(item.path || []).slice(1, -1)] : (item.path || []).slice(0, -1)).filter(Boolean).flatMap((t, i) => (i ? [" › ", heading(t)] : [heading(t)]));
   put(list, data.notice && h("p", { class: "notice" }, data.notice),
-    h("ol", { class: "hits" }, data.items.map((item, i) => h("li", { class: "hit-item cut" },
+    h("ol", { class: "hits", onclick: openHit }, data.items.map((item, i) => h("li", { class: "hit-item cut" },
       icons[i],
       h("div", {},
         h("h2", {}, h("a", { href: readUrl(item.doc_id, item.section_id, item.chunk_id) }, heading(item.title || item.doc_title))),
@@ -172,7 +182,7 @@ export async function results(ctx) {
           item.page_start && h("span", {}, pages(item.page_start)), deletedTag(item)),
         info && hitRanking(info.ranking[i]))))));
   const colour = await colours;
-  if (ctx.current() && colour) icons.forEach((icon, i) => icon.replaceWith(glyph(data.items[i], colour.get(data.items[i].folder.id) ?? 0)));
+  if (ctx.current() && colour) icons.forEach((icon, i) => icon.replaceWith(glyph(data.items[i], colour.get(data.items[i].folder.id) ?? 0, i)));
 }
 
 export async function library(ctx) {
@@ -196,7 +206,7 @@ export async function library(ctx) {
     "aria-current": f?.id === folder?.id ? "page" : null, class: f?.book ? "book" : null,
   }, glyph, h("span", { class: "name" }, name), h("span", { class: "count" }, count)));
   const rail = h("nav", { class: "rail", "aria-label": "文件夹" }, h("ul", {},
-    link(null, icon("list"), "全部文档", num(homeData.totals.documents + homeData.totals.books)),
+    link(null, icon("library"), "全部文档", num(homeData.totals.documents + homeData.totals.books)),
     homeData.folders.map((f) => link(f, folderIcon(f, colour), folderName(f), f.book ? `${num(f.book.chapters)} 章` : num(f.documents + f.books)))));
   if (open) {
     document.title = `${open.title} - 知识库`;

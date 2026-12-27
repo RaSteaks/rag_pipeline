@@ -42,12 +42,14 @@ function render(session) {
       if (setup && data.password !== data.repeat) throw new Error("两次输入的密码不一致。");
       delete data.repeat;
       button.disabled = true;
+      button.ariaBusy = "true";
       await api(setup ? "/auth/setup" : "/auth/login", { method: "POST", body: data, redirect: false });
       location.replace(nextUrl());
     } catch (e) {
       error.textContent = e.message;
       error.hidden = false;
       button.disabled = false;
+      button.ariaBusy = null;
     }
   });
   put(main, art(), form);
