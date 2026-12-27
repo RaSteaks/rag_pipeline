@@ -67,8 +67,13 @@ def feature(repo):
     return supervisor, source, run
 
 
-@pytest.mark.parametrize("rollback", [False, True])
-def test_check_and_apply_follow_the_current_branch(admin, settings, feature, monkeypatch, rollback):
+@pytest.mark.parametrize(
+    "fetch,pull,rollback",
+    [("fetch", "pull", False), ("fetch", "pull", True), ("check", "apply", False)],
+)
+def test_check_and_apply_follow_the_current_branch(
+    admin, settings, feature, monkeypatch, fetch, pull, rollback
+):
     supervisor, source, run = feature
     root = supervisor.root
     # A developer's normal merge preference must not turn a fast-forward into
@@ -80,7 +85,8 @@ def test_check_and_apply_follow_the_current_branch(admin, settings, feature, mon
     monkeypatch.setattr("rag.service.ROOT", root)
     admin.app.state.service.nonce = "test"
     base = "/api/v1/manager"
-    status = admin.post(base + "/update/check").json()
+    status = admin.post(f"{base}/update/{fetch}").json()
+    assert status["supervised"] and status["progress"]["phase"] == "done"
     assert status["branch"] == "feat/reader" and status["target"] == "origin/feat/reader"
     assert status["can_update"] and status["ahead"] == 0 and status["behind"] == 1
     assert status["target_commit"] == remote and status["commits"][0]["subject"] == "third"
@@ -92,7 +98,7 @@ def test_check_and_apply_follow_the_current_branch(admin, settings, feature, mon
     overview = admin.get(base + "/overview").json()["update"]
     assert overview["behind"] == 1 and overview["target_commit"] == remote
     result = admin.post(
-        base + "/update/apply",
+        f"{base}/update/{pull}",
         json={
             "expected_commit": remote,
             "checked_at": status["checked_at"],
@@ -102,6 +108,8 @@ def test_check_and_apply_follow_the_current_branch(admin, settings, feature, mon
     assert result.status_code == 202
     request = update.read(settings.data / "control.json")
     assert request["branch"] == "feat/reader" and request["target"] == status["target"]
+    assert admin.post(base + "/update/fetch").status_code == 409
+    assert admin.get(base + "/update").json()["progress"]["phase"] == "stopping"
 
     def check(payload):
         if rollback and update.git(root, "rev-parse", "HEAD") == remote:
@@ -114,6 +122,65 @@ def test_check_and_apply_follow_the_current_branch(admin, settings, feature, mon
     assert state["phase"] == ("rolled_back" if rollback else "done")
     assert update.revision(root) == ("feat/reader", local if rollback else remote)
     assert (root / "item").read_text() == ("two" if rollback else "three")
+
+
+def test_manual_fetch_does_not_require_a_clean_checkout_or_supervisor(
+    admin, settings, feature, monkeypatch
+):
+    supervisor, source, _ = feature
+    root = supervisor.root
+    monkeypatch.setattr("rag.service.ROOT", root)
+    api = "/api/v1/manager/update"
+    (root / "item").write_text("local edits")
+    result = admin.post(api + "/fetch").json()
+    assert not result["supervised"] and not result["can_update"]
+    assert result["progress"]["phase"] == "done" and "改动" in result["block_reason"]
+    assert update.git(root, "rev-parse", "@{upstream}") == update.git(source, "rev-parse", "HEAD")
+    body = {"password": "long-password", "expected_commit": result["target_commit"]}
+    assert admin.post(api + "/pull", json=body).status_code == 409
+    assert not (settings.data / "control.json").exists()
+    assert (root / "item").read_text() == "local edits"
+
+
+def test_interrupted_fetch_does_not_disable_the_next_fetch(admin, settings, feature, monkeypatch):
+    supervisor, _, _ = feature
+    monkeypatch.setattr("rag.service.ROOT", supervisor.root)
+    api = "/api/v1/manager/update"
+    update.progress(settings.data, "fetching", "interrupted", started_at=1)
+    assert admin.get(api).json()["progress"]["phase"] == "idle"
+    fetched = admin.post(api + "/fetch").json()
+    assert fetched["progress"]["phase"] == "done" and fetched["behind"] == 1
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_pull_rechecks_remote_and_replaces_stale_comparison(
+    admin, settings, feature, monkeypatch, removed
+):
+    supervisor, source, run = feature
+    root = supervisor.root
+    monkeypatch.setattr("rag.service.ROOT", root)
+    admin.app.state.service.nonce = "test"
+    api = "/api/v1/manager/update"
+    checked = admin.post(api + "/fetch").json()
+    body = {"expected_commit": checked["target_commit"], "checked_at": checked["checked_at"]}
+    if removed:
+        run(source, "branch", "-m", "removed")
+    else:
+        run(source, "commit", "--allow-empty", "-m", "fourth")
+
+    assert admin.post(api + "/pull", json=body | {"password": "wrong"}).status_code == 401
+    assert admin.get(api).json()["checked_at"] == checked["checked_at"]
+    assert admin.post(api + "/pull", json=body | {"password": "long-password"}).status_code == 409
+    latest = admin.get(api).json()
+    assert latest["checked_at"] != checked["checked_at"]
+    assert latest["progress"]["phase"] == "failed" and latest["progress"]["error"]
+    if removed:
+        assert latest["target_commit"] is None and not latest["can_update"] and latest["block_reason"]
+    else:
+        assert latest["target_commit"] == update.git(source, "rev-parse", "HEAD")
+        assert latest["behind"] == 2 and latest["commits"][0]["subject"] == "fourth"
+    assert update.revision(root) == ("feat/reader", checked["commit"])
+    assert not admin.app.state.service.stopping and not (settings.data / "control.json").exists()
 
 
 def test_check_missing_upstream_does_not_reuse_cached_result(admin, feature, monkeypatch):

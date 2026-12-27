@@ -16,7 +16,11 @@ from .proxy import download_environment
 
 
 class UpdateError(Exception):
-    pass
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        # A rejected pull can still have fetched a newer tip, or lost the
+        # upstream. Let the manager replace its old comparison in either case.
+        self.status = status
 
 
 def write(path, obj):
@@ -234,11 +238,11 @@ def preflight(root, expected, previous=None, proxy_mode="auto", *, branch=None, 
         root, True, fetch=previous is None, proxy_mode=proxy_mode, cached=previous is not None
     )
     if (branch and result["branch"] != branch) or (target and result["target"] != target):
-        raise UpdateError("分支或更新目标已变化，请重新检查更新。")
+        raise UpdateError("分支或更新目标已变化，请重新检查更新。", status=result)
     if not result["can_update"]:
-        raise UpdateError(result["block_reason"] or "已是最新版本。")
+        raise UpdateError(result["block_reason"] or "已是最新版本。", status=result)
     if result["target_commit"] != expected or previous and result["commit"] != previous:
-        raise UpdateError("版本已经变化，请重新检查更新。")
+        raise UpdateError("版本已经变化，请重新检查更新。", status=result)
     return result["commit"]
 
 

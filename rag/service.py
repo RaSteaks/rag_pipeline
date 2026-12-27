@@ -33,6 +33,8 @@ class Service:
         self.loaded = False
         self.nonce = os.getenv("RAG_SUPERVISOR")
         self.update = update.inspect(ROOT, bool(self.nonce))
+        # Git can move on disk while this process still has the old modules loaded.
+        self.started_commit = self.update["commit"]
         self.control_lock = threading.Lock()
         self.stopping = False
         self.shutdown_at = None
@@ -145,20 +147,32 @@ class Service:
         if not self.control_lock.acquire(False):
             raise Problem("服务正在处理其他操作，请稍后重试。", 409)
         try:
-            update.progress(self.settings.data, "fetching", "正在检查远端更新", started_at=time.time())
+            if self.stopping:
+                raise Problem("服务正在停止，请稍后重试。", 409)
+            update.progress(self.settings.data, "fetching", "正在获取远端提交", started_at=time.time())
             self.update = update.inspect(ROOT, bool(self.nonce), True, self.settings.cfg.download_proxy)
             error = self.update["block_reason"] if not self.update["target_commit"] else None
             update.progress(
-                self.settings.data, "failed" if error else "done", error or "检查完成", error=error
+                self.settings.data,
+                "failed" if error else "done",
+                error or "已获取远端提交",
+                error=error,
             )
+            return self.update_status()
         finally:
             self.control_lock.release()
-        return self.update_status()
 
     def update_status(self):
+        progress = update.read(self.settings.data / "update.json") or update.idle()
+        # Fetch runs entirely in this process. Unlike an update handed to the
+        # supervisor, a fetch left over from a previous process cannot resume.
+        if progress.get("phase") == "fetching" and not self.control_lock.locked():
+            progress = update.idle()
         return self.update | {
+            "started_commit": self.started_commit,
+            "supervised": bool(self.nonce),
             "download_proxy": self.settings.cfg.download_proxy,
-            "progress": update.read(self.settings.data / "update.json") or update.idle(),
+            "progress": progress,
         }
 
     def require_idle(self, force):
@@ -192,8 +206,18 @@ class Service:
                             ROOT, expected, proxy_mode=mode, branch=branch, target=target
                         )
                     except update.UpdateError as exc:
+                        if exc.status is not None:
+                            self.update = exc.status
+                            update.progress(
+                                self.settings.data,
+                                "failed",
+                                str(exc),
+                                started_at=self.update["checked_at"],
+                                error=str(exc),
+                            )
                         raise Problem(str(exc), 409) from None
                     if previous != self.update["commit"]:
+                        self.update = update.inspect(ROOT, True)
                         raise Problem("本地提交已变化，请重新检查更新。", 409)
                     # Fetching can take minutes, during which new jobs can start.
                     self.require_idle(force)

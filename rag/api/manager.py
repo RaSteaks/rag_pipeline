@@ -470,12 +470,14 @@ def router(s):
     def status():
         return s.update_status()
 
+    @api.post("/update/fetch")
     @api.post("/update/check")
-    def check():
+    def fetch():
         return s.check_update()
 
+    @api.post("/update/pull", status_code=202)
     @api.post("/update/apply", status_code=202)
-    def apply(body: Apply, request: Request):
+    def pull(body: Apply, request: Request):
         s.auth.verify(request, body.password)
         return s.request("apply", body.expected_commit, checked_at=body.checked_at)
 

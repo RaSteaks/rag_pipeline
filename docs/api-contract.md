@@ -367,18 +367,22 @@ PUT  /pdf {engine}        POST /pdf/engines/mineru/install -> job
 
 ### 代码更新与服务
 ```
-GET  /update -> {branch,commit,target|null,target_commit|null,ahead|null,behind|null,download_proxy:"auto"|"system"|"tun",
+GET  /update -> {branch,commit,started_commit|null,supervised,target|null,target_commit|null,
+                 ahead|null,behind|null,download_proxy:"auto"|"system"|"tun",
                  commits:[{commit,subject,author,at|null}],files_changed|null,checked_at|null,
                  can_update,block_reason|null,
                  progress:{phase:"idle"|"fetching"|"stopping"|"updating"|"dependencies"|"restarting"|
                            "checking_models"|"done"|"rolled_back"|"failed",
                            from|null,to|null,error|null,started_at|null,finished_at|null,log:[]}}
-POST /update/check        POST /update/apply {password,expected_commit,checked_at?} -> 202
+POST /update/fetch -> 同 GET /update
+POST /update/pull {password,expected_commit,checked_at?} -> 202
 POST /service/restart     POST /service/shutdown {force=false}
 ```
-- `POST /update/check` 从当前分支的上游拉取指定远端分支的提交，只更新远端跟踪引用。`target` 为远端名和分支名，例如 `origin/main`。未配置上游时使用 `origin/<当前分支>`。分离 HEAD、目标不存在或拉取失败时返回失败原因，不使用旧引用作为本次检查结果。
+- `GET /update` 只读上次结果。`started_commit` 为服务启动时的本地提交，`commit` 为最近检查时的本地提交。`supervised` 表示是否由 supervisor 启动。
+- `POST /update/fetch` 从当前分支的上游获取提交，只更新远端跟踪引用。无需 supervisor 或干净的工作区。`target` 为远端名和分支名，例如 `origin/feat/reader`。未配置上游时使用 `origin/<当前分支>`。分离 HEAD、目标不存在或获取失败时返回失败原因，不使用旧引用作为本次检查结果。
 - `ahead` 和 `behind` 分别表示本地和远端独有的提交数。未检查时 `checked_at` 为空，未检查或检查失败时比较结果为空。只有成功检查并确认两端提交一致才显示最新。
-- 应用更新前必须成功检查。管理页传回打开确认框时的 `checked_at`，若期间有新的检查则返回 409。旧客户端可省略此字段，使用服务端最近一次检查。服务重新获取远端提交，核对本地分支和提交、上游分支和目标提交，工作区干净且可快进时才应用。更新和回滚都核对原分支，旧恢复记录按 `main` 处理。
+- `POST /update/pull` 需要 supervisor、管理员密码和成功的检查结果。直接点击拉取时，管理页会按需先调用 fetch，再传回确认框中的目标提交和 `checked_at`。期间如有新的检查则返回 409。服务会再次获取远端提交，核对本地分支和提交、上游分支和目标提交，工作区干净且可快进时才应用。复核发现远端变化时返回 409，刷新比较结果，保留本地代码。更新和回滚都核对原分支，旧恢复记录按 `main` 处理。
+- 旧接口 `POST /update/check` 和 `POST /update/apply` 分别与 fetch 和 pull 使用相同处理逻辑。旧客户端可省略 `checked_at`，使用服务端最近一次检查。
 - `download_proxy` 通过 `PATCH /settings` 保存，下次连接时生效。检查更新和应用前复核对 HTTP(S) 远端使用所选模式。自动模式保留 Git 设置并优先读取环境变量，系统代理模式优先读取系统静态代理并临时覆盖所选远端的代理，TUN 模式清除下载进程的显式代理，依赖主机路由。
 - 更新请求和恢复记录只传递模式，安装及回滚时由 supervisor 重新读取代理。旧记录未包含此字段时使用 `auto`。接口不返回代理地址、认证信息或 Git 原始错误。
 

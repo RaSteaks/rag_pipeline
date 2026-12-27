@@ -22,6 +22,8 @@ export const post = (path, body = {}) => api(`/manager${path}`, { method: "POST"
 
 // 没有远端新提交也可能是本地领先，只有本次检查成功且提交一致才显示最新。
 export function updateLabel(update, commit) {
+  // 只支持 main 的旧服务不返回 ahead，不能据此判断当前分支是否已同步。
+  if (update.ahead === undefined) return "旧版更新程序";
   if (!update.checked_at) return "尚未检查";
   if (update.behind == null || update.ahead == null || !update.target_commit) return "检查失败";
   if (update.ahead && update.behind) return `已分叉，本地领先 ${num(update.ahead)} 个提交，落后 ${num(update.behind)} 个提交`;
