@@ -6,24 +6,16 @@ import threading
 import time
 from collections import defaultdict
 
-from . import book_views
+from . import book_views, graph_terms, graph_topics
 from .config import Problem
+from .graph_topics import ALIKE, centered, spiral
 
 DOCUMENTS = 2000
 SAMPLES = 48
 SAMPLE_DOCUMENTS = 128
 VECTOR_BATCH = 192
 NEIGHBOURS = 3
-ALIKE = 0.2
-
-
-def centered(vectors):
-    """Remove the direction shared by nearly all embeddings before comparing them."""
-    import numpy as np
-
-    m = np.stack(vectors).astype("float32", copy=False)
-    m -= m.mean(0)
-    return m / np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-4)
+TERM_BATCH = 24
 
 
 def alike(vectors):
@@ -71,7 +63,7 @@ def place(rows, vectors):
     existing = [i for i in slots if i in vectors]
     m = centered([vectors[i] for i in pending + existing])
     points = np.arange(max(free[-1], max(slots.values(), default=0)) + 1)
-    xy = np.sqrt(points + 4) * np.exp(2.399963j * points)
+    xy = spiral(points)
     vacant = np.full(len(xy), False)
     vacant[free] = True
     best = np.full(len(pending), -1.0)
@@ -110,10 +102,14 @@ class Graph:
         self.lock = threading.Lock()
         self.vectors = {}
         self.links = {}
+        self.layout_lock = threading.Lock()
+        self.details = {}
+        self.terms = {}
+        self.vocabulary = None
 
     def nodes(self, all_folders=False):
         return self.db.rows(
-            """SELECT d.doc_id,d.title,d.format,d.pages,d.status,d.purge_at,d.folder_id,
+            """SELECT d.doc_id,d.title,d.format,d.pages,d.status,d.purge_at,d.folder_id,d.added_at,
             d.revision,d.content,d.relative_path,d.slot,d.ring,d.book_id,
             EXISTS(SELECT 1 FROM chunks c WHERE c.doc_id=d.doc_id AND
                    c.version=(SELECT version FROM versions WHERE state='active')) has_chunks,
@@ -222,7 +218,7 @@ class Graph:
             return True
         return True
 
-    def group(self, rows, books, version):
+    def group(self, rows, books, cache):
         """Average normalized document vectors so long chapters carry no extra weight."""
         nodes = []
         chapters = defaultdict(list)
@@ -236,15 +232,15 @@ class Graph:
             key = book["book_id"]
             members = sorted(chapters[key], key=lambda d: d["doc_id"])
             ids = [d["doc_id"] for d in members if d["revision"] or d["status"] == "ready"]
-            if version and all(i in self.vectors for i in ids):
-                vectors = [self.vectors[i][1] for i in ids if self.vectors[i][1] is not None]
+            if cache is not None and all(i in cache for i in ids):
+                vectors = [cache[i][1] for i in ids if cache[i][1] is not None]
                 mean = None
                 if vectors:
                     import numpy as np
 
                     mean = np.mean(vectors, axis=0)
                     mean /= max(float(np.linalg.norm(mean)), 1e-9)
-                self.vectors[key] = (tuple((i, self.vectors[i][0]) for i in ids), mean)
+                cache[key] = (tuple((i, cache[i][0]) for i in ids), mean)
             nodes.append(
                 {
                     "doc_id": key,
@@ -259,7 +255,7 @@ class Graph:
             )
         return nodes
 
-    def positions(self, rows, version, complete, reset=False):
+    def positions(self, rows, cache, complete, reset=False):
         groups = defaultdict(list)
         for row in rows:
             if reset and row["status"] in ("ready", "deleted"):
@@ -268,22 +264,20 @@ class Graph:
         changes = []
         for group in groups.values():
             usable = {}
-            if version:
+            if cache is not None:
                 usable = {
-                    d["doc_id"]: self.vectors[d["doc_id"]][1]
+                    d["doc_id"]: cache[d["doc_id"]][1]
                     for d in group
-                    if self.vectors.get(d["doc_id"], (0, None))[1] is not None
+                    if cache.get(d["doc_id"], (0, None))[1] is not None
                 }
             # Do not let the timing of successive cold-cache requests decide the first arrangement.
-            if not complete and any(d["revision"] and d["doc_id"] not in self.vectors for d in group):
+            if not complete and any(d["revision"] and d["doc_id"] not in cache for d in group):
                 continue
             eligible = [
                 d
                 for d in group
                 if d["slot"] is not None
-                or (
-                    d["status"] in ("ready", "deleted") and (not version or d["doc_id"] in self.vectors)
-                )
+                or (d["status"] in ("ready", "deleted") and (cache is None or d["doc_id"] in cache))
             ]
             if not any(d["slot"] is None for d in eligible):
                 continue
@@ -294,8 +288,11 @@ class Graph:
                     if "book" in d:
                         d["book"]["slot"] = d["slot"]
                     changes.append(d)
-        if changes:
+        if changes or reset:
             with self.db.transaction() as db:
+                if reset:
+                    # Rebuild regions from the new slots on the next budgeted snapshot.
+                    db.execute("DELETE FROM graph_topics")
                 for table, key in (("documents", "doc_id"), ("books", "book_id")):
                     items = [d for d in changes if ("book" in d) == (table == "books")]
                     if reset:
@@ -311,7 +308,7 @@ class Graph:
         return len(changes)
 
     def arrange(self):
-        with self.lock:
+        with self.layout_lock, self.lock:
             with self.db.lock:
                 rows = self.nodes(all_folders=True)
                 books = book_views.summaries(self.db, manager=True, pages=True)
@@ -321,49 +318,153 @@ class Graph:
                 self.load(rows, version, math.inf)
                 if any(d["revision"] and d["doc_id"] not in self.vectors for d in rows):
                     raise Problem("文档向量尚不可用，请稍后再重新安排。", 503)
-            nodes = self.group(rows, books, version)
-            return {"documents": self.positions(nodes, version, True, reset=True)}
+            cache = self.vectors if version else None
+            nodes = self.group(rows, books, cache)
+            count = self.positions(nodes, cache, True, reset=True)
+            self.details.clear()
+            return {"documents": count}
+
+    def annotate(self, sources, nodes, folders, version, vectors, links, ready, deadline):
+        """Do the text work in small batches outside both graph and catalogue locks."""
+        aliases = self.index.settings.cfg.retrieval.aliases
+        if self.vocabulary is None or self.vocabulary.aliases != aliases:
+            self.vocabulary = graph_terms.Vocabulary(aliases)
+            self.terms.clear()
+        pending = [
+            (key, revision)
+            for key, revision, title, owner in sources
+            if owner in vectors and (version, revision, title) != self.terms.get(key, (None,))[0]
+        ]
+        for start in range(0, len(pending), TERM_BATCH):
+            if time.monotonic() > deadline:
+                return
+            batch = pending[start : start + TERM_BATCH]
+            found = graph_terms.read_terms(self.db, version, batch, self.vocabulary)
+            for key, revision in batch:
+                if key not in found:
+                    # Publication overtook this snapshot. Retry with the new revisions.
+                    return
+                self.terms[key] = ((version, revision, found[key][0]), found[key][1])
+
+        words = {key: {} for key in vectors}
+        for key, _, _, owner in sources:
+            if owner not in words:
+                continue
+            if owner == key:
+                words[key] = self.terms[key][1]
+                continue
+            for term, rank in self.terms[key][1].items():
+                words[owner][term] = max(words[owner].get(term, 0), rank)
+        groups = defaultdict(dict)
+        for node in nodes:
+            key = node["doc_id"]
+            if "book" in node:
+                self.vocabulary.collect(words[key], node["book"]["title"], graph_terms.TITLE)
+            if node["slot"] is not None:
+                groups[node["folder_id"]][key] = node["slot"]
+        topics = []
+        if ready:
+            for folder, slots in groups.items():
+                if len(slots) >= 12:
+                    topics.extend(
+                        graph_topics.update(
+                            self.db, folder, folders[folder], slots, vectors, words, self.vocabulary
+                        )
+                    )
+        return graph_terms.explain(links, words, self.vocabulary), topics
 
     def snapshot(self, budget=1.0, *, guest=False):
-        with self.lock:
-            with self.db.lock:
-                rows = self.nodes()
-                books = book_views.summaries(self.db, pages=True, guest=guest)
-                folders = book_views.folders(self.db, books, guest=guest)
-                active = self.db.active()
-            version = active and active["version"]
-            visible = {folder["id"] for folder in folders} if guest else None
-            complete = not version or self.load(rows, version, budget, visible=visible)
-            if visible is not None:
-                # Keep whole folders for stable slots, then cap the visible documents.
-                rows = [row for row in rows if row["folder_id"] in visible]
-            rows = self.group(rows, books, version)
-            self.positions(rows, version, complete)
-            total = len(rows) - len(books)
-            nodes = rows[: min(DOCUMENTS, total)]
-            usable = []
-            for row in nodes + rows[total:]:
-                key = row["doc_id"]
-                if version and self.vectors.get(key, (0, None))[1] is not None:
-                    usable.append(key)
-                if "book" in row:
-                    continue
-                if row["status"] not in ("ready", "deleted", "failed"):
-                    row["status"] = "processing"
-                row["ring"] = json.loads(row["ring"] or "[]")
-                for field in ("revision", "content", "relative_path", "has_chunks"):
-                    del row[field]
-            known = [(i, self.vectors[i][0]) for i in usable]
-            previous, links = self.links.get(guest, (None, None))
-            if known != previous:
-                pairs = alike([self.vectors[i][1] for i in usable])
-                links = [[usable[a], usable[b], score] for a, b, score in pairs]
-                self.links[guest] = known, links
-            return {
-                "folders": folders,
-                "documents": nodes,
-                "books": books,
-                "total": total,
-                "links": links,
-                "links_complete": complete,
-            }
+        # Let simultaneous opens share a quick first layout. During a large
+        # placement or extraction, other readers get the saved slots and poll.
+        worker = self.layout_lock.acquire(timeout=0.025)
+        try:
+            return self._snapshot(budget, guest, worker)
+        finally:
+            if worker:
+                self.layout_lock.release()
+
+    def _snapshot(self, budget, guest, worker):
+        deadline = time.monotonic() + budget
+        with self.db.lock:
+            rows = self.nodes()
+            books = book_views.summaries(self.db, pages=True, guest=guest)
+            folders = book_views.folders(self.db, books, guest=guest)
+            active = self.db.active()
+        version = active and active["version"]
+        visible = {folder["id"] for folder in folders} if guest else None
+        cache = None
+        complete = worker
+        if worker and version:
+            # Suggestions also read the vector cache. Snapshot the references
+            # here so placement and all pairwise work can run without its lock.
+            with self.lock:
+                complete = self.load(rows, version, min(budget, 0.2), visible=visible)
+                cache = self.vectors.copy()
+        if visible is not None:
+            # Keep whole folders for stable slots, then cap the visible documents.
+            rows = [row for row in rows if row["folder_id"] in visible]
+        sources = [
+            (d["doc_id"], d["revision"], d["title"], d["book_id"] or d["doc_id"])
+            for d in rows
+            if d["revision"]
+        ]
+        rows = self.group(rows, books, cache)
+        if worker:
+            self.positions(rows, cache, complete)
+        total = len(rows) - len(books)
+        nodes = rows[: min(DOCUMENTS, total)]
+        for row in nodes:
+            if row["status"] not in ("ready", "deleted", "failed"):
+                row["status"] = "processing"
+            row["ring"] = json.loads(row["ring"] or "[]")
+            for field in ("revision", "content", "relative_path", "has_chunks"):
+                del row[field]
+        result = {
+            "folders": folders,
+            "documents": nodes,
+            "books": books,
+            "total": total,
+            "links": [],
+            "topics": [],
+            "links_complete": complete,
+        }
+        if not cache:
+            return result
+        usable = [d for d in nodes + rows[total:] if cache.get(d["doc_id"], (0, None))[1] is not None]
+        keys = [d["doc_id"] for d in usable]
+        if not keys:
+            return result
+        known = [(i, cache[i][0]) for i in keys]
+        previous, links = self.links.get(guest, (None, None))
+        if known != previous:
+            pairs = alike([cache[i][1] for i in keys])
+            links = [(keys[a], keys[b], score) for a, b, score in pairs]
+            self.links[guest] = known, links
+        # Missing Chroma samples can end a read without exhausting its budget.
+        # Do not replace saved regions with a partial set during repair.
+        ready = all(key in cache for key, *_ in sources)
+        titles = {f["id"]: f["name"] for f in folders}
+        layout = [(d["folder_id"], d["slot"]) for d in usable]
+        stamp = (
+            known,
+            sources,
+            layout,
+            titles,
+            [b["title"] for b in books],
+            ready,
+            self.index.settings.cfg.retrieval.aliases,
+        )
+        if complete and guest in self.details and self.details[guest][0] == stamp:
+            _, result["links"], result["topics"] = self.details[guest]
+            return result
+        if complete:
+            vectors = {i: cache[i][1] for i in keys}
+            self.terms = {i: value for i, value in self.terms.items() if i in cache}
+            details = self.annotate(sources, usable, titles, version, vectors, links, ready, deadline)
+            if details is not None:
+                result["links"], result["topics"] = details
+                self.details[guest] = (stamp, *details)
+                return result
+        result["links"] = [[*link, []] for link in links]
+        result["links_complete"] = False
+        return result

@@ -4,6 +4,8 @@ import { recents, store } from "./prefs.js";
 import { createGraph } from "./graph.js";
 import { createFinder, titlesOf } from "./find.js";
 import { createSheet } from "./sheet.js";
+import { createTour } from "./tour.js";
+import { newcomers, progress, see } from "./progress.js";
 import { contents, spots, STATE } from "./books.js";
 import { book as bookIcon, layers, pile, slice, tints } from "./glass.js";
 import { home, readUrl, results, searchBox } from "./browse.js";
@@ -94,6 +96,27 @@ function mount(ctx, summary, first) {
     h("li", {}, pile(sample, 4), "一摞是一份文档，一层是一章"),
     bookLegend, arcLegend,
     h("li", { class: "found" }, pile(sample, 4, 1), foundNote));
+  // 今天新增的，点一下镜头依次移过去看。看过以后，图上的白纸变回原来的颜色
+  const nodes = () => [...data.documents.filter((d) => d.status === "ready").map((d) => ({ id: d.doc_id, added: d.added_at })),
+    ...data.books.filter((b) => b.status !== "processing").map((b) => ({ id: b.book_id, added: b.added_at }))].filter((n) => n.added);
+  const known = (id) => { if (see(id)) paintNews(); };
+  function paintNews() {
+    const { today, fresh, list } = newcomers(nodes());
+    graph.fresh(fresh.length <= 12 ? fresh.map((n) => n.id) : []); // 一次来了很多时不逐个标，免得满屏都是
+    news.hidden = !list.length;
+    news.textContent = today ? `今天新增 ${num(today)} 份` : `新增 ${num(fresh.length)} 份还没看过`;
+  }
+  const tour = createTour({
+    visit: (id) => graph.visit(id), passed: (id) => known(id),
+    open: (id) => { const book = data.books.find((b) => b.book_id === id); ctx.go(book ? bookUrl(book) : url(id)); },
+    end: () => { root.classList.remove("touring"); peek.hide(); graph.blur(); graph.fit(); },
+  });
+  const news = h("button", { type: "button", class: "news", hidden: true, onclick: () => {
+    const { list } = newcomers(nodes());
+    if (!list.length) return;
+    root.classList.add("touring");
+    tour.start(list.map(({ id, added }) => { const it = data.documents.find((d) => d.doc_id === id) || data.books.find((b) => b.book_id === id); return { id, title: it.title, note: `${ago(added)}加入` }; }));
+  } });
   const dropHint = h("p", { class: "net-drop", role: "status", hidden: true });
   // 书占满整个文件夹时，地址里只写文件夹
   const shelf = () => data.books.find((b) => b.book_id === at.book);
@@ -137,8 +160,9 @@ function mount(ctx, summary, first) {
   const peek = createPeek({
     url, blur: () => graph.blur(), back: () => canvas.focus({ preventScroll: true }),
     point: (i) => graph.peek(i), outline, forget: (id) => outlines.delete(id), hits: (id) => (finder.done() ? finder.hits(id) : null),
+    retry: ctx.admin && ((doc) => retry(doc)),
   });
-  const root = h("div", { class: "net" }, glass, panel, canvas, peek.el, legend, tools, dropHint, sheet.el);
+  const root = h("div", { class: "net" }, glass, panel, canvas, peek.el, legend, tools, tour.el, dropHint, sheet.el);
   put(ctx.main, root);
 
   const graph = createGraph(glass, canvas, data, {
@@ -149,10 +173,14 @@ function mount(ctx, summary, first) {
     finger: (doc) => { if (!sheet.isOpen()) mark(doc, true); },
     hover(node, place, quiet) {
       mark(node?.id);
-      if (place && !quiet && !sheet.isOpen()) peek.over(node, place); else peek.away();
+      clearTimeout(looking);
+      if (node?.kind === "doc" || node?.kind === "book") looking = setTimeout(() => known(node.id), 700); // 停下来看过，就不算新的了
+      const room = ROOMY.matches || !tour.isOpen(); // 手机上参观新文档时，下面的小条已经写明是哪一份
+      if (place && !quiet && !sheet.isOpen() && room) peek.over(node, place); else peek.away();
     },
     choose: (nodes, place) => peek.choose(nodes, place),
-    pan: () => peek.hide(),
+    pan: () => { peek.hide(); tour.hold(); },
+    pair: (a, b) => { peek.hide(); ctx.go(homeUrl(at.folder, a, null, null, { doc2: b })); },
     view(now) {
       closer.setAttribute("aria-disabled", !now.closer);
       farther.setAttribute("aria-disabled", !now.farther);
@@ -192,6 +220,7 @@ function mount(ctx, summary, first) {
 
   /* 左侧目录和网状图互相对应：指着一行，图中的那一摞就亮起来，反过来也一样 */
   let marked = null;
+  let looking = null;
   function mark(id, reveal) {
     marked?.forEach((a) => a.classList.remove("on"));
     marked = id ? [...index.querySelectorAll("a[data-id]")].filter((a) => a.dataset.id === id) : [];
@@ -229,7 +258,7 @@ function mount(ctx, summary, first) {
       h("span", {}, `共 ${num(book.chapters)} 章`), book.failed > 0 && h("span", {}, `${num(book.failed)} 章没有处理成功`)]
       : folder ? [back("/", "全部文件夹"), h("span", {}, counts(folder.books, folder.documents))]
         : [h("span", {}, [counts(data.books.length, data.total), shelves > 1 && `${num(shelves)} 个文件夹`].filter(Boolean).join("，")),
-          data.total > data.documents.length && h("span", {}, `图中是最近更新的 ${num(data.documents.length)} 份`)]);
+          news, data.total > data.documents.length && h("span", {}, `图中是最近更新的 ${num(data.documents.length)} 份`)]);
     if (found) return;
     const seen = new Set();
     const last = recents().map((r) => ({ ...r, at: locate(r.doc) })).filter((r) => {
@@ -299,18 +328,39 @@ function mount(ctx, summary, first) {
     clearTimeout(timer);
     if (!gone && (!data.links_complete || waiting.size || [...states(data).values()].some((d) => d.status === "processing"))) timer = setTimeout(refresh, 2500);
   };
+  /* 在图上重试处理失败的文档。任务排上队之前后端仍说是失败，这里先按处理中画 */
+  const retrying = new Set();
+  const pending = (from) => { for (const d of from.documents) if (retrying.has(d.doc_id)) d.status = "processing"; return from; };
+  async function retry(doc) {
+    const job = await api(`/manager/files/${encodeURIComponent(doc.doc_id)}/retry`, { method: "POST" });
+    retrying.add(doc.doc_id);
+    peek.hide();
+    graph.load(pending(data));
+    describe();
+    const check = async () => {
+      if (gone) return;
+      const now = await api(`/manager/jobs/${job.job_id}`).catch(() => null);
+      if (now?.state === "queued" || now?.state === "running") { setTimeout(check, 1500); return; }
+      retrying.delete(doc.doc_id);
+      if (now?.state === "failed") toast(`“${doc.title}”还是没有处理成功。${now.error || ""}`, "error");
+      else waiting.add(doc.doc_id);
+      refresh();
+    };
+    setTimeout(check, 1200);
+  }
   async function refresh() {
     if (refreshing || gone) return;
     refreshing = true;
     try {
-      const next = await api("/library/graph");
+      const next = pending(await api("/library/graph"));
       if (gone) return;
       const opened = at.doc && states(data).get(at.doc);
       const now = states(next);
       const same = JSON.stringify([next.documents, next.folders, next.books]) === JSON.stringify([data.documents, data.folders, data.books]);
       data = next;
       arcLegend.hidden = !next.links.length;
-      if (same) graph.links(next.links);
+      paintNews();
+      if (same) graph.links(next.links, next.topics);
       else {
         bookLegend.hidden = !next.books.length;
         peek.hide();
@@ -382,7 +432,8 @@ function mount(ctx, summary, first) {
     const zoom = !typing && !sheet.isOpen() && { "+": closer, "=": closer, "-": farther, 0: whole }[e.key];
     if (zoom) { e.preventDefault(); zoom.click(); return; }
     if (e.key !== "Escape") return;
-    if (peek.isOpen()) peek.hide(true);
+    if (tour.isOpen()) tour.stop();
+    else if (peek.isOpen()) peek.hide(true);
     else if (sheet.isOpen()) up();
     else if (finder.typing()) { input.value = at.q || ""; finder.type(input.value); }
     else if (at.q) ctx.go(clearUrl());
@@ -393,7 +444,12 @@ function mount(ctx, summary, first) {
   };
   document.addEventListener("keydown", onKey);
   const onTray = () => graph.room();
+  const onProgress = () => graph.traces(progress());
   addEventListener("tray", onTray);
+  addEventListener("progress", onProgress);
+  onProgress();
+  paintNews();
+  if (graph.themes().length) canvas.setAttribute("aria-description", `这里的文档大致分为：${graph.themes().join("、")}`);
 
   return {
     root,
@@ -408,7 +464,8 @@ function mount(ctx, summary, first) {
       finder.set(at.q, at.folder, at.ranking);
       describe();
       const opening = !sheet.isOpen();
-      if (at.doc) sheet.show();
+      if (at.doc || at.q) tour.stop();
+      if (at.doc) { sheet.show(); known(at.doc); }
       root.classList.toggle("reading", !!at.doc);
       if (!at.doc && !opening) { // 关掉正文，回到打开它的那一行
         sheet.hide();
@@ -419,7 +476,7 @@ function mount(ctx, summary, first) {
       if (at.doc) await sheet.load(now, { doc: at.doc, section: at.section, chunk: at.chunk }, { doc: at.doc2, section: at.section2, chunk: at.chunk2 }, opening);
       else document.title = at.q ? `${at.q} - 知识库` : book ? `${book.title} - 知识库` : "知识库";
     },
-    dispose() { gone = true; clearTimeout(timer); removeEventListener("tray", onTray); finder.dispose(); sheet.dispose(); peek.hide(); document.removeEventListener("keydown", onKey); graph.dispose(); },
+    dispose() { gone = true; clearTimeout(timer); clearTimeout(looking); tour.stop(); removeEventListener("tray", onTray); removeEventListener("progress", onProgress); finder.dispose(); sheet.dispose(); peek.hide(); document.removeEventListener("keydown", onKey); graph.dispose(); },
   };
 }
 
@@ -439,7 +496,7 @@ function arcMark() {
 }
 
 /* 指着节点时出现的卡片：文档显示目录，几份文档挤在一起时列出名称 */
-function createPeek({ url, blur, back, point, outline, forget, hits }) {
+function createPeek({ url, blur, back, point, outline, forget, hits, retry }) {
   const el = h("div", { class: "peek cut", hidden: true });
   let timer = null;
   let turn = 0;
@@ -481,7 +538,9 @@ function createPeek({ url, blur, back, point, outline, forget, hits }) {
   function showBook(book, title) {
     const toc = h("nav", { class: "toc peek-toc", "aria-label": `“${book.title}”的目录` });
     const tree = contents(book);
-    put(el, title, h("span", { class: "meta" }, [!book.whole_folder && book.folder.name, `${num(book.chapters)} 章`, book.failed > 0 && `${num(book.failed)} 章没有处理成功`]
+    const records = progress();
+    const been = book.pages.filter((p) => p.doc_id && records[p.doc_id]?.s.length).length;
+    put(el, title, h("span", { class: "meta" }, [!book.whole_folder && book.folder.name, been ? `读过 ${num(been)}/${num(book.chapters)} 章` : `${num(book.chapters)} 章`, book.failed > 0 && `${num(book.failed)} 章没有处理成功`]
       .filter(Boolean).map((t) => h("span", {}, t))), toc);
     const found = hits(null); // 搜索时，命中的章节点上金点，点进去直接到命中的那一段
     renderToc({ tree, open: new Set(tree.nodes.keys()), bars: true, hits: found, page: (id) => url(...(found?.docs.get(id) || [id])) }, toc);
@@ -490,6 +549,21 @@ function createPeek({ url, blur, back, point, outline, forget, hits }) {
     toc.addEventListener("focusin", over);
     toc.addEventListener("pointerleave", () => point(-1));
     el.hidden = false;
+  }
+
+  /* 没有处理成功的，说明原因。管理员可以直接重试 */
+  async function showFailed(doc, title, meta, mine, at) {
+    const list = retry && await api(`/manager/files${query({ status: "failed", q: doc.title, limit: 50 })}`).catch(() => null);
+    if (mine !== turn) return;
+    const reason = list?.items.find((f) => f.doc_id === doc.doc_id)?.error;
+    const again = retry && h("button", { type: "button", class: "btn", onclick: async () => {
+      again.disabled = true;
+      try { await retry(doc); } catch (e) { again.disabled = false; toast(e.message, "error"); }
+    } }, "重试");
+    put(el, title, meta, h("p", { class: "why" }, reason || "这份文档没有解析成功，里面的内容还搜不到。"),
+      retry && h("div", { class: "peek-tools" }, again, h("a", { class: "btn quiet", href: "/manager/files?status=failed" }, "在管理页查看")));
+    el.hidden = false;
+    place(at);
   }
 
   async function show(node, at) {
@@ -501,9 +575,13 @@ function createPeek({ url, blur, back, point, outline, forget, hits }) {
     const facts = [node.folder.label, doc.pages ? `${num(doc.pages)} 页` : (doc.format || "").toUpperCase(),
       { processing: "正在处理", failed: "处理失败", deleted: `源文件已删除，${purgeText(doc.purge_at)}` }[doc.status]].filter(Boolean);
     const toc = h("nav", { class: "toc peek-toc", "aria-label": `“${doc.title}”的目录` });
-    put(el, title, h("span", { class: "meta" }, facts.map((t) => h("span", {}, t))), toc);
+    const meta = h("span", { class: "meta" }, facts.map((t) => h("span", {}, t)));
+    if (doc.status === "failed") { await showFailed(doc, title, meta, mine, at); return; }
+    put(el, title, meta, toc);
     const sections = await outline(doc.doc_id).catch(() => []);
     if (mine !== turn) return;
+    const been = progress()[doc.doc_id];
+    if (been?.s.length) meta.append(h("span", {}, been.n > 1 && been.n === doc.ring.length ? `读过 ${num(been.c.length)}/${num(been.n)} 章` : `读过 ${num(been.s.length)} 节`));
     const tree = buildTree(sections);
     if (tree.nodes.size > 1) {
       const roots = chapters(tree);

@@ -8,6 +8,7 @@ import { readUrl } from "./browse.js";
 import { createMarks } from "./marks.js";
 import { createBubble } from "./quote.js";
 import { keep } from "./tray.js";
+import { dwell } from "./progress.js";
 
 export function buildTree(outline) {
   const nodes = new Map(outline.map((s, i) => [s.section_id, { ...s, index: i, children: [] }]));
@@ -333,6 +334,7 @@ async function showSection(ctx, state, node, chunkId) {
   const { content, firstHit } = sectionContent(doc, tree, node, section, chunkId, state.url);
   put(view.article, content);
   view.article.removeAttribute("aria-busy");
+  ctx.onCleanup(dwell(doc, tree, section, view.article));
 
   const preview = sidePanel(ctx, state, section, base);
   if (!firstHit) scrollTo(0, 0);

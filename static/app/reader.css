@@ -123,6 +123,18 @@ body[data-view="home"] .topbar :is(.nav:hover, .nav[aria-current], .btn:hover:no
 .net-ask :is(.big-search, .rank-option, a) { pointer-events: auto; }
 .net-ask .back { display: inline-flex; align-items: center; gap: 0.2rem; margin-left: -0.2rem; font-weight: 550; text-decoration: none; }
 .net-ask .back:hover { text-decoration: underline; }
+.news { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0; border: 0; background: none; color: var(--link); font: inherit; font-weight: 550; cursor: pointer; pointer-events: auto; }
+.news:hover { text-decoration: underline; text-underline-offset: 0.2em; }
+.news::before { content: ""; width: 0.45rem; height: 0.45rem; border-radius: 50%; background: currentColor; }
+/* 带着看新增的文档 */
+.tour { position: absolute; z-index: 2; left: calc(var(--panel) + 2 * var(--gutter)); right: var(--gutter); bottom: calc(var(--gutter) + var(--safe-bottom)); display: flex; align-items: center; gap: 0.35rem; width: fit-content; max-width: 40rem; margin-inline: auto; padding: 0.35rem 0.4rem 0.35rem 1.1rem; border-radius: 99px; background: var(--sheet); box-shadow: var(--lift-2); animation: enter var(--glide); }
+.tour-count { color: var(--ink-2); font-size: 0.8125rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tour-name { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0; margin: 0 0.6rem; }
+.tour-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.tour-name .meta { flex: none; }
+.tour .btn { border-radius: 99px; }
+.tour .btn.quiet { min-width: 2.25rem; padding: 0; }
+.net.touring :is(.net-legend, .net-tools) { opacity: 0; visibility: hidden; }
 /* 切片会从目录下面经过，所以这里用磨砂玻璃 */
 .net-index { flex: 0 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0.6rem; pointer-events: auto; background: var(--glass); border: 1px solid var(--glass-edge); border-radius: var(--round-l); box-shadow: var(--lift-2); backdrop-filter: blur(18px) saturate(1.5); -webkit-backdrop-filter: blur(18px) saturate(1.5); }
 .net-index section + section { margin-top: 0.6rem; padding-top: 0.6rem; border-top: 1px solid var(--rule); }
@@ -251,6 +263,8 @@ body[data-view="home"] #toasts { bottom: calc(var(--gutter) + var(--safe-bottom)
 .bar { flex: none; width: 4.5rem; height: 5px; margin: 0.8rem 0.6rem 0 0.75rem; }
 .bar i { display: block; height: 100%; background: var(--rule); border-radius: 3px; }
 .toc-row:is(:hover, :focus-within) .bar i { background: var(--scene-glow); }
+.peek .why { margin-top: 0.45rem; max-width: 20rem; color: var(--bad); line-height: 1.6; overflow-wrap: anywhere; }
+.peek-tools { display: flex; gap: 0.35rem; margin-top: 0.6rem; }
 .peek-list { margin: 0.35rem -0.4rem -0.3rem; overflow: auto; }
 .peek-list a { display: block; padding: 0.5rem 0.6rem; border-radius: 6px; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
 .peek-list a:hover { background: var(--fill); }
@@ -611,6 +625,8 @@ body:has(.heap:not([hidden])) #toasts { right: calc(var(--gutter) + var(--safe-s
   .net-index .book { max-width: min(18rem, 80vw); }
   .net-index :is(.net-fresh, .net-all) { display: none; } /* 横着排的时候，最近更新的几份已经在里面了 */
   .net-index .note { flex: none; }
+  .tour { left: 0.75rem; right: 0.75rem; bottom: calc(1rem + var(--safe-bottom)); padding-left: 0.85rem; }
+  .tour-name { flex-direction: column; gap: 0; margin: 0 0.35rem; }
   .net-index li a { min-height: 2.75rem; padding: 0.25rem 0.85rem 0.25rem 0.5rem; gap: 0.5rem; background: var(--sheet); box-shadow: var(--lift-1); }
   .net-index :is(.book, .pages) .name, .net-index .part { max-height: 3.5rem; overflow: auto; }
 }

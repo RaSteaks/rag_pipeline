@@ -186,8 +186,8 @@ def test_guest_graph_links_slots_and_related(admin, guest, books, tmp_path, monk
     assert result["books"] == [b for b in full["books"] if b["folder"]["id"] == folder["id"]]
     visible = {d["doc_id"] for d in result["documents"]}
     visible.add(result["books"][0]["book_id"])
-    assert result["links"] and all(a in visible and b in visible for a, b, _ in result["links"])
-    assert any(a not in visible or b not in visible for a, b, _ in full["links"])
+    assert result["links"] and all(a in visible and b in visible for a, b, _, _ in result["links"])
+    assert any(a not in visible or b not in visible for a, b, _, _ in full["links"])
     doc = DOCUMENTS + "/" + result["documents"][0]["doc_id"]
     related = (
         doc + "/sections/" + guest.get(doc).json()["outline"][0]["section_id"] + "/related?limit=20"

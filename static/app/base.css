@@ -284,6 +284,8 @@ input:is([type=checkbox], [type=radio]):disabled { opacity: 0.5; cursor: default
 .field { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 0.3rem; }
 .field-label, legend { font-weight: 600; }
 .hint { display: block; color: var(--ink-2); font-size: 0.8125rem; font-weight: 400; }
+.traces { display: grid; justify-items: start; gap: 0.35rem; }
+.traces .btn { margin-top: 0.25rem; }
 .check { display: flex; gap: 0.6rem; align-items: flex-start; }
 .check input { margin: 0.3rem 0 0; flex: none; }
 .form-error { color: var(--bad); }

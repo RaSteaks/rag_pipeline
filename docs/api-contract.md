@@ -65,7 +65,7 @@ POST /api/v1/auth/logout
 
 - 文件夹新增 `guest_access`（配置项 `knowledge_sources[].guest_access`，默认 `false`）。访客只能看到和搜索 `enabled` 且 `guest_access` 都为 true 的文件夹。升级后的旧配置没有此项，一律视为不开放，需要管理员逐个选择。
 - 范围由服务端决定，请求参数不能扩大。未开放的文件夹、书、文档、章节、图片和原页，对访客的响应与不存在时完全一致：详情类 404，列表和搜索为空结果，不返回“无权查看”。
-- 目录、数量、`total`、`totals`、网状图节点与 `links`、相关章节、搜索各召回通道、上下文的相邻切片、父章节、链接和实体关系，都只在开放范围内计算或返回。正文中指向未开放文档的链接按“找不到目标”处理。
+- 目录、数量、`total`、`totals`、网状图节点、`links` 及其共同术语、`topics`、相关章节、搜索各召回通道、上下文的相邻切片、父章节、链接和实体关系，都只在开放范围内计算或返回。正文中指向未开放文档的链接按“找不到目标”处理。
 - 访客的 `debug` 不生效，不返回 `diagnostics`。
 - 修改 `guest_access` 立即生效，已打开的会话和检索缓存不得继续返回旧范围。只改此项不触发扫描、重新解析或重建索引。
 
@@ -81,9 +81,11 @@ GET /api/v1/library/home
       totals:{documents,sections,chunks}, index_ready}
 GET /api/v1/library/graph                                首页网状图
   -> {folders:[{id,name,documents}], total,
-      documents:[{doc_id,title,format,pages|null,status,purge_at|null,folder_id,sections,
+      documents:[{doc_id,title,format,pages|null,added_at,status,purge_at|null,folder_id,sections,
                   slot|null, ring:[int]}](最近更新的2000份),
-      links:[[doc_id,doc_id,score]], links_complete}
+      books:[Book + {slot|null, pages:[Page]}],
+      links:[[a,b,score,terms:[string]]], links_complete,
+      topics:[{topic_id,folder_id,name,doc_ids:[string]}]}
 GET /api/v1/library/documents?folder=&q=&sort=recent|title&limit=&offset=   -> 列表 DocSummary
 GET /api/v1/library/documents/{doc_id}
   -> DocSummary + {has_page_images, has_original（仅登录用户可能为 true）,
@@ -142,14 +144,20 @@ POST /api/v1/context
 
 ### 网状图的规则
 
-- `links` 连接内容最接近的文档，每份最多 3 个，可以跨文件夹。`links_complete` 为 false 时还在读取向量，稍后再取。显示多少条由前端决定。
+- 文档和书的 `added_at` 是首次入库时间（Unix 秒），更新内容时不变。图上的节点编号是独立文档的 `doc_id` 或书的 `book_id`。
+- `links` 连接内容最接近的节点，每个节点最多 3 条，可以跨文件夹。前三项仍是两端的节点编号和相似度。第四项 `terms` 是两端都出现的共同术语，最多 3 个，每个不超过 16 个字符，保留原文写法和大小写。没有合适的词就给 `[]`。
+  - 从标题、章节名和抽样正文中选词，优先型号、标准号、缩写和别名词典里的术语。同义写法只留一种，不用别名补出原文里没有的词。略过常用词和在可见节点中太常见的词，同类中区分度高的排在前面。
+- `topics` 是各文件夹内的区域主题。`doc_ids` 列出成员的节点编号，`name` 取自能把这组和同文件夹其他节点区分开的词，优先标题和章节名。同一文件夹内不重名。
+  - 文件夹里至少有 12 个能比较的节点才分组。每组至少展示 4 个成员，每个文件夹最多 8 组。只有内容相近、在螺旋上也连成一片的节点才归在一起。一个节点最多属于一组，也可以不归组。
+  - 分组和名称保存在数据库里。已有成员更新内容时保留原来的组，新节点优先并入附近最相似的组。只剩 3 个成员的组暂不展示，仍保留原名。首次分组、管理员重新排列、未归组的可比较节点超过四分之一或有组不足 3 个成员时，才重新分组。
+- 没有启用中的索引或向量还没读完时，`topics` 为 `[]`。`links_complete` 为 false 表示还在分批读取向量、提取术语或计算主题，稍后再取。显示多少条连线由前端决定。
 - **一级章节**：没有上级的章节。如果只有一个且它有两个以上下级，那个标题就是文档名，改用它的下级。`ring` 是一级章节的 `size`，按原文顺序；不足 2 个或多于 24 个时为 `[]`。前端用 `outline` 按同一规则找出当前章节属于哪一段。
 - `slot` 是文档在所属文件夹里的固定位置，从 0 开始的整数，同一文件夹内不重复，保存在数据库里。第 `s` 个位置的坐标为 `r=√(s+4)`、`θ=s×2.399963`（弧度），前端再换算成屏幕位置。
   - 位置一经分配就不变，新增、更新、改名、重建索引都不影响它。文档移到别的文件夹或被清理后，位置空出来可以再用。
   - 新文档占用离“同文件夹里最相似的文档”最近的空位；没有相似的，就用编号最小的空位。可用位置限制在 `ceil(文档数×1.25)+4` 个以内，避免越铺越散。
   - 首次安排时让相近的文档挨在一起，结果由内容决定，与请求顺序无关。
   - 新文档处理完并读到向量之前，`slot` 为 null，前端临时放在外圈。已经分配过的位置始终返回，更新文档时也不例外。没有启用中的索引，或者文档没有可比较的正文时，直接按编号最小的空位分配。
-- `POST /api/v1/manager/graph/arrange -> {documents}` 按当前内容重新安排全部位置，仅由管理员手动触发。
+- `POST /api/v1/manager/graph/arrange -> {documents}` 按当前内容重新安排全部位置，下次读取网状图时重新分组，仅由管理员手动触发。
 
 ### 书：带外置目录的 Markdown 文本群
 
@@ -180,7 +188,7 @@ GET /library/home       folders:[{id,name,documents,books,book|null,added_today,
 GET /library/graph      folders 同上（不含 added_today、updated_at）
                         documents 只含不属于任何书的文档
                         books:[Book + {slot|null, pages}]
-                        links 的两端可以是 doc_id 或 book_id
+                        links 的两端和 topics[].doc_ids 里的编号可以是 doc_id 或 book_id
 GET /library/documents  items:[Entry]
 GET /library/documents/{doc_id}/sections/{section_id}
                         prev、next += {doc_id, doc_title}，到一章的头尾时指向相邻章节

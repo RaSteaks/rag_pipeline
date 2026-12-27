@@ -1,4 +1,4 @@
-import { h, dialog } from "./dom.js";
+import { h, dialog, num } from "./dom.js";
 
 export function store(key, value) {
   try {
@@ -34,6 +34,25 @@ function choices(name, label, options, current, onchange) {
       }), h("span", {}, text)))));
 }
 
+/* 读过的章节只存在这个浏览器里，可以清掉 */
+function traces() {
+  const read = store(personal("kb.read")) || {};
+  const count = Object.values(read).reduce((n, r) => n + r.s.length, 0);
+  const last = recents();
+  const now = count ? `在这个浏览器里读过 ${num(Object.keys(read).length)} 份文档的 ${num(count)} 节，网状图里这些章节的边会亮一些。` : "还没有读过的章节。停留一会儿的章节会在网状图里亮起边来。";
+  const text = h("p", { class: "hint", "aria-live": "polite" }, now);
+  const put = (list, records) => { recents(list); store(personal("kb.read"), records); dispatchEvent(new Event("progress")); };
+  let gone = false;
+  // 对话框开着时外面的提示条点不到，所以在原地撤销
+  const wipe = h("button", { type: "button", class: "btn", disabled: !count && !last.length, onclick: () => {
+    gone = !gone;
+    if (gone) put([], {}); else put(last, read);
+    wipe.textContent = gone ? "撤销" : "清除阅读记录";
+    text.textContent = gone ? "已清除，包括“继续阅读”。" : now;
+  } }, "清除阅读记录");
+  return h("div", { class: "traces" }, h("span", { class: "field-label" }, "阅读记录"), text, wipe);
+}
+
 export function openPrefs() {
   const prefs = store("kb.prefs") || {};
   const change = (key) => (value) => {
@@ -50,6 +69,7 @@ export function openPrefs() {
       choices("theme", "颜色", [["", "跟随系统"], ["light", "浅色"], ["dark", "深色"]], prefs.theme, change("theme")),
       choices("size", "字号", [["s", "小"], ["", "标准"], ["l", "大"], ["xl", "特大"]], prefs.size, change("size")),
       choices("face", "正文字体", [["", "黑体"], ["song", "宋体"]], prefs.face, change("face")),
+      traces(),
     ],
   });
 }

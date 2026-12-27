@@ -249,7 +249,7 @@ def test_graph_mixed_nodes_and_expiry(books, service, tmp_path, job):
     slots = {d["slot"] for d in graph["documents"] + graph["books"]}
     assert len(slots) == 6 and slots <= set(range(12))
     assert not service.db.count("documents", "book_id IS NOT NULL AND slot IS NOT NULL")
-    degree = Counter(k for a, b, _ in graph["links"] for k in (a, b))
+    degree = Counter(k for a, b, _, _ in graph["links"] for k in (a, b))
     assert max(degree.values()) <= 3
     assert any(b["book_id"] in degree for b in graph["books"])
     assert not degree.keys() & {p["doc_id"] for b in graph["books"] for p in b["pages"]}

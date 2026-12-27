@@ -19,14 +19,14 @@ precision highp float;
 layout(location=0) in vec4 aOut; layout(location=1) in vec2 aRing;
 layout(location=2) in vec4 iPos; layout(location=3) in vec4 iForm; layout(location=4) in vec4 iTint;
 ${SPACE}
-out vec3 vN; out vec3 vW; out vec3 vL; out float vUp; flat out vec4 vTint; flat out vec2 vState;
+out vec3 vN; out vec3 vW; out vec3 vL; out float vUp; flat out vec4 vTint; flat out vec2 vState; flat out float vThick;
 void main() {
   float s = iForm.x, th = iPos.w, b = min(th * .42, iTint.w > 1.5 ? 1.6 : s * .045);
   float c = cos(aRing.x), up = sin(aRing.x);
   vec2 flat2 = aOut.xy * s - aOut.zw * b * (1. - c);
   float z = aRing.y > .5 ? th - b + b * up : b + b * up;
   vec3 at = vec3(flat2, z), n = vec3(aOut.zw * c, up);
-  vState = iForm.zw;
+  vState = iForm.zw; vThick = th;
   if (iTint.w > 3.5) {
     // 书脊：高度方向是半个椭圆，朝左鼓出来
     float out1 = step(aOut.x, -.499) * ${BULGE} * s;
@@ -53,7 +53,7 @@ precision highp float;
 uniform vec2 uTilt; uniform float uDark, uAlpha;
 uniform vec3 uFog, uPlate, uShade;
 uniform vec4 uLamp[8]; uniform float uPower[8]; uniform int uLamps;
-in vec3 vN; in vec3 vW; in vec3 vL; in float vUp; flat in vec4 vTint; flat in vec2 vState;
+in vec3 vN; in vec3 vW; in vec3 vL; in float vUp; flat in vec4 vTint; flat in vec2 vState; flat in float vThick;
 out vec4 o;
 const vec3 GOLD = vec3(1., .76, .27), GLOW = vec3(1., .6, .4), PALE = vec3(1., .955, .74), WHITE = vec3(1.);
 const vec2 SUN = vec2(${SUN.join(",")});
@@ -110,6 +110,10 @@ void main() {
     side = mix(side, mix(c, WHITE, .42 * lift), smoothstep(.5, 1., vL.z) * .55);
     side = mix(side, c * c * .92, (1. - smoothstep(0., .55, vL.z)) * .28);
     vec3 face = mix(c, WHITE, (.3 + .22 * clamp(.5 - vL.y * .7 - vL.x * .35, 0., 1.)) * lift);
+    // 读过的章节，侧面靠上亮一道边。粗细固定，厚的章节也只是一条线
+    float down = (1. - vL.z) * vThick, half1 = min(.95, vThick * .24), soft1 = max(fwidth(down), .12);
+    float line = 1. - smoothstep(half1 - soft1 * .5, half1 + soft1 * .5, abs(down - min(2.1, vThick * .46)));
+    side = mix(side, mix(c, WHITE, .94), step(.2, fract(vTint.w)) * line * mix(.95, .86, uDark));
     vec3 glowFace = mix(GOLD, PALE, exp(-dot(vL.xy, vL.xy) * 5.));
     vec3 glowSide = mix(GOLD * vec3(1., .93, .8), PALE, .25 + .45 * vL.z);
     face = mix(face, glowFace, vState.x);
@@ -117,7 +121,7 @@ void main() {
     if (vTint.w > .5 || vState.x > .01) {
       // 折角和两行字，和图标一致
       vec2 p = vL.xy;
-      float fold = step(.5 - ${CUT}, p.x) * step(p.y, ${CUT} - ${PAGE / 2}) * vTint.w;
+      float fold = step(.5 - ${CUT}, p.x) * step(p.y, ${CUT} - ${PAGE / 2}) * floor(vTint.w);
       face = mix(face, WHITE, fold * .5 * lift);
       float ink = max(max(bar(p, -.16, -.32, .30), bar(p, .06, -.32, .30)), bar(p, .28, -.32, .04));
       vec3 print = mix(mix(c, WHITE, .86 * lift + .1), vec3(.88, .36, .16), vState.x);

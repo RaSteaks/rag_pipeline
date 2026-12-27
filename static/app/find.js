@@ -171,7 +171,9 @@ export function createFinder(host) {
 
   const row = (hit, group, place) => {
     const info = run.data.diagnostics?.ranking[hit.rank];
-    const under = [group.hits[0] === hit && (hit.book?.title || hit.doc_title), hit.book && hit.title !== hit.doc_title && hit.doc_title, hit.page_start && pages(hit.page_start)].filter(Boolean).join("，");
+    // 章节名就是文档名时不重复写，改写在哪个文件夹
+    const owner = hit.book?.title || (hit.title === hit.doc_title ? hit.folder.name : hit.doc_title);
+    const under = [group.hits[0] === hit && owner, hit.book && hit.title !== hit.doc_title && hit.doc_title, hit.page_start && pages(hit.page_start)].filter(Boolean).join("，");
     return [h("a", { href: host.url(hit.doc_id, hit.section_id, hit.chunk_id), dataset: { id: group.id } },
       place && h("span", { class: "seat" }, glyph(group), h("b", {}, num(place))),
       h("span", { class: "name" }, h("strong", {}, heading(hit.title || hit.doc_title)), under && h("span", { class: "under" }, under), place && snippet(hit),
@@ -240,8 +242,8 @@ export function createFinder(host) {
         const item = h("li", {}, box, h("a", { href: host.url(e.doc_id, e.section_id, hit.chunk_id), dataset: { id } },
           h("span", { class: "seat" }, glyph({ id, hits: [{ ...e, folder: e.folder }] }), h("b", {}, num(e.citation))),
           h("span", { class: "name" }, h("strong", {}, heading(e.path.at(-1) || e.doc_title)),
-            h("span", { class: "under" }, [e.book?.title, e.doc_title, e.page_start && pages(e.page_start)].filter(Boolean).join("，")),
-            h("span", { class: "snippet" }, flat(e.content)),
+            h("span", { class: "under" }, [e.book?.title, e.path.at(-1) === e.doc_title && !e.book ? e.folder.name : e.doc_title, e.page_start && pages(e.page_start)].filter(Boolean).join("，")),
+            h("span", { class: "snippet" }, flat(e.content.replace(/^#{1,6}[^\n]*\n+/, ""))),
             kinds.length > 0 && h("span", { class: "under" }, alone ? `补充：${kinds.join("、")}` : `连同${kinds.join("、")}`),
             e.deleted && h("span", { class: "tag warn" }, "源文件已删除"))));
         return item;

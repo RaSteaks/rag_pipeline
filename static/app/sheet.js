@@ -11,6 +11,7 @@ import { matchTitles } from "./find.js";
 import { createMarks } from "./marks.js";
 import { createBubble } from "./quote.js";
 import { keep } from "./tray.js";
+import { dwell } from "./progress.js";
 
 /* 一栏：标题、目录和正文。place 在知道读到第几章时调用，done 在正文换好之后调用 */
 function createColumn({ url, bookOf, hits, place, done }) {
@@ -25,6 +26,7 @@ function createColumn({ url, bookOf, hits, place, done }) {
   const side = h("div", { class: "sheet-side" }, toc);
   let cached = null;
   let loaded = ""; // 现在显示的是哪一处。只换另一栏时，这一栏不动
+  let leave = null; // 停止计算这一节读了多久
   const picked = createBubble(article, { scroller: body, now: () => cached?.section && { doc: cached.doc, section: cached.section }, keep });
 
   const parents = (tree, node) => {
@@ -38,13 +40,14 @@ function createColumn({ url, bookOf, hits, place, done }) {
     chapter: (i) => cached && chapters(cached.tree)[i]?.section_id,
     at: () => (cached?.section ? { doc: cached.doc.doc_id, section: cached.section.section_id, title: cached.book?.title || cached.doc.title } : null),
     is: ({ doc, section, chunk }) => JSON.stringify([doc, section, chunk]) === loaded,
-    clear() { cached = null; loaded = ""; picked.hide(); },
-    dispose() { picked.dispose(); },
+    clear() { cached = null; loaded = ""; picked.hide(); leave?.(); },
+    dispose() { picked.dispose(); leave?.(); },
     // chunkId 是命中的切片，打开后滚到那一段。返回 false 表示已经在这一处，没有重新载入
     async load(ctx, docId, sectionId, chunkId, { opening, focus } = {}) {
       const key = JSON.stringify([docId, sectionId, chunkId]);
       if (key === loaded) return false;
       loaded = "";
+      leave?.();
       article.setAttribute("aria-busy", "true");
       done(null);
       const book = bookOf(docId);
@@ -107,6 +110,7 @@ function createColumn({ url, bookOf, hits, place, done }) {
         body.scrollTop = 0;
         if (focus) $("h1", article)?.focus({ preventScroll: true });
         loaded = key;
+        leave = dwell(doc, tree, section, article);
         done({ doc, book, section, path, firstHit });
       } catch (e) {
         if (e.name === "AbortError" || !ctx.current()) return true;

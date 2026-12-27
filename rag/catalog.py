@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS folders(
  id TEXT PRIMARY KEY,path TEXT UNIQUE,name TEXT,enabled INTEGER,recursive INTEGER,auto_index INTEGER,
  weight REAL,file_types TEXT,status TEXT DEFAULT 'ok',last_scan_at REAL,book_mode TEXT DEFAULT 'auto',
  guest_access INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS graph_topics(
+ folder_id TEXT PRIMARY KEY REFERENCES folders ON DELETE CASCADE, members TEXT, topics TEXT);
 CREATE TABLE IF NOT EXISTS books(
  book_id TEXT PRIMARY KEY,folder_id TEXT REFERENCES folders ON DELETE CASCADE,relative_path TEXT,
  source TEXT,title TEXT,auto_title TEXT,custom_title TEXT,layout TEXT,skipped INTEGER,
