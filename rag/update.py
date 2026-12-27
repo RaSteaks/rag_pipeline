@@ -9,10 +9,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
 from .proxy import download_environment
+
+MODEL_LABELS = {"embedding": "Embedding", "reranker": "Reranker", "candidate": "候选 Embedding"}
 
 
 class UpdateError(Exception):
@@ -286,27 +289,53 @@ class Supervisor:
     def check(self, request):
         progress(self.data, "restarting", "正在启动服务")
         self.launch()
-        progress(self.data, "checking_models", "正在检查服务及已选择的模型")
+        progress(self.data, "checking_models", "正在等待服务按顺序加载模型")
         deadline = time.monotonic() + 300
+        seen = set()
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         url = f"http://127.0.0.1:{request['port']}/health"
         probe = urllib.request.Request(url, headers={"X-Rag-Supervisor": self.nonce})
+        unreachable = f"无法连接 {url}，请检查服务监听端口和启动日志。"
+        failure = unreachable
         while time.monotonic() < deadline and self.child.poll() is None:
             try:
                 with opener.open(probe, timeout=2) as response:
                     health = json.load(response)
                 if not isinstance(health, dict):
                     raise TypeError
-                if health.get("instance") == self.nonce and health.get("loaded"):
+                if health.get("instance") != self.nonce:
+                    failure = f"{url} 未返回本次启动的服务实例，请检查端口占用。"
+                elif health.get("loaded"):
                     models = health.get("models")
-                    for role, id in request["models"].items():
-                        if not isinstance(models, dict) or models.get(role) != id:
-                            raise UpdateError("更新后模型未能重新加载。")
+                    for slot, model_id in request["models"].items():
+                        if not isinstance(models, dict) or models.get(slot) != model_id:
+                            label = MODEL_LABELS.get(slot, slot)
+                            errors = health.get("model_errors")
+                            detail = errors.get(slot) if isinstance(errors, dict) else None
+                            raise UpdateError(f"重启后未能恢复 {label} 模型。{detail or ''}")
                     return
-            except (OSError, ValueError, TypeError):
-                pass
+                else:
+                    slot = health.get("loading_model")
+                    label = MODEL_LABELS.get(slot, "已选择的")
+                    failure = f"服务已响应，等待 {label} 模型就绪超时，请查看模型运行日志。"
+                    if slot in MODEL_LABELS and slot not in seen:
+                        # Give each successive load its own window. Polls of a stuck
+                        # model must not keep extending the health check indefinitely.
+                        seen.add(slot)
+                        deadline = time.monotonic() + 300
+                        progress(self.data, "checking_models", f"正在加载 {label} 模型")
+            except urllib.error.HTTPError as exc:
+                failure = f"{url} 返回 HTTP {exc.code}，请检查服务监听端口。"
+                exc.close()
+            except (ValueError, TypeError):
+                failure = f"{url} 返回了无效的健康检查响应，请检查端口占用。"
+            except OSError:
+                failure = unreachable
             time.sleep(0.4)
-        raise UpdateError("服务健康检查失败，请检查端口和启动日志。")
+        code = self.child.poll()
+        if code is not None:
+            raise UpdateError(f"服务子进程在就绪前退出（退出码 {code}），请查看服务启动日志。")
+        raise UpdateError(failure)
 
     def stop(self):
         if not self.child or self.child.poll() is not None:
@@ -357,6 +386,9 @@ class Supervisor:
         previous = request["from"]
         target = request["to"]
         try:
+            if request.get("action") == "unload_models":
+                # The child exited before confirming that all its models were released.
+                raise UpdateError("模型卸载未完成，已取消代码更新并重新启动原版本。")
             preflight(
                 self.root,
                 target,
@@ -398,7 +430,7 @@ class Supervisor:
                 # Somebody repaired the checkout by hand. Do not touch it again.
                 self.finish()
                 raise UpdateError("工作区已发生变化。")
-            progress(self.data, "updating", "正在恢复原版本", error=error)
+            progress(self.data, "updating", f"正在恢复原版本。{error}", error=error)
             # --keep refuses to overwrite local edits made during the update.
             git(self.root, "reset", "--keep", previous)
             backup = self.data / "config.before-update.yaml"
@@ -408,10 +440,11 @@ class Supervisor:
             self.check(request)
             self.finish()
             progress(self.data, "rolled_back", "已恢复原提交、配置、依赖和服务。", error=error)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             if not self.child or self.child.poll() is not None:
                 self.launch()
-            progress(self.data, "failed", "回滚未完成，请检查工作区和依赖并手动恢复。", error=error)
+            reason = str(exc) if isinstance(exc, UpdateError) else "请检查工作区、依赖和服务启动日志。"
+            progress(self.data, "failed", f"回滚未完成。{reason}", error=error)
 
     def run(self):
         try:
@@ -425,7 +458,7 @@ class Supervisor:
                 request = read(self.control)
                 if request.get("nonce") != self.nonce:
                     return code
-                if request["action"] == "apply":
+                if request["action"] in ("unload_models", "apply"):
                     self.apply(request)
                 else:
                     try:

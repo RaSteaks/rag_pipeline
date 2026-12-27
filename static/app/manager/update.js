@@ -2,7 +2,7 @@ import { api, isOffline } from "../api.js";
 import { h, put, num, dateTime, ago, dialog, toast } from "../dom.js";
 import { heading, panel, facts, action, post, confirm, passwordField, updateLabel } from "./common.js";
 
-const PHASES = [["fetching", "获取新代码"], ["stopping", "停止服务"], ["updating", "更新代码"], ["dependencies", "安装依赖"], ["restarting", "启动服务"], ["checking_models", "检查模型加载"]];
+const PHASES = [["fetching", "获取远端提交"], ["unloading_models", "卸载模型"], ["stopping", "停止服务"], ["updating", "更新代码"], ["dependencies", "安装依赖"], ["restarting", "启动服务"], ["checking_models", "依次加载模型"]];
 const ACTIVE = PHASES.map((p) => p[0]);
 // 只支持 origin/main 的旧服务不返回 ahead。不能把它的结果当作其他分支的检查结果。
 const mainOnly = (d) => d.ahead === undefined && d.branch !== "main";
@@ -89,17 +89,22 @@ export default async function update(ctx) {
     // 连接超时时仍允许提前切换代理，当前检查沿用发起时的设置。
     network.disabled = wasActive;
     const checking = p.phase === "fetching";
+    const steps = p.to ? PHASES : PHASES.filter(([id]) => ["stopping", "restarting", "checking_models"].includes(id));
+    const currentStep = steps.findIndex(([id]) => id === p.phase);
     const opened = box.querySelector("details.log")?.open;
     const log = p.log?.some((line) => line !== p.error) && h("details", { class: "log", open: opened || p.phase === "failed" }, h("summary", {}, "更新记录"), h("pre", { tabindex: "0" }, p.log.join("\n")));
     put(box,
       checking && panel("正在获取远端提交", h("p", {}, "只刷新远端分支，工作区保持不变。")),
-      wasActive && panel("正在更新", h("p", {}, "期间页面会短暂断开，请不要关闭运行服务的电脑。"),
-        h("ol", { class: "phases" }, PHASES.map(([id, label], i) => h("li", {
-          class: i < ACTIVE.indexOf(p.phase) ? "done" : id === p.phase ? "now" : null, "aria-current": id === p.phase ? "step" : null }, label))), log),
+      wasActive && panel(p.to ? "正在更新" : "正在重启", h("p", {}, "期间页面会短暂断开，请不要关闭运行服务的电脑。"),
+        h("ol", { class: "phases" }, steps.map(([id, label], i) => {
+          const current = i === currentStep;
+          const text = current && id === "checking_models" ? p.log?.at(-1) || label : label;
+          return h("li", { class: i < currentStep ? "done" : current ? "now" : null, "aria-current": current ? "step" : null }, text);
+        })), log),
       p.phase === "rolled_back" && h("div", { class: "notice warn" }, h("strong", {}, "上次更新没有成功，已恢复到原来的版本"), h("p", {}, p.error), log),
-      p.phase === "failed" && !oldSupervisor && h("div", { class: "notice error" }, h("strong", {}, p.to ? "更新失败，需要手动处理" : "上次操作没有成功"), h("p", {}, p.error), log),
+      p.phase === "failed" && !oldSupervisor && h("div", { class: "notice error" }, h("strong", {}, p.to ? "上次代码更新未完成" : "上次操作没有成功"), h("p", {}, p.error), log),
       p.phase === "done" && p.to && h("div", { class: "notice" }, `${dateTime(p.finished_at)} 已更新到 ${p.to.slice(0, 7)}，服务和模型运行正常。`, log),
-      panel("当前版本", h("p", { class: "meta" }, "获取只刷新远端提交。拉取会先检查更新，确认后才会快进当前分支并重启服务。"), facts([
+      panel("当前版本", h("p", { class: "meta" }, "获取只刷新远端提交。确认拉取后，服务会先卸载模型，再更新代码并自动重启。"), facts([
         ["本地分支", d.branch || "未检出分支"], ["本地提交", h("code", {}, d.commit?.slice(0, 7) || "未知")],
         d.started_commit && d.started_commit !== d.commit && ["启动时提交", [h("code", {}, d.started_commit.slice(0, 7)), "（本地代码已变化）"]],
         !oldService && ["远端分支", d.target || "未确定"],
@@ -117,7 +122,7 @@ export default async function update(ctx) {
         d.files_changed != null && h("p", { class: "meta" }, `共改动 ${num(d.files_changed)} 个文件`),
         h("ul", { class: "commits" }, d.commits.map((c) => h("li", {}, h("code", {}, c.commit.slice(0, 7)), h("span", {}, c.subject),
           h("span", { class: "meta" }, [c.author, c.at && ago(c.at)].filter(Boolean).join("，")))))),
-      panel("服务", h("p", { class: "meta" }, "重启后会重新加载已选择的模型。"), h("div", { class: "actions" },
+      panel("服务", h("p", { class: "meta" }, "重启后依次加载已选择的 Embedding、Reranker 和候选 Embedding 模型。"), h("div", { class: "actions" },
         action("重启服务", async () => { await confirm("重启服务？", "搜索和阅读会中断一小会儿。", "重启", () => post("/service/restart"), false); }),
         action("关闭服务", async () => { await confirm("关闭服务？", "关闭后无法在网页上重新启动，需要到运行服务的电脑上操作。", "关闭", () => post("/service/shutdown")); }, { kind: "danger" }))));
   }
@@ -129,7 +134,7 @@ export default async function update(ctx) {
         ["本地", [d.branch, " ", h("code", {}, d.commit.slice(0, 7))]],
         ["远端", [d.target, " ", h("code", {}, d.target_commit.slice(0, 7))]],
         ["变更", `${num(d.behind)} 个新提交，${num(d.files_changed)} 个文件`],
-      ]), h("p", {}, "将再次核对远端提交，快进当前分支，安装依赖并重启服务。启动或模型加载失败时会尝试回滚。"), passwordField()],
+      ]), h("p", {}, "核对远端提交后，服务会先卸载模型，再更新代码、安装依赖并自动重启。重启后按顺序恢复模型。服务启动失败或原先就绪的模型未恢复时，会尝试回滚。"), passwordField()],
       submit: async (form) => {
         try {
           return await post(d.supervised === undefined ? "/update/apply" : "/update/pull", {

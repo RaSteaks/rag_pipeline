@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -72,7 +73,7 @@ def feature(repo):
     [("fetch", "pull", False), ("fetch", "pull", True), ("check", "apply", False)],
 )
 def test_check_and_apply_follow_the_current_branch(
-    admin, settings, feature, monkeypatch, fetch, pull, rollback
+    admin, settings, feature, web_lifespan, monkeypatch, fetch, pull, rollback
 ):
     supervisor, source, run = feature
     root = supervisor.root
@@ -106,10 +107,15 @@ def test_check_and_apply_follow_the_current_branch(
         },
     )
     assert result.status_code == 202
-    request = update.read(settings.data / "control.json")
-    assert request["branch"] == "feat/reader" and request["target"] == status["target"]
+    control = settings.data / "control.json"
+    assert update.read(control)["action"] == "unload_models"
     assert admin.post(base + "/update/fetch").status_code == 409
-    assert admin.get(base + "/update").json()["progress"]["phase"] == "stopping"
+    assert admin.get(base + "/update").json()["progress"]["phase"] == "unloading_models"
+    web_lifespan.close()
+    request = update.read(control)
+    assert request["action"] == "apply"
+    assert request["branch"] == "feat/reader" and request["target"] == status["target"]
+    assert update.read(settings.data / "update.json")["phase"] == "stopping"
 
     def check(payload):
         if rollback and update.git(root, "rev-parse", "HEAD") == remote:
@@ -140,6 +146,32 @@ def test_manual_fetch_does_not_require_a_clean_checkout_or_supervisor(
     assert admin.post(api + "/pull", json=body).status_code == 409
     assert not (settings.data / "control.json").exists()
     assert (root / "item").read_text() == "local edits"
+
+
+def test_interrupted_model_unload_keeps_original_checkout(
+    admin, web_lifespan, settings, repo, monkeypatch
+):
+    supervisor, request, _ = repo
+    service = admin.app.state.service
+    service.nonce = "test"
+    monkeypatch.setattr("rag.service.ROOT", supervisor.root)
+    service.check_update()
+    service.request("apply", request["to"])
+    control = settings.data / "control.json"
+
+    def failed_unload():
+        assert update.read(control)["action"] == "unload_models"
+        raise OSError("model did not exit")
+
+    monkeypatch.setattr(service.models, "close", failed_unload)
+    with pytest.raises(OSError, match="model did not exit"):
+        web_lifespan.close()
+    launched = []
+    monkeypatch.setattr(supervisor, "launch", lambda: launched.append(update.revision(supervisor.root)))
+    supervisor.apply(update.read(control))
+    assert launched == [("main", request["from"])] and not update.unfinished(supervisor.root)
+    state = update.read(supervisor.data / "update.json")
+    assert state["phase"] == "failed" and "卸载未完成" in state["error"]
 
 
 def test_interrupted_fetch_does_not_disable_the_next_fetch(admin, settings, feature, monkeypatch):
@@ -493,6 +525,38 @@ def test_reject_unsafe_checkout(repo):
         update.preflight(s.root, request["to"], branch="main")
 
 
+def test_update_and_rollback_report_each_startup_failure(repo, monkeypatch):
+    supervisor, request, _ = repo
+    monkeypatch.setattr(update, "install", lambda *args: None)
+    monkeypatch.setattr(supervisor, "stop", lambda: None)
+
+    def launch():
+        supervisor.nonce = "this-instance"
+        code = 23 if (supervisor.root / "item").read_text() == "one" else None
+        supervisor.child = SimpleNamespace(poll=lambda: code)
+
+    def health(probe, timeout):
+        return io.BytesIO(
+            json.dumps(
+                {
+                    "instance": supervisor.nonce,
+                    "loaded": True,
+                    "models": {},
+                    "model_errors": {"embedding": "模型文件已移动或变更。"},
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(supervisor, "launch", launch)
+    monkeypatch.setattr(update.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=health))
+    supervisor.apply(request | {"port": 1})
+    state = update.read(supervisor.data / "update.json")
+    assert state["phase"] == "failed"
+    assert "Embedding" in state["error"] and "模型文件已移动" in state["error"]
+    assert "回滚未完成" in state["log"][-1] and "退出码 23" in state["log"][-1]
+    assert update.git(supervisor.root, "rev-parse", "HEAD") == request["from"]
+
+
 def test_supervisor_restarts_real_child(tmp_path, monkeypatch):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -522,6 +586,39 @@ else:
     supervisor = update.Supervisor(tmp_path, tmp_path / "config.yaml", data)
     assert supervisor.run() == 0
     assert update.read(data / "update.json")["phase"] == "done"
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_health_deadline_advances_once_per_loading_model(tmp_path, monkeypatch, stuck):
+    supervisor = update.Supervisor(tmp_path, tmp_path / "config.yaml", tmp_path)
+    supervisor.nonce = "new"
+    supervisor.child = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr(supervisor, "launch", lambda: None)
+    elapsed = 0
+
+    def tick(_):
+        nonlocal elapsed
+        elapsed += 200
+
+    models = {"embedding": "a", "reranker": "b"}
+
+    def health(probe, timeout):
+        slot = "embedding" if stuck or elapsed == 0 else "reranker"
+        state = {"instance": "new", "loading_model": slot, "loaded": elapsed >= 400, "models": models}
+        return io.BytesIO(json.dumps(state).encode())
+
+    monkeypatch.setattr(
+        update, "time", SimpleNamespace(time=time.time, monotonic=lambda: elapsed, sleep=tick)
+    )
+    monkeypatch.setattr(update.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=health))
+    if stuck:
+        with pytest.raises(update.UpdateError, match="服务已响应.*Embedding.*超时"):
+            supervisor.check({"port": 1, "models": models})
+    else:
+        supervisor.check({"port": 1, "models": models})
+    log = update.read(tmp_path / "update.json")["log"]
+    assert log.count("正在加载 Embedding 模型") == 1
+    assert ("正在加载 Reranker 模型" in log) == (not stuck)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no catchable termination signal")

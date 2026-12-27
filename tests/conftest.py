@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -41,13 +42,19 @@ def job(service):
 
 
 @pytest.fixture
-def web(settings, tmp_path):
+def web_lifespan():
+    with ExitStack() as lifespan:
+        yield lifespan
+
+
+@pytest.fixture
+def web(settings, tmp_path, web_lifespan):
     for name in ("reader", "manager", "login"):
         (tmp_path / (name + ".html")).write_text(name + " {{ asset_version }} {{ asset('app.js') }}")
     app = create_app(settings, tmp_path)
-    with TestClient(app) as client:
-        client.headers.update({"X-Requested-With": "rag"})
-        yield client
+    client = web_lifespan.enter_context(TestClient(app))
+    client.headers.update({"X-Requested-With": "rag"})
+    return client
 
 
 @pytest.fixture

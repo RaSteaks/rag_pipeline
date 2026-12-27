@@ -424,13 +424,17 @@ class Models:
             chosen.pop("embedding", None)
         return chosen, stale
 
+    def ready_ids(self):
+        # A health probe can run while the startup worker publishes the next client.
+        return {slot: c.spec["model_id"] for slot, c in self.clients.copy().items() if self.alive(c)}
+
     def expected(self):
         """Running models that must come back after a restart."""
-        running = {c.spec["model_id"] for c in self.clients.values() if self.alive(c)}
+        running = self.ready_ids()
         return {
             slot: spec["model_id"]
             for slot, spec in self.choose()[0].items()
-            if spec["model_id"] in running
+            if running.get(slot) == spec["model_id"]
         }
 
     def restore(self):
@@ -438,16 +442,21 @@ class Models:
         chosen, stale = self.choose()
         for slot in stale:
             self.db.write("DELETE FROM profiles WHERE role=?", (slot,))
-        for slot, spec in chosen.items():
+        # Restore the published search models before the candidate. Profile insertion
+        # order changes when a selection is saved and must not decide GPU allocation.
+        for slot in (*ROLES, "candidate"):
+            if slot not in chosen:
+                continue
+            spec = chosen[slot]
             if slot == "candidate" and spec.pop("save_memory", False):
                 self.paused = True
             try:
                 self.load(self.progress(), spec, slot)
             except Cancelled:
                 return
-            except Problem:
+            except Problem as exc:
                 self.wanted[slot] = spec
-                self.db.log("上次选择的模型加载失败，稍后自动重试。", "ERROR")
+                self.db.log(f"恢复 {slot} 模型 {spec['name']} 失败。{exc} 稍后自动重试。", "ERROR")
 
     def tend(self):
         """Bring back models that crashed or could not be reached before."""
@@ -515,3 +524,4 @@ class Models:
         self.inference.scores.clear()
         for client in self.clients.values():
             client.close()
+        self.clients.clear()

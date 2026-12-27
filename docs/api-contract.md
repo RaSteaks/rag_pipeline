@@ -390,7 +390,7 @@ GET  /update -> {branch,commit,started_commit|null,supervised,target|null,target
                  ahead|null,behind|null,download_proxy:"auto"|"system"|"tun",
                  commits:[{commit,subject,author,at|null}],files_changed|null,checked_at|null,
                  can_update,block_reason|null,
-                 progress:{phase:"idle"|"fetching"|"stopping"|"updating"|"dependencies"|"restarting"|
+                 progress:{phase:"idle"|"fetching"|"unloading_models"|"stopping"|"updating"|"dependencies"|"restarting"|
                            "checking_models"|"done"|"rolled_back"|"failed",
                            from|null,to|null,error|null,started_at|null,finished_at|null,log:[]}}
 POST /update/fetch -> 同 GET /update
@@ -401,6 +401,8 @@ POST /service/restart     POST /service/shutdown {force=false}
 - `POST /update/fetch` 从当前分支的上游获取提交，只更新远端跟踪引用。无需 supervisor 或干净的工作区。`target` 为远端名和分支名，例如 `origin/feat/reader`。未配置上游时使用 `origin/<当前分支>`。分离 HEAD、目标不存在或获取失败时返回失败原因，不使用旧引用作为本次检查结果。
 - `ahead` 和 `behind` 分别表示本地和远端独有的提交数。未检查时 `checked_at` 为空，未检查或检查失败时比较结果为空。只有成功检查并确认两端提交一致才显示最新。
 - `POST /update/pull` 需要 supervisor、管理员密码和成功的检查结果。直接点击拉取时，管理页会按需先调用 fetch，再传回确认框中的目标提交和 `checked_at`。期间如有新的检查则返回 409。服务会再次获取远端提交，核对本地分支和提交、上游分支和目标提交，工作区干净且可快进时才应用。复核发现远端变化时返回 409，刷新比较结果，保留本地代码。更新和回滚都核对原分支，旧恢复记录按 `main` 处理。
+- 复核通过后进入 `unloading_models`。服务保留模型选择，等待托管进程退出并关闭外部模型连接，完成后 supervisor 才能快进代码。卸载中断时取消更新并重新启动原版本。重启按 `embedding`、`reranker`、`candidate` 依次加载和探测选中的模型，遵循停用和节省显存设置。更新前就绪的每个位置都恢复为原模型后，更新才标记为完成。
+- supervisor 直连后端监听端口的 `/health`，核对新服务实例和模型。首次观察到每个模型开始加载时，重新计算该模型的等待时间。更新和回滚都失败时，`progress.error` 保留更新失败原因，`progress.log` 另外记录回滚失败原因。
 - 旧接口 `POST /update/check` 和 `POST /update/apply` 分别与 fetch 和 pull 使用相同处理逻辑。旧客户端可省略 `checked_at`，使用服务端最近一次检查。
 - `download_proxy` 通过 `PATCH /settings` 保存，下次连接时生效。检查更新和应用前复核对 HTTP(S) 远端使用所选模式。自动模式保留 Git 设置并优先读取环境变量，系统代理模式优先读取系统静态代理并临时覆盖所选远端的代理，TUN 模式清除下载进程的显式代理，依赖主机路由。
 - 更新请求和恢复记录只传递模式，安装及回滚时由 supervisor 重新读取代理。旧记录未包含此字段时使用 `auto`。接口不返回代理地址、认证信息或 Git 原始错误。

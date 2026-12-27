@@ -114,14 +114,6 @@ function mount(ctx, summary, first) {
   const tools = h("div", { class: "net-tools" },
     h("div", { class: "group" }, closer, farther, whole),
     h("button", { class: "btn", onclick: () => { if (!unfolded) store("kb.home", "list"); ctx.go("/"); } }, icon("list"), "列表"));
-  const sample = colour.get(data.folders[0]?.id) ?? 0; // 图例和图中第一个文件夹同色
-  const bookLegend = h("li", { hidden: !data.books.length }, bookIcon(sample), "一本书收着整组 Markdown，一片是一章");
-  const arcLegend = h("li", { hidden: !data.links.length }, arcMark(), "弧线连接内容相近的文档");
-  const foundNote = h("span");
-  const legend = h("ul", { class: "net-legend" },
-    h("li", {}, pile(sample, 4), "一摞是一份文档，一层是一章"),
-    bookLegend, arcLegend,
-    h("li", { class: "found" }, pile(sample, 4, 1), foundNote));
   // 今天新增的，点一下镜头依次移过去看。看过以后，图上的白纸变回原来的颜色
   const nodes = () => [...data.documents.filter((d) => d.status === "ready").map((d) => ({ id: d.doc_id, added: d.added_at })),
     ...data.books.filter((b) => b.status !== "processing").map((b) => ({ id: b.book_id, added: b.added_at }))].filter((n) => n.added);
@@ -189,7 +181,7 @@ function mount(ctx, summary, first) {
     retry: ctx.admin && ((doc) => retry(doc)),
   });
   const said = h("p", { class: "sr", "aria-live": "polite" });
-  const root = h("div", { class: "net" }, glass, panel, canvas, said, peek.el, legend, tools, tour.el, dropHint, sheet.el);
+  const root = h("div", { class: "net" }, glass, panel, canvas, said, peek.el, tools, tour.el, dropHint, sheet.el);
   put(ctx.main, root);
 
   const graph = createGraph(glass, canvas, data, {
@@ -222,12 +214,12 @@ function mount(ctx, summary, first) {
     leave: (e) => { if (!peek.el.contains(e.relatedTarget)) { peek.away(); graph.blur(); } },
   }, () => {
     // 画布铺到顶栏后面。直接读取目录和工具栏实际占用的位置，
-    // 横屏手机的侧栏、底部安全区和换行后的图例都要留在视野外。
+    // 横屏手机的侧栏和底部安全区都要留在视野外。
     const bar = $("#topbar").offsetHeight;
     const tray = $("#tray:not([hidden])")?.offsetWidth || 0; // 证据面板打开时占着右边
     const right = tray && tray < root.clientWidth / 2 ? tray + 24 : 0;
     if (sheet.isOpen()) return { top: bar, right, bottom: sheet.el.offsetHeight, left: 0 };
-    const bottom = root.clientHeight - Math.min(tools.offsetTop, legend.offsetTop || tools.offsetTop) + 8;
+    const bottom = root.clientHeight - tools.offsetTop + 8;
     if (getComputedStyle(panel).position === "absolute") {
       return { top: bar + 8, right: right + 20, bottom, left: panel.offsetLeft + panel.offsetWidth + 16 };
     }
@@ -278,8 +270,6 @@ function mount(ctx, summary, first) {
     colour = tints(data.folders);
     input.placeholder = folder && !solo() ? `在“${book?.whole_folder ? book.title : folder.name}”里搜索` : "输入问题或关键词";
     const found = finder.draw(); // 正在输入或搜索时，左侧列表由它画
-    legend.classList.toggle("searching", finder.done());
-    foundNote.textContent = finder.organized() ? "抽出来的是用到的章节，数字是证据编号" : "抽出来的是命中的章节，数字是名次";
     if (found && !finder.typing()) return;
     title.textContent = book ? book.title : folder ? folder.name : "想查点什么？";
     headingRow.classList.toggle("root", !folder);
@@ -391,11 +381,9 @@ function mount(ctx, summary, first) {
       const now = states(next);
       const same = JSON.stringify([next.documents, next.folders, next.books]) === JSON.stringify([data.documents, data.folders, data.books]);
       data = next;
-      arcLegend.hidden = !next.links.length;
       paintNews();
       if (same) graph.links(next.links, next.topics);
       else {
-        bookLegend.hidden = !next.books.length;
         peek.hide();
         finder.stale();
         if (at.book && !shelf()) { ctx.go(homeUrl(at.folder, at.doc, at.section), { replace: true }); at.book = null; } // 这本书已经不在了
@@ -524,21 +512,6 @@ function mount(ctx, summary, first) {
     },
     dispose() { gone = true; clearTimeout(timer); clearTimeout(looking); lab?.dispose(); tour.stop(); removeEventListener("tray", onTray); removeEventListener("progress", onProgress); finder.dispose(); sheet.dispose(); peek.hide(); document.removeEventListener("keydown", onKey); graph.dispose(); },
   };
-}
-
-// 图例里的弧线
-function arcMark() {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", "0 0 28 28");
-  svg.setAttribute("class", "arc");
-  svg.setAttribute("aria-hidden", "true");
-  for (const [tag, attrs] of [["path", { d: "M4 20C8 6 20 6 24 20" }], ["circle", { cx: 4, cy: 20, r: 2.4 }], ["circle", { cx: 24, cy: 20, r: 2.4 }]]) {
-    const el = document.createElementNS(ns, tag);
-    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
-    svg.append(el);
-  }
-  return svg;
 }
 
 /* 指着节点时出现的卡片：文档显示目录，几份文档挤在一起时列出名称 */

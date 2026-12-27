@@ -62,7 +62,11 @@ def create_app(config=None, templates_dir=None):
             result.update(
                 instance=service.nonce,
                 loaded=service.loaded,
-                models={role: c.spec["model_id"] for role, c in service.models.clients.items()},
+                models=service.models.ready_ids(),
+                loading_model=next(iter(service.models.pending.copy()), None),
+                model_errors={
+                    slot: message for slot, (_, message) in service.models.errors.copy().items()
+                },
             )
         return result
 

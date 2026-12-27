@@ -330,6 +330,39 @@ def test_process_probe_restart_and_pid_guard(service, job, tmp_path, local_serve
         monitor.join()
 
 
+def test_models_are_released_and_restored_in_search_order(service, job, tmp_path, local_server):
+    models = service.models
+    published = model_file(tmp_path / "published.gguf")
+    candidate = model_file(tmp_path / "candidate.gguf")
+    # The same GGUF can occupy two roles. Select the reranker first so the saved
+    # profile order differs from the required startup order.
+    models.load(job, models.select("reranker", published, {}))
+    models.load(job, models.select("embedding", published, {}))
+    service.index.build(job, 64)
+    models.load(job, models.select("embedding", candidate, {}))
+    expected = {"embedding": published, "reranker": published, "candidate": candidate}
+    assert models.expected() == expected
+    processes = [client.process for client in models.clients.values()]
+    reranker = models.clients["reranker"].process
+    reranker.terminate()
+    reranker.wait(5)
+    assert models.expected() == {"embedding": published, "candidate": candidate}
+
+    models.close()
+    assert all(process.poll() is not None for process in processes)
+    assert not list(service.settings.data.glob("llama-*.pid")) and not models.ready_ids()
+    launches = local_server / "launches.jsonl"
+    launches.write_text("")
+    models.restore()
+    args = [json.loads(line) for line in launches.read_text().splitlines()]
+    assert [(row[row.index("--model") + 1], "--reranking" in row) for row in args] == [
+        (str(tmp_path / "published.gguf"), False),
+        (str(tmp_path / "published.gguf"), True),
+        (str(tmp_path / "candidate.gguf"), False),
+    ]
+    assert models.expected() == expected
+
+
 @pytest.mark.parametrize("role,slot", [("embedding", "candidate"), ("reranker", "reranker")])
 def test_automatic_offload_retries_and_recovers_gpu(service, job, local_server, tmp_path, role, slot):
     models = service.models
@@ -464,6 +497,8 @@ def test_unreachable_model_is_retried(service, fake):
     fake.offline = {"http://a"}
     service.models.restore()
     assert service.models.state("embedding")["state"] == "failed"
+    log = service.db.one("SELECT message FROM logs WHERE level='ERROR' ORDER BY id DESC LIMIT 1")
+    assert "embedding" in log["message"] and "无法连接外部模型" in log["message"]
     service.models.tend()
     fake.offline = set()
     service.models.tend()

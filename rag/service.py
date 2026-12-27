@@ -37,6 +37,7 @@ class Service:
         self.started_commit = self.update["commit"]
         self.control_lock = threading.Lock()
         self.stopping = False
+        self.pending_update = None
         self.shutdown_at = None
         self.reason = None
         self.exit = None
@@ -96,8 +97,15 @@ class Service:
         # Model clients may close and be restored while the service is live.
         # The lexical executor must outlive them but stop before SQLite closes.
         self.models.inference.close()
-        self.models.close()
-        self.db.close()
+        try:
+            self.models.close()
+        finally:
+            self.db.close()
+        if self.pending_update is not None:
+            # Only a clean shutdown may hand Git to the supervisor. abort() signals the
+            # processes, while close() above waits for them and closes external sessions.
+            update.progress(self.settings.data, "stopping", "模型已卸载，正在停止服务")
+            update.write(self.settings.data / "control.json", self.pending_update | {"action": "apply"})
 
     def folders_changed(self, changed):
         self.cleanup.wake.set()
@@ -192,7 +200,8 @@ class Service:
                 previous = None
                 mode = self.settings.cfg.download_proxy
                 branch, target = self.update["branch"], self.update["target"]
-                if action == "apply":
+                applying = action == "apply"
+                if applying:
                     # Different branches can point to the same target commit. Bind
                     # the manager's confirmation to the check that opened its dialog.
                     if (
@@ -223,7 +232,7 @@ class Service:
                     self.require_idle(force)
                 request = {
                     "nonce": self.nonce,
-                    "action": action,
+                    "action": "unload_models" if applying else action,
                     "from": previous,
                     "to": expected,
                     "branch": branch,
@@ -235,12 +244,14 @@ class Service:
                 }
                 update.progress(
                     self.settings.data,
-                    "stopping",
-                    "正在停止服务",
+                    "unloading_models" if applying else "stopping",
+                    "正在卸载使用中的模型" if applying else "正在停止服务",
                     started_at=time.time(),
                     **{"from": previous, "to": expected},
                 )
                 update.write(self.settings.data / "control.json", request)
+                if applying:
+                    self.pending_update = request
             self.stopping = True
             self.shutdown_at = time.time()
             self.reason = reason or action
