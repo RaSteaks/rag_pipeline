@@ -1,8 +1,9 @@
 import pytest
 from test_index import Model
 
+from rag import graph
 from rag.config import Problem
-from rag.graph import alike, place
+from rag.graph import alike, attachments, place
 
 WORDS = ("camera", "display", "audio")
 
@@ -134,6 +135,44 @@ def test_unrelated_and_few_documents_have_no_links():
     assert alike([np.ones(3), np.ones(3)]) == []
     assert alike([np.ones(3)] * 5) == []
     assert alike(list(np.eye(6))) == []
+
+
+def test_graph_duplicate_vectors_tie_by_document_order_without_self_links():
+    vectors = [[1.0, 0.0]] * 5 + [[0.0, 1.0]]
+    assert [(i, j) for i, j, _ in alike(vectors)] == [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+
+
+def test_graph_attachment_order_respects_fixed_slots_and_disconnected_roots():
+    import numpy as np
+
+    # Nodes 3 and 4 are fixed. The first one wins a tie, then a stronger
+    # connection to the new node takes precedence over either fixed node.
+    matrix = np.array([[0, 1, 0], [1, 0, 0], [0.9, 0.1, 0], [0.4, 0, 0.9], [0.4, 0, -0.9]], "f")
+    assert attachments(matrix, 3) == [(1, 3), (2, 1), (0, -1)]
+    # The whole folder may exceed the home page's 2,000-node display limit.
+    large = np.zeros((2001, 2), "f")
+    large[0] = large[-1] = [1, 0]
+    order = attachments(large, 2000)
+    assert order[0] == (0, 2000)
+    assert order[1:] == [(i, -1) for i in range(1, 2000)]
+
+
+@pytest.mark.parametrize(("size", "pending", "width"), [(24, 24, 255), (114, 45, 384)])
+def test_duplicate_anchors_do_not_depend_on_matrix_budget(monkeypatch, size, pending, width):
+    import numpy as np
+
+    vectors = graph.centered(np.random.default_rng(0).normal(size=(size, width)))
+    vectors[1::4] = vectors[0]
+    full = attachments(vectors, pending)
+    monkeypatch.setattr(graph, "MAX_LAYOUT_SCORES", 0)
+    streamed = attachments(vectors, pending)
+    assert full == streamed
+    # Each copy still occupies a slot. Prefer an existing identical vector
+    # when available, otherwise attach copies to the first new document.
+    if pending == size:
+        assert full[:3] == [(0, -1), (1, 0), (5, 0)]
+    else:
+        assert full[:3] == [(0, 45), (1, 45), (5, 45)]
 
 
 def test_graph_api_ring_and_folders(admin, books):

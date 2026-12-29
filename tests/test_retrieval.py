@@ -16,6 +16,7 @@ from rag.jobs import Progress
 from rag.llama import Client
 from rag.models import external
 from rag.queries import identifiers
+from rag.ranking import shortlist
 from rag.retrieval import search
 from rag.service import Service
 
@@ -299,6 +300,28 @@ def test_context_restores_parent_and_neighbours_with_citations(books, service, j
     assert "manual / Root / Setup" in ctx["context"]
 
 
+def test_excluded_hit_cannot_leave_its_neighbors_or_parent_in_the_packet(books, service, job):
+    for name in ("first", "other"):
+        (books / f"{name}.md").write_text(
+            f"# {name} root\n\n## Details\n\n{name} intro\n\n- needle {name} "
+            + "x" * 120
+            + f"\n\n{name} tail"
+        )
+    service.watch.scan(job)
+    packet = build_context(service, ContextRequest(query="needle", top_k=2, max_tokens=240))
+    assert packet["budget"]["truncated"]
+    evidence = packet["evidence"]
+    assert len({item["doc_id"] for item in evidence}) == 1
+    assert [s["kind"] for item in evidence for s in item["sources"]] == [
+        "neighbor",
+        "hit",
+        "neighbor",
+        "parent",
+    ]
+    hit = evidence[0]["sources"][1]["chunk_id"]
+    assert all(s["via"] == hit for item in evidence for s in item["sources"] if s["kind"] != "hit")
+
+
 def test_context_budget_and_abstention(admin, books):
     (books / "manual.txt").write_text("测试材料" * 30 + "复位" + "内容" * 80, encoding="utf8")
     admin.post("/sync").raise_for_status()
@@ -313,6 +336,9 @@ def test_context_budget_and_abstention(admin, books):
     assert not empty["answerable"] and not empty["evidence"] and empty["status"] == "insufficient"
     assert admin.post(endpoint, json={"query": "复位", "max_tokens": -1}).status_code == 422
     assert admin.post(endpoint, json={"query": "复位", "folder_id": ""}).json()["evidence"] == []
+    tiny = admin.post(endpoint, json={"query": "复位", "window_tokens": 9}).json()
+    assert tiny["budget"]["truncated"] and tiny["budget"]["used"] == 0
+    assert tiny["evidence"] == [] and tiny["status"] == "insufficient"
 
 
 def test_context_cross_document_relation_scope_and_version(service, books, job, tmp_path):
@@ -422,6 +448,7 @@ def test_alias_settings_diagnostics_and_privacy(admin, books):
     assert legacy["results"][0]["chunk_id"] == result["items"][0]["chunk_id"]
     assert legacy["diagnostics"]["ranking"][0]["ranks"]
     stats = admin.get("/api/v1/manager/retrieval").json()
+    assert stats["compute_backend"] in {"c", "python"}
     assert stats["window"] == 2 and stats["candidate_ids"]["hits"] >= 1
     assert stats["counts"]["keyword"] == 2
     assert stats["stages_ms"]["total"]["p95"] >= stats["stages_ms"]["total"]["p50"]
@@ -469,6 +496,16 @@ def test_comparison_keeps_both_operands_when_only_aliases_are_indexed(books, ser
     result = build_context(service, ContextRequest(query="H.264 vs H.265", top_k=2))
     assert result["answerable"]
     assert "AVC" in result["context"] and "HEVC" in result["context"]
+
+
+def test_capped_witness_does_not_consume_a_comparison_slot():
+    rows = {
+        "left": {"doc_id": "manual", "facets": 1},
+        "capped": {"doc_id": "manual", "facets": 2},
+        "duplicate": {"doc_id": "other", "facets": 1},
+        "right": {"doc_id": "guide", "facets": 2},
+    }
+    assert shortlist(list(rows), rows, limit=2, per_doc=1) == ["left", "right"]
 
 
 def test_filtered_query_preserves_ownership_across_groups(service):

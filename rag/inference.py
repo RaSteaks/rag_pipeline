@@ -11,6 +11,7 @@ from weakref import WeakValueDictionary
 
 import psutil
 
+from . import native
 from .config import Problem
 
 
@@ -236,6 +237,7 @@ class Inference:
                         # Processes can exit while the supervisor replaces a model.
                         workers[role]["rss_bytes"] = None
         return {
+            "compute_backend": "c" if native.core else "python",
             "counts": counts,
             "window": len(samples),
             "queries_per_second": round(recent / max(1, min(60, now - self.started)), 2),

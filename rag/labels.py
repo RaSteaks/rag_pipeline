@@ -8,7 +8,7 @@ from .queries import terms
 def install(db):
     db.create_function("rag_words", 1, lambda text: " ".join(terms(text or "")))
     db.create_function("rag_file", 1, lambda path: " ".join(terms(Path(path or "").stem)))
-    # Only the publishing connection needs the Python tokenizer. Persistent
+    # Only the publishing connection needs the service tokenizer. Persistent
     # invalidations also work on the cleanup connection and older service builds.
     # Missing entries after an upgrade are filled from live metadata, not vectors.
     db.executescript("""

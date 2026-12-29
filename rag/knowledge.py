@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from . import entities, facts, provenance
+from . import entities, facts, native, provenance
 from .catalog import encode, uid
 from .config import Problem
 from .contracts import LibraryID, MemoryKind
@@ -326,7 +326,11 @@ def applicability(actual, target, configured, effective):
 
 
 def collect(row, profile, target):
-    claims = facts.extract(row["body"])
+    # An unaltered candidate can later be cited. Only reuse text extraction on
+    # this request's row, never the authority, effective dates or caller scope.
+    if "extracted_facts" not in row:
+        row["extracted_facts"] = facts.extract(row["body"])
+    claims = row["extracted_facts"]
     if not claims:
         return []
     # Resolve the same project and subject for both the check and the returned
@@ -354,6 +358,8 @@ def collect(row, profile, target):
 
 
 def resolve(entries, name):
+    if native.core:
+        return native.core.resolve(entries, name)
     options = [f for f in entries if f["property"] == name]
     usable = [f for f in options if f["scope"] == "applicable"]
     if not usable:
@@ -381,7 +387,42 @@ def resolve(entries, name):
     return ("supported" if best is not None else "unverified"), selected
 
 
-def verify(body, groups, evidence, source_map, requested, extra, limited):
+def prioritize(claims, requested, previous):
+    """Reserve evidence slots for the winning sources of distinct requested fields."""
+    decisions = {name: resolve(claims, name) for name in requested}
+    fields = {}
+    conflicts = []
+    for name, (status, selected) in decisions.items():
+        witnesses = {}
+        for fact in selected:
+            key = fact["chunk_id"]
+            fields.setdefault(key, set()).add(name)
+            if status == "conflicting":
+                witnesses.setdefault((fact["value"], fact["polarity"]), key)
+        # Even a top-1 request must retain witnesses to competing values.
+        conflicts.extend(list(witnesses.values())[:4])
+
+    carried = set(previous)
+    eligible = {
+        f["chunk_id"]: (f["verified"], f["authority"])
+        for f in claims
+        if f["scope"] == "applicable" and f["chunk_id"] not in carried
+    }
+    ranked = sorted(eligible, key=eligible.get, reverse=True)
+    # A high-priority duplicate must not crowd out another field. Use the
+    # preceding authority and retrieval order to break ties in new coverage.
+    remaining = set(requested)
+    first = []
+    while remaining and ranked:
+        key = max(ranked, key=lambda k: len(remaining.intersection(fields.get(k, ()))))
+        if remaining.isdisjoint(fields.get(key, ())):
+            break
+        first.append(key)
+        remaining.difference_update(fields[key])
+    return decisions, list(dict.fromkeys(first + ranked)), conflicts
+
+
+def verify(body, groups, evidence, source_map, requested, comparisons, limited):
     target = scope_of(body)
     entries = []
     for group, item in zip(groups, evidence, strict=True):
@@ -392,10 +433,15 @@ def verify(body, groups, evidence, source_map, requested, extra, limited):
             if row.get("clipped") or row.get("condensed"):
                 continue
             entries.extend(f | {"citation": item["citation"]} for f in collect(row, profile, target))
+    expected = {}
+    if requested and re.search(r"是否|是不是|吗|对吗|\bis\b", body.query, re.IGNORECASE):
+        for fact in facts.extract(body.query):
+            if fact["value"] is not None:
+                expected.setdefault(fact["property"], set()).add(fact["value"])
     checks = []
     for name in requested:
         status, selected = resolve(entries, name)
-        all_status, all_selected = resolve(extra, name)
+        all_status, all_selected = comparisons.get(name, ("missing", []))
         if status == "missing" and all_status in ("out_of_scope", "outdated"):
             status = all_status
         elif all_status == "partial":
@@ -412,14 +458,8 @@ def verify(body, groups, evidence, source_map, requested, extra, limited):
         asserted = [v for v in selected if v["polarity"] == "asserted"]
         refs = sorted({f["citation"] for f in selected})
         value = asserted[0]["value"] if asserted and status == "supported" else None
-        if value is not None and re.search(r"是否|是不是|吗|对吗|\bis\b", body.query, re.IGNORECASE):
-            expected = {
-                f["value"]
-                for f in facts.extract(body.query)
-                if f["property"] == name and f["value"] is not None
-            }
-            if expected and value not in expected:
-                status, value = "contradicted", None
+        if value is not None and name in expected and value not in expected[name]:
+            status, value = "contradicted", None
         checks.append(
             {
                 "property": name,

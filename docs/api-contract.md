@@ -188,7 +188,7 @@ POST /api/v1/context
 
 - `previous_chunk_ids` 最多传入 128 个旧切片。去重后从本轮召回排除，再按本轮范围、版本和权限重读，与新结果合并。旧切片失效、不可见或版本不匹配时只计入 `unavailable_previous`。预算优先保留新命中，合并时优先沿用保留下来的旧证据顺序，每轮按当前结果统一编号。
 - `coverage` 只针对识别到的并列子问题，标记覆盖情况和当前引用编号。只是文本覆盖提示，不能用于保证事实成立。
-- `top_k` 限制初始命中数。按预算补充同章节左右各 `neighbors` 个切片、直接父章节的首个切片及一跳关联。相邻切片按原文顺序合并，最终证据数量可以与 `top_k` 不同。每个 `[编号]` 对应 `evidence[].citation`，通过 `sources` 找回具体切片、块和实际页码。
+- `top_k` 限制初始命中数。按预算补充同章节左右各 `neighbors` 个切片、直接父章节的首个切片及一跳关联。距离相同的邻段优先跟随排名靠前的命中。补充材料的 `via` 指向带出它的命中切片，预算未保留该命中时不单独引入其补充材料。相邻切片按原文顺序合并，最终证据数量可以与 `top_k` 不同。每个 `[编号]` 对应 `evidence[].citation`，通过 `sources` 找回具体切片、块和实际页码。
 - `follow_links` 控制知识库内 Markdown 链接及明确实体关系的一跳扩展。关系从证据文字中的型号、缩写、术语及“支持”“采用”等直接描述提取。只读当前可见目录，不访问外部网址。设置 `folder_id` 时，关联材料也必须位于该文件夹内。读取期间索引切换或命中文档失效可返回 409，调用方可以重新检索。
 - 预算只覆盖带编号的 `context`。Agent 的 `budget.limit` 取请求值与令牌 `context_bytes` 的较小值。每个 UTF-8 字节按一单位保守估算，`budget.used` 为实际字节数。预算不足时优先省略补充内容，首个命中过长时保留匹配附近的完整 Unicode 字符并标记 `clipped`。下游仍需按实际模型计入提示、输出预留和其他字段。
 - `answerable` 表示已返回材料是否通过规则检查。没有可核实的内容时返回 `insufficient`，缺少必要实体、子问题信息或正文被截短时返回 `partial`。调用方应核对引用，在证据不足时继续检索或说明缺口。该接口不调用生成模型，也不保证事实成立。
@@ -299,7 +299,7 @@ Entry = DocSummary + {kind:"document"} | Book + {kind:"book", matches:[{doc_id,t
 
 ### 概览
 ```
-GET /retrieval -> {counts,window,queries_per_second,stages_ms,query_vectors,candidate_ids,
+GET /retrieval -> {compute_backend:"c"|"python",counts,window,queries_per_second,stages_ms,query_vectors,candidate_ids,
                    rerank_scores,workers,process:{rss_bytes,cpu_percent}}
 GET /overview -> {
   service:{version,commit|null,branch|null,started_at,supervised,platform},
@@ -312,7 +312,7 @@ ModelState = {state:"not_selected"|"loading"|"ready"|"failed"|"stopped"|"disable
               model_id|null,name|null,runtime:"managed"|"external",error|null,profile:Profile|null}
 ```
 - 最近一次检查发现旧版索引时，`alerts` 里有一条 `{level:"info",code:"legacy_index",message:"发现 N 处旧版索引文件，新版不再使用。",section:"indexes"}`。概览只读取缓存。
-- `/retrieval` 限管理员。统计自进程启动以来的检索、重排、向量生成和复用次数。最近 512 次检索按实际执行阶段给出毫秒 P50、P95、P99。缓存提供 `hits`、`misses` 和 `entries`，模型提供并发上限、运行和排队数量及可读取的本地进程 RSS。没有记录查询原文，搜索历史仍由 `/history` 管理。
+- `/retrieval` 限管理员。`compute_backend` 表示当前进程加载的计算核心。接口统计自进程启动以来的检索、重排、向量生成和复用次数。最近 512 次检索按实际执行阶段给出毫秒 P50、P95、P99。缓存提供 `hits`、`misses` 和 `entries`，模型提供并发上限、运行和排队数量及可读取的本地进程 RSS。没有记录查询原文，搜索历史仍由 `/history` 管理。
 
 ### 模型
 ```

@@ -4,6 +4,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from . import native
+
 # ASCII boundaries keep 版本7.2.5 usable without matching 7.2.5 inside 7.2.50.
 IDENTIFIER = re.compile(
     r"(?<![a-z0-9_.])(?:[a-z0-9]+(?:(?:[._-]|->)[a-z0-9]+)+|[a-z]+[0-9][a-z0-9]*)"
@@ -43,36 +45,52 @@ def normalize(text):
 
 
 def identifiers(text):
-    return set(IDENTIFIER.findall(normalize(text)))
+    return normalized_identifiers(normalize(text))
+
+
+def normalized_identifiers(text):
+    if native.core:
+        return native.core.identifiers(text)
+    return set(IDENTIFIER.findall(text))
 
 
 def terms(text):
     # FTS5 would otherwise treat a continuous Chinese sentence as one term.
     text = normalize(text)
+    if native.core:
+        return native.core.terms(text)
     words = WORDS.findall(text)
     return words + sorted(set(IDENTIFIER.findall(text)).difference(words))
 
 
 def units(text):
     """Use ordered Han pairs for coverage and novelty, not isolated common characters."""
-    text = normalize(text)
+    return normalized_units(normalize(text))
+
+
+def normalized_units(text, wanted=None):
+    """Optionally keep just the query concepts, without normalizing a candidate again."""
+    if native.core:
+        if wanted is None:
+            return native.core.units(text, COMMON)
+        return native.core.units(text, COMMON, wanted)
     result = {w for w in WORDS.findall(text) if not HAN.fullmatch(w) and w not in COMMON}
     for run in HAN.findall(text):
         result.update(run[i : i + 2] for i in range(len(run) - 1) if run[i : i + 2] not in COMMON)
-    return result
+    return result if wanted is None else result & wanted
 
 
 def clean(text):
     return " ".join(FILLER.sub(" ", normalize(text)).strip(" ?？,，。!！").split())
 
 
-def contains(text, name):
+def contains(text, name, found=None):
     if not name:
         return False
     if HAN.search(name):
         return name in text
     if IDENTIFIER.fullmatch(name):
-        return name in identifiers(text)
+        return name in (found if found is not None else normalized_identifiers(text))
     return bool(re.search(r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])", text))
 
 
@@ -87,14 +105,15 @@ class Plan:
     phrases: tuple[str, ...]
     concepts: frozenset[str]
 
-    def matches(self, text):
-        """Return the literal groups present, treating known aliases as alternatives."""
-        found = identifiers(text)
+    def matches(self, text, found=None):
+        """Return the literal groups in normalized text, treating aliases as alternatives."""
+        if not self.literals and not self.aliases:
+            return set()
+        if found is None:
+            found = normalized_identifiers(text)
         result = set(self.literals.intersection(found))
         for group in self.aliases:
-            if any(
-                name in found if IDENTIFIER.fullmatch(name) else contains(text, name) for name in group
-            ):
+            if any(contains(text, name, found) for name in group):
                 result.add(group[0])
         return result
 
@@ -103,6 +122,7 @@ def plan_query(query, options):
     # The legacy endpoint accepts much longer inputs. Bound optional expansions
     # independently of the original query, which still reaches both retrievers.
     text = normalize(query[:1024]).strip()
+    found = normalized_identifiers(text)
     if COMPARE.search(text):
         intent = "compare"
         subject = re.sub(r"^(?:what is the )?(?:the )?difference between\s+", "", text)
@@ -113,7 +133,7 @@ def plan_query(query, options):
         # Require a meaningful term on both sides to avoid splitting single words.
         if not any(part.strip() for part in pieces[1:]):
             fields = re.split(r"(?<!饱)和|与|、|\band\b", text, maxsplit=3)
-            if len(fields) > 1 and all(units(clean(part)) for part in fields):
+            if len(fields) > 1 and all(normalized_units(clean(part)) for part in fields):
                 pieces = [field.replace("分别", "") for field in fields]
         if re.search(r"故障|报错|错误|失败|无法|异常|\b(?:error|fail\w*|troubleshoot)\b", text):
             intent = "troubleshoot"
@@ -121,7 +141,7 @@ def plan_query(query, options):
             intent = "procedure"
         elif re.search(r"手册|文档|章节|目录|文件名|\b(?:chapter|manual)\b", text):
             intent = "navigate"
-        elif identifiers(text) or re.search(r"参数|多少|型号|版本|帧率|规格", text):
+        elif found or re.search(r"参数|多少|型号|版本|帧率|规格", text):
             intent = "fact"
         else:
             intent = "concept"
@@ -130,10 +150,10 @@ def plan_query(query, options):
         parts = ()
     variants = list(parts)
     groups = []
-    literals = identifiers(text)
+    literals = found.copy()
     for key, values in (DEFAULT_ALIASES | options.aliases).items():
         group = tuple(dict.fromkeys(normalize(v).strip() for v in (key, *values)))
-        matched = next((name for name in group if contains(text, name)), None)
+        matched = next((name for name in group if contains(text, name, found)), None)
         if not matched:
             continue
         groups.append(group)
@@ -142,7 +162,8 @@ def plan_query(query, options):
         if len(groups) == 6:
             break
     phrases = []
-    for run in HAN.findall(clean(text)):
+    cleaned = clean(text)
+    for run in HAN.findall(cleaned):
         if 2 <= len(run) <= 32:
             phrases.append(run)
     variants = [v for v in dict.fromkeys(variants) if v and v != text and len(v) <= 1024]
@@ -154,5 +175,5 @@ def plan_query(query, options):
         tuple(groups),
         frozenset(literals),
         tuple(dict.fromkeys(phrases))[:12],
-        frozenset(units(clean(text))),
+        frozenset(normalized_units(cleaned)),
     )

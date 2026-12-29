@@ -7,7 +7,7 @@ from itertools import zip_longest
 
 from . import facts, knowledge
 from .config import Problem
-from .queries import clean, normalize, units
+from .queries import clean, normalize, normalized_units, units
 from .retrieval import retrieve
 
 COUNTER = re.compile(
@@ -112,20 +112,24 @@ def expand(service, body, scope, hits):
 
 def coverage(matrix, evidence):
     result = []
+    terms = {}
     for query in matrix:
         cites = []
-        words = units(clean(query["question"]))
+        keys = set(query["keys"])
+        words = normalized_units(clean(query["question"]))
         for item in evidence:
-            if not set(item["chunk_ids"]).intersection(query["keys"]):
+            if keys.isdisjoint(item["chunk_ids"]):
                 continue
+            number = item["citation"]
             if query["counter"]:
                 if not COUNTER.search(item["content"]):
                     continue
-            elif words and len(
-                words & units(normalize(item["content"] + " " + " ".join(item["path"])))
-            ) * 2 < len(words):
-                continue
-            cites.append(item["citation"])
+            elif words:
+                if number not in terms:
+                    terms[number] = units(item["content"] + " " + " ".join(item["path"]))
+                if len(words & terms[number]) * 2 < len(words):
+                    continue
+            cites.append(number)
         status = "covered" if cites else "missing"
         if query["skipped"]:
             status = "skipped"

@@ -2,6 +2,7 @@
 
 import re
 
+from . import native
 from .config import Problem
 
 VERSION = 5
@@ -22,6 +23,19 @@ def limits(embedding, reranker, target=None):
         "recommended_tokens": recommended,
         "limited_by": owner,
     }
+
+
+def preferred_cut(text, pos, end, table, linewise):
+    if native.core:
+        return native.core.cut(text, pos, end, table, linewise)
+    pattern = r"\n" if table or linewise else r"[。！？!?\n]|\.\s|<br>"
+    window = text[pos : pos + end]
+    cut = max((m.end() for m in re.finditer(pattern, window)), default=0)
+    if cut and (table or cut >= end // 3):
+        return cut
+    # Without a sentence boundary, avoid breaking inside a word where possible.
+    space = max((m.end() for m in re.finditer(r"\s", window)), default=0)
+    return space if space >= end // 2 else 0
 
 
 def pieces(text, prefix, count, limit, table=False, suffix="", linewise=False):
@@ -47,19 +61,9 @@ def pieces(text, prefix, count, limit, table=False, suffix="", linewise=False):
         if not end:
             raise Problem("一个字符与标题已超过切片上限，请增大目标长度。")
         if pos + end < len(text):
-            pattern = r"\n" if table or linewise else r"[。！？!?\n]|\.\s|<br>"
-            cuts = [
-                m.end()
-                for m in re.finditer(pattern, text[pos : pos + end])
-                if m.end() >= end // 3 or table
-            ]
-            if not cuts:
-                # No sentence ends here. Do not break inside a word if that can be avoided.
-                cuts = [
-                    m.end() for m in re.finditer(r"\s", text[pos : pos + end]) if m.end() >= end // 2
-                ]
-            if cuts and count(prefix + repeat + text[pos : pos + cuts[-1]] + suffix) <= limit:
-                end = cuts[-1]
+            cut = preferred_cut(text, pos, end, table, linewise)
+            if cut and cut < end and count(prefix + repeat + text[pos : pos + cut] + suffix) <= limit:
+                end = cut
         yield repeat + text[pos : pos + end]
         pos += end
 

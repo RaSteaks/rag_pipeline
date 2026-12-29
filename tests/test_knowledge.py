@@ -86,6 +86,45 @@ def test_grouped_numbers_preserve_value_and_original_quote(admin, books):
     assert all(f["quote"] == text for f in result["facts"])
 
 
+def test_first_fact_slot_uses_the_binding_source_even_when_a_memory_ranks_higher(admin, books):
+    docs = ingest(
+        admin, books, {"memory.txt": "音频采样率 96 kHz。", "spec.txt": "音频采样率 48 kHz。"}
+    )
+    approve(admin, docs["memory"], authority=100, source_type="memory", memory_kind="procedure")
+    approve(admin, docs["spec"], authority=30)
+    body = {"query": "音频采样率", "purpose": "configure", "top_k": 1}
+    packet = admin.post(CTX, json=body).json()
+    assert [e["doc_title"] for e in packet["evidence"]] == ["spec"]
+    assert packet["checks"][0]["value"] == 48000
+    assert packet["decision"]["can_prefill"]
+    memory = admin.post(CTX, json=body | {"doc_ids": [docs["memory"]["doc_id"]]}).json()
+    assert memory["checks"][0]["status"] == "unverified"
+    assert not memory["decision"]["can_prefill"]
+
+
+def test_duplicate_sources_leave_room_for_other_requested_fields(admin, books):
+    docs = ingest(
+        admin,
+        books,
+        {
+            "one.txt": "音频采样率 48 kHz。",
+            "two.txt": "音频采样率 48000 Hz。",
+            "video.txt": "视频编码 HEVC。",
+        },
+    )
+    for name, doc in docs.items():
+        approve(admin, doc, authority=40 if name == "video" else 90)
+    packet = admin.post(
+        CTX, json={"query": "音频采样率和视频编码", "purpose": "configure", "top_k": 2}
+    ).json()
+    assert len(packet["evidence"]) == 2
+    assert {check["property"]: check["value"] for check in packet["checks"]} == {
+        "audio_sample_rate": 48000,
+        "video_codec": "h.265",
+    }
+    assert packet["decision"]["next"] == "prefill"
+
+
 def test_fact_limit_cannot_hide_a_conflict_or_enable_prefill(admin, books):
     docs = ingest(
         admin,
@@ -425,9 +464,18 @@ def test_old_index_backfill_is_idempotent_and_needs_no_vector_rebuild(admin, boo
     assert admin.get(BASE + "/sources").json()["pending_chunks"] == 0
 
 
-def test_precedence_units_and_actual_token_window(admin, books, monkeypatch, tmp_path):
+def word_tokenizer(tmp_path, monkeypatch):
     from tokenizers import Tokenizer, models, pre_tokenizers
 
+    model = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    model.pre_tokenizer = pre_tokenizers.Whitespace()
+    path = str(tmp_path / "tokens.json")
+    model.save(path)
+    monkeypatch.setenv("RAG_TOKENIZER_PATH", path)
+    return model.compile() if hasattr(model, "compile") else model
+
+
+def test_precedence_units_and_actual_token_window(admin, books, monkeypatch, tmp_path):
     docs = ingest(
         admin,
         books,
@@ -443,15 +491,23 @@ def test_precedence_units_and_actual_token_window(admin, books, monkeypatch, tmp
     response = admin.post(CTX, json=body).json()
     assert response["decision"]["next"] == "prefill"
     assert response["checks"][0]["value"] == 48000
-    model = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
-    model.pre_tokenizer = pre_tokenizers.Whitespace()
-    path = str(tmp_path / "tokens.json")
-    model.save(path)
-    monkeypatch.setenv("RAG_TOKENIZER_PATH", path)
+    encoder = word_tokenizer(tmp_path, monkeypatch)
     response = admin.post(CTX, json=body | {"window_tokens": 40, "reserved_tokens": 14}).json()
-    encoder = model.compile() if hasattr(model, "compile") else model
     assert response["budget"]["tokens_used"] == len(encoder.encode(response["context"]).ids) <= 26
     assert response["budget"]["truncated"] and not response["decision"]["can_prefill"]
+
+
+def test_token_window_preserves_new_hits_before_carried_citations(admin, books, monkeypatch, tmp_path):
+    ingest(admin, books, {"old.txt": "previous sample here", "new.txt": "needle chosen now"})
+    previous = admin.post(CTX, json={"query": "previous"}).json()["evidence"][0]["chunk_ids"]
+    word_tokenizer(tmp_path, monkeypatch)
+    body = {"query": "needle", "previous_chunk_ids": previous}
+    both = admin.post(CTX, json=body | {"window_tokens": 64}).json()
+    assert [item["doc_title"] for item in both["evidence"]] == ["old", "new"]
+    limited = admin.post(CTX, json=body | {"window_tokens": 9}).json()
+    assert limited["budget"]["truncated"] and limited["budget"]["tokens_used"] <= 9
+    assert [item["doc_title"] for item in limited["evidence"]] == ["new"]
+    assert limited["context"].startswith("[1] ") and limited["evidence"][0]["citation"] == 1
 
 
 def test_unapproved_and_unrelated_fields_are_never_auto_applied(admin, books):

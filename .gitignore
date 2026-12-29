@@ -43,3 +43,5 @@ config.yaml.bak*
 
 # Python package build output
 /build/
+/_rag_native_*.so
+/_rag_native_*.pyd

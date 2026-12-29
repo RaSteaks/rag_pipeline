@@ -7,11 +7,22 @@ from collections import defaultdict
 from pathlib import Path
 from urllib.parse import quote
 
-from . import audit, entities, facts, insights, knowledge, markdown_links, media, research, workspaces
+from . import (
+    audit,
+    entities,
+    facts,
+    insights,
+    knowledge,
+    markdown_links,
+    media,
+    native,
+    research,
+    workspaces,
+)
 from .access import FULL_READER
 from .book_views import reference
 from .config import Problem
-from .queries import clean, contains, identifiers, normalize, units
+from .queries import clean, contains, identifiers, normalize, normalized_units
 from .recall import (
     SearchScope,
     candidates,
@@ -33,29 +44,34 @@ def surroundings(db, hits, scope, seeds, radius, parents):
     if not seeds or not (radius or parents):
         return []
     ids = [r["chunk_id"] for r in seeds]
-    marks = ",".join("?" * len(ids))
-    related = {}
+    related = []
     if radius:
         rows = db.rows(
-            f"""SELECT b.chunk_id,abs(a.position-b.position) distance FROM chunks a
+            """SELECT a.chunk_id via,b.chunk_id,abs(a.position-b.position) distance
+                FROM json_each(?) seed JOIN chunks a ON a.chunk_id=seed.value
                 JOIN chunks b ON b.version=a.version AND b.doc_id=a.doc_id AND b.section_id=a.section_id
                 AND b.position BETWEEN a.position-? AND a.position+?
-                WHERE a.chunk_id IN ({marks}) AND b.position<>a.position ORDER BY distance,b.position""",
-            [radius, radius, *ids],
+                WHERE b.position<>a.position ORDER BY distance,seed.key,b.position""",
+            [json.dumps(ids), radius, radius],
         )
-        related.update((r["chunk_id"], "neighbor") for r in rows)
+        related.extend((r["chunk_id"], "neighbor", r["via"]) for r in rows)
     if parents:
         keys = list(dict.fromkeys(r["parent_id"] for r in seeds if r["parent_id"]))
         if keys:
             marks = ",".join("?" * len(keys))
             rows = db.rows(
-                f"""SELECT (SELECT chunk_id FROM chunks WHERE section_id=s.section_id AND version=?
+                f"""SELECT s.section_id,(SELECT chunk_id FROM chunks WHERE section_id=s.section_id AND version=?
                        ORDER BY position LIMIT 1) chunk_id FROM sections s WHERE s.section_id IN ({marks})""",
                 [hits.version, *keys],
             )
-            related.update((r["chunk_id"], "parent") for r in rows if r["chunk_id"])
-    rows = visible(db, hits, scope, related)
-    return [rows[k] | {"kind": kind} for k, kind in related.items() if k in rows]
+            parents_by_id = {r["section_id"]: r["chunk_id"] for r in rows if r["chunk_id"]}
+            for seed in seeds:
+                if key := parents_by_id.get(seed["parent_id"]):
+                    related.append((key, "parent", seed["chunk_id"]))
+    # A neighbor may belong to several hits. Keep all anchors until pack()
+    # knows which ones survived the byte budget, then cite the first survivor.
+    rows = visible(db, hits, scope, [key for key, _, _ in related])
+    return [rows[k] | {"kind": kind, "via": via} for k, kind, via in related if k in rows]
 
 
 def linked_chunks(db, hits, scope, row):
@@ -164,17 +180,20 @@ def pack(plan, rows, budget):
             continue
         # Each item reserves "[NNN] " and two newlines. Merging neighbours
         # below can only reduce this cost. The caller's tokenizer is unknown.
-        size = len(body.encode())
+        raw = body.encode()
+        size = len(raw)
         if size + 8 > remaining:
             truncated = True
             if chosen:
                 continue
             # With a tiny budget keep the matching region, never broken UTF-8.
             hit = highlighter(plan.query).search(body)
-            raw = body.encode()
             offset = len(body[: hit.start()].encode()) if hit else 0
             start = max(0, min(offset - (budget - 8) // 4, len(raw) - (budget - 8)))
             body = raw[start : start + budget - 8].decode("utf8", "ignore")
+            if not body.strip():
+                # A tiny window may not fit even one complete Unicode scalar.
+                continue
             row = row | {"clipped": True}
             size = len(body.encode())
         seen.add(signature)
@@ -257,52 +276,52 @@ def render_context(evidence, budget):
 
 def sufficiency(plan, evidence):
     """Conservative coverage check over what actually fits, not unreturned candidates."""
-    excerpts = [
-        normalize(
-            "\n".join(
-                filter(
-                    None,
-                    (
-                        item["doc_title"],
-                        Path(item["file_name"]).stem,
-                        (item["book"] or {}).get("title"),
-                        " / ".join(item["path"]),
-                        item["content"],
-                    ),
-                )
-            )
+    excerpts = []
+    present, matched = set(), set()
+    for item in evidence:
+        titles = (
+            item["doc_title"],
+            Path(item["file_name"]).stem,
+            (item["book"] or {}).get("title"),
+            " / ".join(item["path"]),
+            item["content"],
         )
-        for item in evidence
-    ]
-    text = "\n".join(excerpts)
-    present = units(text)
+        text = normalize("\n".join(filter(None, titles)))
+        terms = normalized_units(text)
+        matches = plan.matches(text)
+        present.update(terms)
+        matched.update(matches)
+        excerpts.append((item["citation"], text, terms, matches))
+
     required = plan.literals | {g[0] for g in plan.aliases}
-    missing = sorted(required - plan.matches(text))
+    missing = sorted(required - matched)
+    # Strip the longest names first so a model prefix cannot leave a spurious
+    # suffix in the detail terms (for example X-T5 and X-T50).
+    names = plan.literals | {name for group in plan.aliases for name in group}
+    ordered = sorted(names, key=lambda name: (-len(name), name))
+
+    def details_in(text):
+        for name in ordered:
+            text = text.replace(name, " ")
+        return normalized_units(re.sub("版本|型号|手册|文档|分别|查询|请问", " ", text))
+
     coverage = []
     for part in plan.parts:
         # An unrelated subquestion must not borrow the other part's coverage.
         needed = plan.matches(part)
-        detail = part
-        for name in (*plan.literals, *(v for g in plan.aliases for v in g)):
-            detail = detail.replace(name, " ")
-        words = units(re.sub("版本|型号|手册|文档|分别|查询|请问", " ", detail))
+        words = details_in(part)
         citations = []
-        for item, excerpt in zip(evidence, excerpts, strict=True):
-            if not needed <= plan.matches(excerpt):
+        for number, text, terms, matches in excerpts:
+            if not needed <= matches or len(words & terms) * 2 < len(words):
                 continue
-            if words and len(words & units(excerpt)) * 2 < len(words):
-                continue
-            if needed or words or part in excerpt:
-                citations.append(item["citation"])
+            if needed or words or part in text:
+                citations.append(number)
         coverage.append({"part": part, "covered": bool(citations), "citations": citations})
         if not citations:
             missing.append(part)
     if not evidence:
         return "insufficient", ["没有找到能够核实问题的证据。"], coverage
-    question = clean(plan.query)
-    for name in (*plan.literals, *(v for g in plan.aliases for v in g)):
-        question = question.replace(name, " ")
-    details = units(re.sub("版本|型号|手册|文档|分别|查询|请问", " ", question))
+    details = details_in(clean(plan.query))
     if details and len(details & present) / len(details) < 0.5:
         missing.append("证据未覆盖足够的问题细节。")
     if not required and not (plan.concepts & present):
@@ -334,14 +353,14 @@ def select_evidence(db, body, scope, hits, followup, previous, requested, dictio
         keys = supplement
     candidate_keys = list(dict.fromkeys([*keys, *supplement]))
     found = visible(db, hits, scope, candidate_keys)
-    comparisons = []
+    comparisons = {}
     if strategy in ("media", "memory"):
         if not keys and re.search(r"列出|展示|全部|最近|历史经验|长期记忆", body.query):
             keys = supplement[: body.top_k]
     elif lookup == "facts":
         docs = knowledge.profiles(db, {r["doc_id"] for r in found.values()}, body.as_of)
         target = knowledge.scope_of(body)
-        relevant = []
+        claims = []
         for key in candidate_keys:
             row = found.get(key)
             if not row or not compatible(plan, row):
@@ -351,32 +370,16 @@ def select_evidence(db, body, scope, hits, followup, previous, requested, dictio
                 and not plan.matches(normalize(row["text"] + " " + row["doc_title"])) & plan.literals
             ):
                 continue
-            profile = docs[row["doc_id"]]
-            claims = [f for f in knowledge.collect(row, profile, target) if f["property"] in requested]
-            comparisons.extend(claims)
-            if key not in previous and any(f["scope"] == "applicable" for f in claims):
-                relevant.append(key)
+            claims.extend(
+                f
+                for f in knowledge.collect(row, docs[row["doc_id"]], target)
+                if f["property"] in requested
+            )
         # The first page of semantic hits can miss a higher authority or a
         # contradicting value. Compare the structured channel before packing.
-        relevant.sort(
-            key=lambda k: (
-                docs[found[k]["doc_id"]]["effective"] == "approved",
-                docs[found[k]["doc_id"]]["authority"],
-            ),
-            reverse=True,
-        )
+        comparisons, relevant, conflicts = knowledge.prioritize(claims, requested, previous)
         keys = list(dict.fromkeys(followup + relevant + keys))[: body.top_k + len(followup)]
-        # A top-1 request must not disguise disagreement. Keep a witness for
-        # each distinct competing value, still subject to the same byte budget.
-        for name in requested:
-            status, conflicting = knowledge.resolve(comparisons, name)
-            if status == "conflicting":
-                witnesses = {}
-                for fact in conflicting:
-                    witnesses.setdefault((fact["value"], fact["polarity"]), fact["chunk_id"])
-                keys.extend(
-                    k for k in list(witnesses.values())[:4] if k not in keys and k not in previous
-                )
+        keys.extend(k for k in conflicts if k not in keys and k not in previous)
     seeds = [found[k] | {"kind": "hit"} for k in keys if k in found and compatible(plan, found[k])]
     return seeds, comparisons, limited, analysis
 
@@ -421,33 +424,33 @@ def decision_for(
     if missing:
         status = "partial" if evidence else "insufficient"
     counter = any(row["status"] == "counterevidence" for row in matrix)
+    verified = bool(checks) and all(c["verified"] for c in checks)
+    incomplete = truncated or condensed or degraded
+    if native.core:
+        decision = native.core.decision(body.purpose, strategy, verified, missing, counter, incomplete)
+    else:
+        decision = _decision(body.purpose, strategy, verified, missing, counter, incomplete)
+    return status, list(dict.fromkeys(missing)), condensed, decision
+
+
+def _decision(purpose, strategy, verified, missing, counter, incomplete):
     can_fill = (
-        bool(checks)
-        and all(c["verified"] for c in checks)
-        and not truncated
-        and not missing
-        and not condensed
-        and not counter
+        verified
+        and not (missing or counter or incomplete)
         and strategy in ("facts", "keyword", "hybrid")
-        and not degraded
     )
     next_step = "answer"
     if strategy == "live":
         next_step = "live_tool"
     elif strategy == "skip":
         next_step = "use_input"
-    elif missing or counter or (body.purpose != "answer" and not can_fill):
+    elif missing or counter or (purpose != "answer" and not can_fill):
         next_step = "review"
-    elif can_fill and body.purpose == "execute":
+    elif can_fill and purpose == "execute":
         next_step = "verify_action"
-    elif can_fill and body.purpose == "configure":
+    elif can_fill and purpose == "configure":
         next_step = "prefill"
-    return (
-        status,
-        list(dict.fromkeys(missing)),
-        condensed,
-        {"can_prefill": can_fill, "requires_approval": body.purpose == "execute", "next": next_step},
-    )
+    return {"can_prefill": can_fill, "requires_approval": purpose == "execute", "next": next_step}
 
 
 def build_context(service, body, *, reader=FULL_READER, prefix="", call=None):
@@ -485,13 +488,9 @@ def build_context(service, body, *, reader=FULL_READER, prefix="", call=None):
     seeds, comparisons, limited, analysis = select_evidence(
         db, body, scope, hits, followup, previous, requested, dictionary
     )
-    expand_links = body.follow_links and strategy not in ("global", "graph", "memory", "media")
-    related = associations(db, hits, scope, seeds, dictionary) if expand_links else []
-    extra = (
-        surroundings(db, hits, scope, seeds, body.neighbors, body.include_parent)
-        if strategy not in ("global", "graph", "memory", "media")
-        else []
-    )
+    expand = body.context_mode != "brief" and strategy not in ("global", "graph", "memory", "media")
+    related = associations(db, hits, scope, seeds, dictionary) if expand and body.follow_links else []
+    extra = surroundings(db, hits, scope, seeds, body.neighbors, body.include_parent) if expand else []
     known = visible(db, hits, scope, previous)
     carried = [
         known[k] | {"kind": "previous"} for k in previous if k in known and compatible(plan, known[k])
@@ -506,10 +505,12 @@ def build_context(service, body, *, reader=FULL_READER, prefix="", call=None):
             or source_state[row["doc_id"]]["effective"] == "approved"
         ]
     if body.context_mode == "brief":
-        rows = research.compact(plan, [row for row in rows if row["kind"] in ("hit", "previous")])
+        rows = research.compact(plan, rows)
     groups, truncated = pack(plan, rows, budget) if budget >= 9 else ([], bool(rows))
+    # Display carried references first without letting them displace newer
+    # hits in the tokenizer's second, stricter budget pass.
+    priority = groups.copy() if previous and tokenizer else []
     if previous:
-        # Prefer new hits for budget, but keep surviving references in the caller's order.
         order = {key: i for i, key in enumerate(previous)}
         groups.sort(key=lambda group: min(order.get(row["chunk_id"], len(order)) for row in group))
     evidence = [citation(g, i, dictionary, prefix) for i, g in enumerate(groups, 1)]
@@ -520,8 +521,11 @@ def build_context(service, body, *, reader=FULL_READER, prefix="", call=None):
         while token_count > token_limit and evidence:
             # Drop entire citations, never a token range that could lose a negation.
             truncated = True
-            evidence.pop()
-            groups.pop()
+            drop = groups.index(priority.pop()) if priority else len(groups) - 1
+            evidence.pop(drop)
+            groups.pop(drop)
+            for i in range(drop, len(evidence)):
+                evidence[i]["citation"] = i + 1
             context = render_context(evidence, budget)
             token_count = len(tokenizer.encode(context, add_special_tokens=False).ids)
     media.evidence(db, evidence)

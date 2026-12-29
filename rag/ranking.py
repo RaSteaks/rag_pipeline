@@ -4,13 +4,23 @@ import time
 from collections import Counter, defaultdict
 from itertools import islice
 from pathlib import Path
+from typing import NamedTuple
 
+from . import native
 from .budgets import StopQuery
 from .chunking import pieces
 from .config import Problem
 from .inference import fingerprint
-from .queries import contains, normalize, units
+from .queries import contains, normalize, normalized_identifiers, normalized_units, units
 from .recall import elapsed
+
+
+class FusionFeatures(NamedTuple):
+    weight: float
+    matches: int
+    coverage: float
+    phrase: bool
+    semantic: bool
 
 
 def fuse(plan, channels, rows, k):
@@ -22,14 +32,18 @@ def fuse(plan, channels, rows, k):
         weights.update(phrase=2.2, bm25=1.3)
     elif plan.intent == "concept":
         weights["vector"] = 1.4
-    scores = defaultdict(float)
-    for name, ids in channels.items():
-        weight = weights.get(name, 0.9 / max(1, len(plan.variants)))
-        for rank, key in enumerate(ids, 1):
-            if key in rows:
-                scores[key] += weight * rows[key]["weight"] / (k + rank)
-    for key in scores:
-        row = rows[key]
+    expansion = 0.9 / max(1, len(plan.variants))
+    votes = [(weights.get(name, expansion), ids) for name, ids in channels.items()]
+    # The planner produces at most four parts. Compute alias membership once
+    # per query, then keep covered parts in a bit mask through both rank passes.
+    parts = [
+        (part, {g[0] for g in plan.aliases if any(contains(part, name) for name in g)})
+        for part in plan.parts
+    ]
+    short = len(plan.phrases) == 1 and len(plan.phrases[0]) <= 8
+    semantic = set(channels.get("vector", ())) if short else set()
+    features = {}
+    for key, row in rows.items():
         text = normalize(
             " ".join(
                 (
@@ -41,61 +55,77 @@ def fuse(plan, channels, rows, k):
                 )
             )
         )
-        row["matches"] = plan.matches(text) if plan.literals or plan.aliases else set()
-        row["coverage"] = len(plan.concepts.intersection(units(text))) / max(1, len(plan.concepts))
-        row["facets"] = {
-            i
-            for i, part in enumerate(plan.parts)
-            if contains(text, part)
-            or any(g[0] in row["matches"] and any(contains(part, v) for v in g) for g in plan.aliases)
-        }
+        found = normalized_identifiers(text) if plan.literals or plan.aliases else None
+        matches = plan.matches(text, found)
+        row["matches"] = matches
+        covered = normalized_units(text, plan.concepts)
+        row["coverage"] = len(covered) / max(1, len(plan.concepts))
+        row["facets"] = sum(
+            1 << i
+            for i, (part, aliases) in enumerate(parts)
+            if not aliases.isdisjoint(matches) or contains(text, part, found)
+        )
         row["full_phrase"] = any(p in text for p in plan.phrases)
-        scores[key] *= 1 + 0.4 * row["coverage"] + 0.6 * row["full_phrase"]
-        row["fusion"] = scores[key]
-    ranked = sorted(scores, key=lambda key: (len(rows[key]["matches"]), scores[key]), reverse=True)
-    # When a short Chinese term has a verbatim hit, incidental single characters
-    # (e.g. 行政管理 for 色彩管理) should not fill the rest of a lexical result page.
-    if (
-        len(plan.phrases) == 1
-        and len(plan.phrases[0]) <= 8
-        and any(rows[k]["full_phrase"] for k in ranked)
-    ):
-        semantic = set(channels.get("vector", ()))
+        features[key] = FusionFeatures(
+            row["weight"], len(matches), row["coverage"], row["full_phrase"], key in semantic
+        )
+    if native.core:
+        ranked, scores = native.core.fuse(votes, features, k, short)
+    else:
+        ranked, scores = _fuse(votes, features, k, short)
+    for key, score in scores.items():
+        rows[key]["fusion"] = score
+    return ranked, scores
+
+
+def _fuse(votes, features, k, short):
+    scores = defaultdict(float)
+    for weight, ids in votes:
+        for rank, key in enumerate(ids, 1):
+            if key in features:
+                scores[key] += weight * features[key].weight / (k + rank)
+    for key in scores:
+        item = features[key]
+        scores[key] *= 1 + 0.4 * item.coverage + 0.6 * item.phrase
+    ranked = sorted(scores, key=lambda key: (features[key].matches, scores[key]), reverse=True)
+    # A short verbatim Chinese hit should suppress incidental single characters.
+    if short and any(features[key].phrase for key in ranked):
         ranked = [
-            k
-            for k in ranked
-            if k in semantic
-            or rows[k]["matches"]
-            or rows[k]["coverage"] >= 0.5
-            or rows[k]["full_phrase"]
+            key
+            for key in ranked
+            if (item := features[key]).matches or item.coverage >= 0.5 or item.phrase or item.semantic
         ]
     return ranked, scores
 
 
 def shortlist(ranked, rows, limit, per_doc):
-    # Never truncate the fused pool before applying the document cap. Keep
-    # overflow as reranking alternatives if there are fewer distinct documents.
     counts = Counter()
     chosen, overflow = [], []
-    # A large number of passages about the first operand should not remove
-    # the only hit for the second operand before the reranker can see it.
-    covered = set()
-    first = []
+    # Only reserve a facet once its witness fits the document cap. Otherwise
+    # an overflowing manual can hide the only eligible hit for a second product.
+    covered = 0
+    first = set()
     for key in ranked:
-        if rows[key]["facets"] - covered:
-            first.append(key)
-            covered.update(rows[key]["facets"])
-    if first:
-        ranked = first + [key for key in ranked if key not in first]
+        row = rows[key]
+        if row["facets"] & ~covered and counts[row["doc_id"]] < per_doc:
+            first.add(key)
+            chosen.append(key)
+            covered |= row["facets"]
+            counts[row["doc_id"]] += 1
+            if len(chosen) == limit:
+                return chosen
     for key in ranked:
+        if key in first:
+            continue
         doc = rows[key]["doc_id"]
         if counts[doc] < per_doc:
             counts[doc] += 1
             chosen.append(key)
             if len(chosen) == limit:
-                break
+                return chosen
         else:
             overflow.append(key)
+    # Keep alternatives for the reranker without relaxing the final hard cap.
     return chosen + overflow[: limit - len(chosen)]
 
 
@@ -226,12 +256,23 @@ def rerank(service, plan, ranked, rows, top_k, timings, scope):
 
 def select(ranked, rows, plan, top_k, opts):
     """Greedy MMR using lexical Jaccard similarity, also available without a model."""
-    selected = []
-    counts = Counter()
-    facets = set()
     # Bound quadratic work for bulk legacy requests. Even there the hard
     # per-document cap and the original rank order still apply.
     window = min(len(ranked), 100) if top_k <= 50 and opts.diversity else 0
+    if native.core:
+        docs = {}
+        items = []
+        for key in ranked:
+            row = rows[key]
+            doc = docs.setdefault(row["doc_id"], len(docs))
+            items.append((doc, len(row["matches"]), row["facets"], row["body"]))
+        order = native.core.select(
+            tuple(items), top_k, opts.max_chunks_per_doc, window, opts.diversity, units
+        )
+        return [ranked[i] for i in order]
+    selected = []
+    counts = Counter()
+    facets = 0
     features = {k: units(rows[k]["body"]) for k in ranked[:window]}
     novelty = dict.fromkeys(features, 0.0)
     positions = {k: i for i, k in enumerate(ranked)}
@@ -241,7 +282,7 @@ def select(ranked, rows, plan, top_k, opts):
         relevance = 1 / (1 + positions[key] * 0.15)
         return (
             len(item["matches"]),
-            bool(item["facets"] - facets),
+            bool(item["facets"] & ~facets),
             relevance - opts.diversity * novelty[key],
         )
 
@@ -249,7 +290,7 @@ def select(ranked, rows, plan, top_k, opts):
     while pool and len(selected) < top_k:
         key = max(pool, key=priority)
         selected.append(key)
-        facets.update(rows[key]["facets"])
+        facets |= rows[key]["facets"]
         counts[rows[key]["doc_id"]] += 1
         pool = [k for k in pool if k != key and counts[rows[k]["doc_id"]] < opts.max_chunks_per_doc]
         for k in pool:

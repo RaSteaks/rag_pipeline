@@ -1,10 +1,10 @@
 import hashlib
 import os
 import sys
-import time
 
 import pytest
 import yaml
+from test_uploads import wait_job
 
 from rag.api.library import display
 from rag.auth import COOKIE
@@ -243,17 +243,16 @@ def test_disk_edit_requires_reload_before_saving(admin, settings):
 
 def test_anonymous_reader_is_not_offered_a_download(admin, books):
     (books / "a.md").write_text("# Title\ntext")
-    assert admin.post(M + "/scan").status_code == 202
-    for _ in range(100):
-        items = admin.get(L + "/documents?q=title").json()["items"]
-        if items:
-            break
-        time.sleep(0.05)
+    scan = admin.post(M + "/scan")
+    assert scan.status_code == 202
+    assert wait_job(admin, scan.json()["job_id"])["state"] == "succeeded"
     items = admin.get(L + "/documents").json()["items"]
+    assert len(items) == 1
     url = L + "/documents/" + items[0]["doc_id"]
     assert admin.get(url).json()["has_original"]
     admin.cookies.clear()
     assert not admin.get(url).json()["has_original"]
+    assert admin.get(url + "/original").status_code == 401
 
 
 def test_legacy_api_keeps_its_meaning(web, books):

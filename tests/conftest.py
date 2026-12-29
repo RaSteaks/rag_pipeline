@@ -17,7 +17,9 @@ from rag.service import Service
 def settings(tmp_path, monkeypatch):
     monkeypatch.delenv("RAG_SUPERVISOR", raising=False)
     monkeypatch.delenv("RAG_MCP_HTTP", raising=False)
-    # A developer's checkout may still contain indexes from the old service.
+    # Ordinary service fixtures must not depend on the developer's Git branch
+    # or legacy indexes. Update tests point the service at their own clone.
+    monkeypatch.setattr("rag.service.ROOT", tmp_path / "project")
     monkeypatch.setattr("rag.legacy_indexes.ROOT", tmp_path / "project")
     root = tmp_path / "books"
     root.mkdir()

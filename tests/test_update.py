@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,14 +19,21 @@ from rag import mineru, proxy, update
 from rag.config import ROOT
 
 
-@pytest.fixture
-def repo(tmp_path, monkeypatch):
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    source = tmp_path / "source"
-    checkout = tmp_path / "checkout"
-    source.mkdir()
+def isolate_git(env):
+    env.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    env.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    # Git hooks can export paths that take precedence over cwd.
+    for name in (
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+    ):
+        env.delenv(name, raising=False)
 
+
+def git_runner(tmp_path):
     def run(root, *args):
         assert root.resolve().is_relative_to(tmp_path)
         subprocess.run(
@@ -35,22 +43,48 @@ def repo(tmp_path, monkeypatch):
             capture_output=True,
         )
 
-    run(source, "init", "-b", "main")
-    (source / "item").write_text("one")
-    run(source, "add", "item")
-    run(source, "commit", "-m", "first")
-    run(tmp_path, "clone", str(source), str(checkout))
-    (source / "item").write_text("two")
-    run(source, "commit", "-am", "second")
-    status = update.inspect(checkout, True, True)
+    return run
+
+
+@pytest.fixture(scope="module")
+def git_history(tmp_path_factory):
+    # Build and validate the initial history once. A relative URL keeps each
+    # copy connected to its own remote when tests advance or rename branches.
+    root = tmp_path_factory.mktemp("git-history")
+    source = root / "source"
+    checkout = root / "checkout"
+    source.mkdir()
+    run = git_runner(root)
+    with pytest.MonkeyPatch.context() as env:
+        isolate_git(env)
+        run(source, "init", "-b", "main")
+        (source / "item").write_text("one")
+        run(source, "add", "item")
+        run(source, "commit", "-m", "first")
+        run(root, "clone", str(source), str(checkout))
+        run(checkout, "remote", "set-url", "origin", "../source")
+        (source / "item").write_text("two")
+        run(source, "commit", "-am", "second")
+        status = update.inspect(checkout, True, True)
     assert status["can_update"] and status["behind"] == 1 and status["files_changed"] == 1
+    return root, status["commit"], status["target_commit"]
+
+
+@pytest.fixture
+def repo(tmp_path, git_history, monkeypatch):
+    isolate_git(monkeypatch)
+    root, current, target = git_history
+    checkout = tmp_path / "checkout"
+    # Copy Git metadata too. Never share a writable index, ref or object file.
+    shutil.copytree(root / "source", tmp_path / "source")
+    shutil.copytree(root / "checkout", checkout)
     data = tmp_path / "supervisor-data"
     data.mkdir()
     path = tmp_path / "supervisor-config.yaml"
     path.write_text("original")
     supervisor = update.Supervisor(checkout, path, data)
-    request = {"from": status["commit"], "to": status["target_commit"], "models": {"embedding": "a"}}
-    return supervisor, request, run
+    request = {"from": current, "to": target, "models": {"embedding": "a"}}
+    return supervisor, request, git_runner(tmp_path)
 
 
 @pytest.fixture
@@ -673,6 +707,14 @@ def test_unusable_health_answer_leads_to_a_rollback(repo, monkeypatch, body):
     supervisor, request, _ = repo
     answers = [body, None]
     monkeypatch.setattr(update, "install", lambda root, proxy_mode: None)
+    # Both the service and HTTP replies are simulated. Advance only the
+    # supervisor's clock while preserving the real retry and rollback logic.
+    delays = []
+    monkeypatch.setattr(
+        update,
+        "time",
+        SimpleNamespace(time=time.time, monotonic=lambda: sum(delays), sleep=delays.append),
+    )
     launch = []
 
     class Child:
@@ -696,6 +738,7 @@ def test_unusable_health_answer_leads_to_a_rollback(repo, monkeypatch, body):
     monkeypatch.setattr(update.urllib.request, "build_opener", lambda *a: Opener())
     supervisor.apply(request | {"port": 1})
     assert update.read(supervisor.data / "update.json")["phase"] == "rolled_back"
+    assert len(delays) == 2 and all(delay > 0 for delay in delays)
     assert (supervisor.root / "item").read_text() == "one" and len(launch) == 2
 
 

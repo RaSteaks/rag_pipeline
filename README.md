@@ -43,6 +43,8 @@
 
 中文或中英混合的资料，请选支持中文的多语言 Embedding 模型，例如 bge-m3 或 Qwen3-Embedding。只支持英文的模型（如 `bge-small-en`）搜中文效果会很差。
 
+安装时会尝试编译 C 核心。macOS 可使用 Xcode Command Line Tools，Windows 可使用带 C++ 桌面开发工具和 Windows SDK 的 Visual Studio Build Tools。没有编译器时默认使用 Python 实现。两种方式共用原来的配置、切片和索引，无需重新入库。
+
 **macOS**
 
 ```sh
@@ -461,7 +463,6 @@ echo '{"query":"如何设置色彩管理"}' | python -m rag.agent search_knowled
 
 ## 数据与备份
 
-运行数据都在 `data/`，不会提交到 Git：
 
 | 位置 | 内容 |
 |---|---|
@@ -487,13 +488,15 @@ echo '{"query":"如何设置色彩管理"}' | python -m rag.agent search_knowled
 
 ## 开发
 
-后端是 FastAPI，前端是不需要构建的原生 ES 模块，不依赖 Node，也不加载外部资源。
+后端通过 FastAPI 提供服务。Python 负责权限、数据库、模型调用和文档解析，CPython 扩展负责分词、切片断点、候选融合与多样性筛选、事实裁决、预填决策和图谱排布。前端为原生 ES 模块，无需构建，不依赖 Node，也不加载外部资源。
 
 ```text
 supervisor.py      启动入口，负责重启、更新和回滚
 rag_service.py     服务进程
 cli.py             命令行
+native/            C 核心，入口在 module.c
 rag/               后端
+  native.py        选择 C 核心或 Python 实现
   api/             接口
   pdf.py           PDF 解析，表格在 pdf_tables.py，MinerU 在 mineru.py
   chunking.py      切片
@@ -532,8 +535,23 @@ tests/             测试
 ```sh
 python -m pip install ".[dev]"
 python -m pytest -q tests
-python -m ruff check rag tests examples cli.py rag_service.py supervisor.py
-python -m ruff format --check rag tests examples cli.py rag_service.py supervisor.py
+python -m ruff check rag tests examples cli.py rag_service.py supervisor.py setup.py
+python -m ruff format --check rag tests examples cli.py rag_service.py supervisor.py setup.py
 ```
 
-测试只使用临时目录、合成文档和临时 Git 仓库。需要模拟模型程序的几项测试在 Windows 上会跳过。
+### 确认 C 核心已加载
+
+在服务使用的虚拟环境里运行 `python -c "from rag.native import core; print(core.__file__ if core else 'python')"`。输出扩展文件路径表示正在使用 C，输出 `python` 表示使用兼容实现。管理员也可查看运行中服务的 `GET /api/v1/manager/retrieval` 响应里的 `compute_backend`。
+
+环境变量 `RAG_NATIVE` 同时用于安装和启动。默认值 `auto` 优先使用 C，`required` 要求编译和加载成功，`off` 强制使用 Python。修改 C 源码后请重新安装并重启服务，启动时不会现场编译。扩展以独立模块 `_rag_native_v1` 安装，以便从源码目录启动时也能加载。修改不兼容的调用约定时需同步更改模块版本。
+
+日常修改可先运行 `tests/test_native.py`。它会实际切换后端读写同一个临时索引，并对照分词、融合、选择、证据裁决和图谱结果。使用 `required` 可让缺少扩展的情况直接报错，避免误把跳过 C 用例当成通过。
+
+在 macOS 上可按下列顺序运行快速检查、完整回归和兼容模式回归。Windows PowerShell 可用 `$env:RAG_NATIVE = "required"` 或 `$env:RAG_NATIVE = "off"` 设置当前会话，结束后用 `Remove-Item Env:RAG_NATIVE` 恢复默认值。
+
+```sh
+RAG_NATIVE=required python -m pip install ".[dev]"
+RAG_NATIVE=required python -m pytest -q tests/test_native.py
+RAG_NATIVE=required python -m pytest -q tests --durations=10
+RAG_NATIVE=off python -m pytest -q tests/test_retrieval.py tests/test_knowledge.py tests/test_graph.py tests/test_documents.py tests/test_index.py
+```

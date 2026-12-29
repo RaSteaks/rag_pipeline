@@ -78,6 +78,13 @@ class Hits:
     channels: dict
 
     def diagnostics(self):
+        # Keep the first position, including gaps left by unpublished IDs.
+        # A legacy request may return 1,000 hits across several channels.
+        ranks = {row["chunk_id"]: {} for row in self.rows}
+        for name, ids in self.channels.items():
+            for rank, key in enumerate(ids, 1):
+                if key in ranks:
+                    ranks[key].setdefault(name, rank)
         return {
             "version": self.version,
             "intent": self.plan.intent,
@@ -88,11 +95,7 @@ class Hits:
             "ranking": [
                 {
                     "chunk_id": row["chunk_id"],
-                    "ranks": {
-                        name: ids.index(row["chunk_id"]) + 1
-                        for name, ids in self.channels.items()
-                        if row["chunk_id"] in ids
-                    },
+                    "ranks": ranks[row["chunk_id"]],
                     "fusion": row["fusion"],
                     "rerank": row.get("rerank_score"),
                     "coverage": round(row["coverage"], 3),

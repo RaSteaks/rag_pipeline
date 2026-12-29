@@ -6,7 +6,7 @@ import threading
 import time
 from collections import defaultdict
 
-from . import book_views, graph_terms, graph_topics
+from . import book_views, graph_terms, graph_topics, native
 from .access import Reader
 from .config import Problem
 from .graph_topics import ALIKE, centered, spiral
@@ -17,6 +17,7 @@ SAMPLE_DOCUMENTS = 128
 VECTOR_BATCH = 192
 NEIGHBOURS = 3
 TERM_BATCH = 24
+MAX_LAYOUT_SCORES = 4_000_000  # 16 MB of float32 similarities
 
 
 def alike(vectors):
@@ -30,11 +31,17 @@ def alike(vectors):
     # Keep only a strip of the similarity matrix, even for a full library.
     for start in range(0, len(m), 128):
         scores = m[start : start + 128] @ m.T
-        for i, row in enumerate(scores, start):
-            row[i] = -1
-            for j in np.argpartition(row, -NEIGHBOURS)[-NEIGHBOURS:]:
-                if row[j] >= ALIKE:
-                    candidates[min(i, int(j)), max(i, int(j))] = float(row[j])
+        rows = np.arange(len(scores))
+        scores[rows, rows + start] = -1
+        # Three batched maxima avoid an index array for every row. The first
+        # column wins ties, keeping duplicate vectors deterministic.
+        for _ in range(NEIGHBOURS):
+            nearest = scores.argmax(axis=1)
+            values = scores[rows, nearest]
+            scores[rows, nearest] = -1
+            for offset in np.flatnonzero(values >= ALIKE).tolist():
+                i, j = start + offset, int(nearest[offset])
+                candidates[min(i, j), max(i, j)] = float(values[offset])
     degree = [0] * len(m)
     pairs = []
     for (i, j), score in sorted(candidates.items(), key=lambda item: (-item[1], item[0])):
@@ -67,33 +74,108 @@ def place(rows, vectors):
     xy = spiral(points)
     vacant = np.full(len(xy), False)
     vacant[free] = True
-    best = np.full(len(pending), -1.0)
-    near = np.zeros(len(pending), dtype=int)
-    for start in range(len(pending), len(m), 128):
-        scores = m[: len(pending)] @ m[start : start + 128].T
+    assigned = [None] * len(pending) + [slots[i] for i in existing]
+    for i, parent in attachments(m, len(pending)):
+        if parent >= 0:
+            distances = np.abs(xy - xy[assigned[parent]])
+            distances[~vacant] = np.inf
+            slot = int(distances.argmin())
+        else:
+            slot = int(vacant.argmax())
+        assigned[i] = slot
+        vacant[slot] = False
+    return dict(zip(pending, assigned)) | dict(zip(blank, np.flatnonzero(vacant).tolist()))
+
+
+def duplicate_vectors(m, count):
+    """Keep all new documents as targets but only one anchor per identical vector."""
+    import numpy as np
+
+    copies = {}
+    redundant = set()
+    seen = {}
+    # Usually all first coordinates differ. Hash only possible duplicates and
+    # compare the actual rows before sharing scores, without copying the matrix.
+    _, groups, sizes = np.unique(m[:, 0], return_inverse=True, return_counts=True)
+    for i in np.flatnonzero(sizes[groups] > 1).tolist():
+        key = hash(m[i].tobytes())
+        first = seen.setdefault(key, i)
+        if i == first or not np.array_equal(m[first], m[i]):
+            continue
+        if i < count:
+            copies[i] = first
+        if first < count <= i:
+            # A fixed document is available before any of the new ones.
+            redundant.add(first)
+            seen[key] = i
+        else:
+            redundant.add(i)
+    return copies, redundant
+
+
+def attachments(m, count):
+    """The first count rows are new, the remaining rows already have fixed slots."""
+    import numpy as np
+
+    copies, redundant = duplicate_vectors(m, count)
+    # One BLAS call replaces a matrix-vector product per new document. Limit
+    # the float32 scratch matrix to 16 MB even for an uncapped folder rebuild.
+    pending = m[:count]
+    matrix = pending @ m.T if count * len(m) <= MAX_LAYOUT_SCORES else None
+    if matrix is not None:
+        # GEMM and GEMV may round equal dot products differently. Use the same
+        # target scores for each copy and never replace an identical anchor.
+        for copy, first in copies.items():
+            matrix[:, copy] = matrix[:, first]
+            matrix[copy, count:] = matrix[first, count:]
+        for i in redundant:
+            if i < count:
+                matrix[i, :count] = -1
+            else:
+                matrix[:, i] = -1
+        if native.core:
+            return native.core.attachments(matrix, ALIKE)
+    best = np.full(count, -1.0)
+    near = np.zeros(count, dtype=int)
+    for start in range(count, len(m), 128):
+        if matrix is not None:
+            scores = matrix[:, start : start + 128]
+        else:
+            scores = pending @ m[start : start + 128].T
+            for i in range(start, start + scores.shape[1]):
+                if i in redundant:
+                    scores[:, i - start] = -1
         closest = scores.argmax(axis=1)
         score = scores.max(axis=1)
         improved = score > best
         near[improved] = closest[improved] + start
         best[improved] = score[improved]
-    assigned = [None] * len(pending) + [slots[i] for i in existing]
-    for _ in pending:
+    if copies and matrix is None:
+        targets, originals = list(copies), list(copies.values())
+        best[targets] = best[originals]
+        near[targets] = near[originals]
+    # For large folders reuse one BLAS output vector for every new edge.
+    row = np.empty(count, dtype=pending.dtype) if matrix is None else None
+    order = []
+    for step in range(count):
         i = int(best.argmax())
         if best[i] >= ALIKE:
-            distances = np.abs(xy - xy[assigned[near[i]]])
-            distances[~vacant] = np.inf
-            slot = int(distances.argmin())
+            order.append((i, int(near[i])))
         else:
             i = int(np.argmax(best > -np.inf))
-            slot = int(vacant.argmax())
-        assigned[i] = slot
-        vacant[slot] = False
+            order.append((i, -1))
+        if step + 1 == count:
+            break
         best[i] = -np.inf
-        scores = np.einsum("ij,j->i", m[: len(pending)], m[i])
+        if i in redundant:
+            continue
+        scores = matrix[i, :count] if matrix is not None else np.matmul(pending, m[i], out=row)
+        if copies and matrix is None:
+            scores[targets] = scores[originals]
         improved = (best != -np.inf) & (scores > best)
         near[improved] = i
         best[improved] = scores[improved]
-    return dict(zip(pending, assigned)) | dict(zip(blank, np.flatnonzero(vacant).tolist()))
+    return order
 
 
 class Graph:
