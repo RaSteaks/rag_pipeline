@@ -10,7 +10,8 @@ from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .. import __version__, book_views, dependencies, mineru, placement
-from ..config import Folder, Problem, validate_endpoint
+from ..config import Folder, Problem, Scheduling, validate_endpoint
+from ..events import events
 from ..jobs import present
 from ..models import external
 from ..suggestions import suggest
@@ -20,6 +21,10 @@ from .library import Limit, Offset, documents
 Role = Literal["embedding", "reranker"]
 Strategy = Literal["keep_search", "save_memory"]
 MANAGER = "/api/v1/manager"
+
+
+class JobIDs(BaseModel, extra="forbid"):
+    ids: list[str] = Field(min_length=1, max_length=100)
 
 
 class Runtime(BaseModel):
@@ -240,6 +245,12 @@ def router(s):
             ),
         }
 
+    @api.get("/agent-calls")
+    def agent_calls(
+        agent_id: str | None = None, task_id: str | None = None, limit: Limit = 50, offset: Offset = 0
+    ):
+        return s.auth.usage.page(agent_id, task_id, limit, offset)
+
     @api.get("/retrieval")
     def retrieval():
         return models.inference.stats(models.clients)
@@ -419,6 +430,18 @@ def router(s):
             s.index.purge(doc_id)
         return {"status": "ok"}
 
+    @api.get("/scheduler")
+    def scheduler():
+        return s.scheduler.snapshot()
+
+    @api.put("/scheduler")
+    def configure_scheduler(body: Scheduling):
+        return s.scheduler.configure(body)
+
+    @api.post("/scheduler/{key}/cancel")
+    def cancel_query(key: str):
+        return s.scheduler.cancel(key)
+
     @api.get("/jobs")
     def jobs(state: str | None = None, limit: Limit = 50, offset: Offset = 0):
         where = "(? IS NULL OR state=?)"
@@ -427,6 +450,27 @@ def router(s):
             (state, state, limit, offset),
         )
         return {"items": list(map(present, rows)), "total": db.count("jobs", where, (state, state))}
+
+    @api.post("/jobs/batch")
+    def jobs_batch(body: JobIDs):
+        ids = list(dict.fromkeys(body.ids))
+        marks = ",".join("?" * len(ids))
+        rows = db.rows(f"SELECT * FROM jobs WHERE job_id IN ({marks})", ids)
+        by_id = {row["job_id"]: present(row) for row in rows}
+        return {"items": [by_id[key] for key in ids if key in by_id], "total": len(rows)}
+
+    @api.get("/jobs/events")
+    def job_events(
+        request: Request,
+        state: str | None = None,
+        limit: Limit = 50,
+        offset: Offset = 0,
+        ids: str | None = None,
+    ):
+        if ids is not None:
+            selected = JobIDs(ids=ids.split(","))
+            return events(request, s, db.jobs_changed, lambda: jobs_batch(selected), terminal=True)
+        return events(request, s, db.jobs_changed, lambda: jobs(state, limit, offset))
 
     @api.get("/jobs/{id}")
     def job(id: str):

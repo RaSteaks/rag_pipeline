@@ -12,6 +12,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.routing import Match
 
+from .access import AGENT_PREFIX, FULL_READER, Reader
+from .agent_usage import AgentCall, AgentUsage
 from .config import Problem, atomic
 from .forwarded import PROXY_HEADERS, base_url, connection
 
@@ -31,7 +33,7 @@ def error(exc):
     return JSONResponse(
         {"error": {"code": exc.code, "message": str(exc), **exc.details}},
         status_code=exc.status,
-        headers={"Retry-After": "60"} if exc.status == 429 else None,
+        headers={"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None,
     )
 
 
@@ -73,7 +75,13 @@ def is_guest(role, mode, public_read):
     return role == "anonymous" and mode != "local" and public_read
 
 
-def allowed(path, role, mode, public_read):
+def allowed(path, role, mode, public_read, reader=FULL_READER):
+    if path == "/mcp":
+        return role == "agent"
+    if role == "agent":
+        return reader.agent_allows(path)
+    if path.startswith("/api/v1/agent/"):
+        return False
     if (
         role == "admin"
         or path in ("/", "/library", "/login", "/manager", "/health")
@@ -93,6 +101,7 @@ class Auth:
     def __init__(self, settings, db):
         self.settings = settings
         self.db = db
+        self.usage = AgentUsage(db)
         self.attempts = deque()
         self.lock = threading.Lock()
 
@@ -105,7 +114,7 @@ class Auth:
             return "public"
         return "proxy" if "proxy" in modes else "local"
 
-    def session(self, role):
+    def session(self, role, reader=FULL_READER):
         cfg = self.settings.cfg.access
         mode = self.mode
         return {
@@ -113,18 +122,32 @@ class Auth:
             "role": role,
             "username": cfg.username if role == "admin" else None,
             "setup_required": not cfg.password_hash,
-            "can_read": allowed("/api/v1/search", role, mode, cfg.public_read),
+            "can_read": role == "agent" or allowed("/api/v1/search", role, mode, cfg.public_read),
             "guest": is_guest(role, mode, cfg.public_read),
             "access_mode": mode,
+            **({"permissions": reader.permissions} if role == "agent" else {}),
         }
 
     def identify(self, request):
         cfg = self.settings.cfg.access
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() == "bearer" and cfg.api_token:
-            value = "sha256:" + digest(token) if cfg.api_token.startswith("sha256:") else token
-            if hmac.compare_digest(cfg.api_token.encode(), value.encode()):
+        if scheme.lower() == "bearer":
+            token = token.strip()
+            if token.startswith(AGENT_PREFIX):
+                row = self.db.one(
+                    "SELECT id,name,revision,permissions,limits FROM agent_tokens WHERE digest=?",
+                    (digest(token),),
+                )
+                if row:
+                    request.state.reader = Reader.from_token(row)
+                    return "agent"
+            elif cfg.api_token and hmac.compare_digest(
+                cfg.api_token.encode(),
+                ("sha256:" + digest(token) if cfg.api_token.startswith("sha256:") else token).encode(),
+            ):
                 return "api"
+            # A revoked credential must never inherit a cookie or anonymous local access.
+            raise Problem("接口令牌无效或已撤销。", 401, "invalid_token")
         cookie = request.cookies.get(COOKIE)
         if cookie and self.db.one(
             "SELECT 1 FROM sessions WHERE digest=? AND expires>? AND account=?",
@@ -197,16 +220,20 @@ def route_path(scope, client):
 
 
 class Security:
-    def __init__(self, app, auth):
+    def __init__(self, app, auth, scheduler):
+        self.scheduler = scheduler
         self.app = app
         self.auth = auth
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        request = Request(scope)
+        # Queued library reads listen for disconnects after the body has been drained.
+        request = Request(scope, receive)
         cfg = self.auth.settings.cfg.access
         path = ""
+        call = None
+        request.state.agent_call = None
 
         async def secure(message):
             if message["type"] == "http.response.start":
@@ -219,6 +246,12 @@ class Security:
                         (b"cache-control", b"no-cache" if path.startswith("/static/") else b"no-store"),
                     ]
                 )
+            if call:
+                if message["type"] == "http.response.start":
+                    call.status = message["status"]
+                    message["headers"].append((b"x-rag-call-id", call.id.encode()))
+                elif message["type"] == "http.response.body":
+                    call.size += len(message.get("body", b""))
             await send(message)
 
         try:
@@ -230,15 +263,27 @@ class Security:
         request.state.source = client.source
         request.state.connection = client
         request.state.route = route
-        role = (
-            await run_in_threadpool(self.auth.identify, request)
-            if COOKIE in request.cookies
-            else self.auth.identify(request)
-        )
-        request.state.role = role
-        mode = self.auth.mode
-        request.state.guest = is_guest(role, mode, cfg.public_read)
         try:
+            if (
+                path == "/mcp"
+                and "origin" in request.headers
+                and request.headers.getlist("origin") != [client.origin]
+            ):
+                raise Problem("请求来源与当前站点不符。", 403)
+            role = (
+                await run_in_threadpool(self.auth.identify, request)
+                if COOKIE in request.cookies or "authorization" in request.headers
+                else self.auth.identify(request)
+            )
+            request.state.role = role
+            mode = self.auth.mode
+            if role != "agent":
+                request.state.reader = Reader(guest=is_guest(role, mode, cfg.public_read))
+            elif path not in ("/mcp", "/api/v1/auth/session", "/health"):
+                # MCP reuses the internal HTTP endpoints. Charge only the actual tool call.
+                call = AgentCall(request.state.reader, path, request.headers.get("x-rag-task-id", ""))
+                request.state.agent_call = call
+                self.auth.usage.admit(call)
             if mode == "local" and (
                 client.forwarded
                 or request.url.hostname not in ("127.0.0.1", "localhost", "::1", "testserver")
@@ -249,11 +294,15 @@ class Security:
                 and not allowed(path, role, "public", False)
             ):
                 raise Problem("仅本机模式不接受代理访问，请先在本机设置反向代理或外部访问。", 403)
-            if not allowed(path, role, mode, cfg.public_read):
+            if not allowed(path, role, mode, cfg.public_read, request.state.reader):
+                if path == "/mcp":
+                    raise Problem("MCP 仅接受专用 Agent 令牌。", 401 if role == "anonymous" else 403)
                 if role == "anonymous":
                     raise Problem("请先登录管理员账户。", 401)
+                if role == "agent":
+                    raise Problem("该 Agent 未获此项授权。", 403)
                 raise Problem("此操作需要管理员登录。", 403)
-            if request.method not in ("GET", "HEAD", "OPTIONS") and role != "api":
+            if request.method not in ("GET", "HEAD", "OPTIONS") and role != "api" and path != "/mcp":
                 origins = request.headers.getlist("origin")
                 if origins:
                     try:
@@ -292,6 +341,20 @@ class Security:
                 sent = True
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
 
-            await self.app(scope, replay, secure)
+            if (
+                request.method == "GET"
+                and path.startswith("/api/v1/library/")
+                and not path.endswith("/related")
+            ):
+                async with self.scheduler.read(request):
+                    await self.app(scope, replay, secure)
+            else:
+                await self.app(scope, replay, secure)
         except Problem as exc:
+            if call:
+                call.details["error"] = exc.code
             await error(exc)(scope, receive, secure)
+        finally:
+            if call:
+                self.auth.usage.release(call)
+                await run_in_threadpool(self.auth.usage.record, call)

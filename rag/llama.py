@@ -290,7 +290,7 @@ class Client:
         self.settings = settings
         self.role = spec["role"]
         self.remote = getattr(settings.cfg, self.role)
-        self.slots = Slots(spec.get("parallel", self.remote.max_in_flight))
+        self.slots = Slots(spec.get("parallel", self.remote.max_in_flight), settings)
         self.batch_tokenize = self.remote.batch_tokenize
         self.name = spec["name"]
         self.model = self.name

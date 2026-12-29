@@ -8,7 +8,7 @@
 - **自动收录**：添加文件夹后，新增、修改、改名和删除都会自动处理。源文件删除后，内容再保留 3 天并标明“源文件已删除”。
 - **模型不用手动启动**：在网页上选好 GGUF 模型，服务会通过 llama.cpp 加载它，检测维度和可用长度，并据此算出切片方案。
 - **混合检索**：并行检索正文、标题、文件名和向量，识别中文短语、型号、版本号和术语别名。没有模型时也能按关键词搜索。
-- **Agent 上下文**：按预算合并相邻切片，带回父章节和关联文档，标出原文位置、证据缺口及截短情况。
+- **Agent 接入**：通过 HTTP 或 MCP 多轮检索、合并引用和回读原文。各 Agent 分别设置文件夹权限、调用限额，可选管理员审核后写入记忆。
 - **网页管理**：模型、文件夹、索引、任务、代码更新和访问权限都在管理页操作，需要管理员账户。
 
 ## 目录
@@ -22,6 +22,9 @@
 - [PDF 解析](#pdf-解析)
 - [更新代码](#更新代码)
 - [命令行与接口](#命令行与接口)
+- [接入 Agent](#接入-agent)
+- [知识治理与证据核验](#知识治理与证据核验)
+- [调度与负载](#调度与负载)
 - [配置](#配置)
 - [数据与备份](#数据与备份)
 - [常见问题](#常见问题)
@@ -255,7 +258,8 @@ if (-not (Test-Path .\.venv\Scripts\python.exe)) {
 | 仅本机，未登录 | 阅读和搜索所有已启用的文件夹 |
 | 本机反向代理或允许外部访问，未登录 | 默认需要登录。开启访客模式后，只能阅读和搜索已启用且对访客开放的文件夹，不能下载原文件 |
 | 接口令牌 | 阅读和搜索所有已启用的文件夹、同步、查看状态、重载配置、关闭服务。不能进入管理页 |
-| 管理员 | 全部功能，包括下载原文件 |
+| Agent 令牌 | 按授权搜索、获取上下文和阅读指定文件夹。可连接 MCP，另行授权后能提交待审核记忆，不能自行批准、管理服务或下载原文件 |
+| 管理员 | 网页和管理接口的全部功能，包括下载原文件。MCP 需要单独的 Agent 令牌 |
 
 登录尝试有频率限制，每个来源每分钟最多 8 次。忘记密码时，先停止服务，运行 `python cli.py set-password`，再重新启动。
 
@@ -376,6 +380,58 @@ curl -X POST http://127.0.0.1:8900/api/v1/context \
 
 完整的接口说明见 [docs/api-contract.md](docs/api-contract.md)。
 
+## 接入 Agent
+
+先在 **管理 → 设置 → Agent 令牌** 创建默认只读的令牌，勾选需要的操作和文件夹。将仅显示一次的令牌交给工具进程，通过环境变量 `RAG_AGENT_TOKEN` 传入。获取带引用的回答材料需要勾选“获取上下文”。
+
+在服务运行、文件夹已收录的情况下，从项目根目录试查一条已知内容。默认连接 `http://127.0.0.1:8900`，其他地址请设置 `RAG_BASE_URL`。
+
+```sh
+python -m rag.agent
+echo '{"query":"如何设置色彩管理"}' | python -m rag.agent search_knowledge
+```
+
+第一条命令导出 Function Calling 工具声明。第二条返回带编号的正文 `context`、出处 `sources` 和证据缺口 `missing`。还可以用 `list_knowledge_folders` 获取可见文件夹，用 `read_knowledge_section` 回读引用章节。
+
+已有 Python Agent 可直接导入 `rag.agent.TOOLS` 和 `rag.agent.tool_message`。接入 MCP 时安装可选依赖 `python -m pip install ".[mcp]"`，然后选择一种连接方式。
+
+- **本机 stdio** 由客户端启动 `python -m rag.mcp_server`，传入 `RAG_AGENT_TOKEN` 及知识库根地址。
+- **Streamable HTTP** 在知识库服务进程设置 `RAG_MCP_HTTP=1` 并重启，从管理页复制 MCP 地址。默认关闭，启用后使用现有端口和 `/mcp` 路径。每次请求都需要 Bearer Agent 令牌。
+
+需要继续检索时，传入上一轮的 `previous_chunk_ids` 合并仍有权限的证据，用 `coverage` 核对每个子问题的引用。在 **日志 → Agent 调用** 按 Agent 或任务查看耗时、重复检索、模型调用与错误。
+
+长期记忆需要额外勾选 **提交记忆待审核**。管理员在 **设置 → Agent 令牌 → 审核记忆** 核实提案和文件夹。批准后写入新的 Markdown 文档，通过正常索引流程供以后检索。驳回不会生成文件。
+
+详见 [Agent 授权、MCP 配置和对话示例](docs/agent.md)。
+
+## 知识治理与证据核验
+
+从 **管理 → 知识治理** 进入。升级已有知识库后先在 **来源与版本** 查看待补齐的旧切片。点击“补齐旧文档条目”即可在后台补充事实、实体和媒体条目，不必重建向量索引。新文档自动处理。
+
+- 在 **来源与版本** 对正式资料登记审批状态、优先级、项目、适用对象、版本、有效期及依赖关系。原文变更时原有审批不会自动沿用。
+- 在 **证据核验** 选择回答、填写参数或准备执行。可检查冲突、例外和引用，按需补查子问题、查看实体关系或全库统计。已批准的记忆不会自动成为正式规范。
+- 在 **工作区** 选择授权同一文件夹的 Agent，共享引用，不复制原文。在 **依赖变更** 和 **知识缺口** 查看待复核内容。
+- 需要追溯时显式保存证据快照。**快照回放** 可查看原问题、当时的证据和决策，按当前资料重新检索。快照含原文，独立于搜索历史及源文件保留，按需删除。
+- 在文件夹设置中可额外选择 CSV、图片、字幕和 MP4/MOV。视频抽帧需要本机 FFmpeg，图片和视频文字识别可以选装 Tesseract。默认不启用 OCR。
+
+事实核验采用本地规则，适合显式的影视技术参数和键值对。可预填只表示有可引用的参数，最终操作仍由宿主校验和授权。详见 [治理、升级和多媒体使用说明](docs/knowledge.md) 及 [Agent 接入](docs/agent.md)。
+
+## 调度与负载
+
+打开 **管理 → 调度与负载** 查看最近一分钟的检索量、排队延迟、各队列积压、模型等待和 Agent 用量。可以取消检索或点击“调整调度”在线修改限额与降级阈值。重启后保留配置，排队中的交互请求、任务预算和统计不跨进程保存。
+
+| 队列 | 默认分配 | 默认等待上限 |
+|---|---|---|
+| P0 网页交互 | 管理员和本机匿名查询 | 8 个，1 秒 |
+| P1 实时查询 | 实时 Agent、访客和旧版接口令牌 | 16 个，3 秒 |
+| P2 批量研究 | 管理员指定的批量 Agent | 32 个，15 秒 |
+| P3 后台任务 | 扫描、入库和索引等沿用原任务队列 | 最多 64 个未完成任务 |
+
+- 单进程默认同时执行 4 个检索、8 个阅读请求。阅读另有 16 个等待位。检索和阅读合计默认每分钟最多 600 次。并发和队列限制同时生效，空闲的检索名额可由任一查询队列使用。
+- 检索按可用队列的相对权重分配，同级按调用方和估算成本轮询。等待超过自身时限的 75% 后优先处理临近超时的请求。后台索引在生成向量的批次间让行，模型槽位按权重给等待中的后台请求留出机会。
+- 负载高时先减少查询扩展和重排候选，随后暂缓批量请求、跳过重排，再退到关键词检索。可传 `allow_degrade=false` 拒绝调度降级。服务在压力持续回落后恢复。任务页使用事件推送，代理不支持时自动回到按状态调整间隔的轮询。
+- 在 **设置 → Agent 令牌** 设置 P1 或 P2。在请求中复用同一个 `X-RAG-Task-ID` 才会启用单任务预算。详见 [任务预算与重试](docs/agent.md#任务预算与重试) 和 [调度接口](docs/api-contract.md#调度与负载)。
+
 ## 配置
 
 管理页会自动保存到 `config.yaml`，并把上一份备份为 `config.yaml.bak`。若在服务运行时直接编辑了磁盘文件，请先重载配置或重启服务，再重新打开网页编辑器。服务检测到尚未重载的修改时会拒绝覆盖。全部选项见 [config.example.yaml](config.example.yaml)，常用的文件配置项如下。
@@ -446,7 +502,19 @@ rag/               后端
   legacy_indexes.py 只读检查旧版索引文件
   retrieval.py     搜索入口和诊断，查询规划、召回、重排分别在 queries.py、recall.py、ranking.py
   context.py       Agent 证据组织和引用，实体关系在 entities.py
-  inference.py     模型请求调度、缓存和运行统计
+  agent.py         Agent 工具声明、调用和引用整理，与命令行共用 client.py 发送 HTTP 请求
+  knowledge.py     来源、有效期、候选事实核验，规则在 facts.py
+  research.py      补查、反例、摘录和分词预算
+  insights.py      可见范围内的关系遍历和全库统计
+  media.py         图片、视频采样与本地 OCR
+  provenance.py    依赖失效和事实变更，快照与缺口在 audit.py
+  access.py        阅读权限、调用限额和文件夹范围
+  agent_usage.py   Agent 调用统计与限流
+  api/memories.py  记忆提案、审核与入库
+  mcp_server.py    MCP 工具、stdio 和 Streamable HTTP 适配
+  scheduler.py     全局准入、查询合并、取消和队列调度（queues.py、budgets.py、load.py）
+  events.py        后台任务和 Agent 任务状态推送
+  inference.py     模型请求调度、批处理、缓存和运行统计
   labels.py        文件名、文档、书籍和章节标题的全文索引
   graph.py         首页网状图的数据
   uploads.py       上传的暂存、确认和入库
@@ -457,14 +525,15 @@ rag/               后端
 templates/         页面外壳
 static/app/        前端代码，管理页各栏目在 manager/
 static/vendor/     随项目分发的第三方前端库和字体
+examples/          Agent 对话接入示例
 tests/             测试
 ```
 
 ```sh
 python -m pip install ".[dev]"
 python -m pytest -q tests
-python -m ruff check rag tests cli.py rag_service.py supervisor.py
-python -m ruff format --check rag tests cli.py rag_service.py supervisor.py
+python -m ruff check rag tests examples cli.py rag_service.py supervisor.py
+python -m ruff format --check rag tests examples cli.py rag_service.py supervisor.py
 ```
 
 测试只使用临时目录、合成文档和临时 Git 仓库。需要模拟模型程序的几项测试在 Windows 上会跳过。

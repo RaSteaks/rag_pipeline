@@ -1,6 +1,6 @@
 import time
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from ..config import Problem
@@ -15,6 +15,7 @@ class LegacySearch(BaseModel):
     top_k: int | None = None
     folder_id: str | None = None
     debug: bool = False
+    allow_degrade: bool = True
 
 
 class Sync(BaseModel):
@@ -33,17 +34,21 @@ def router(s):
     api = APIRouter()
 
     @api.post("/search")
-    def query(body: LegacySearch):
-        data = search(
-            s,
-            body.query,
-            min(1000, max(1, body.top_k or s.settings.cfg.retrieval.final_top_k)),
-            body.folder_id,
-            legacy=True,
-            debug=body.debug,
-        )
-        data["results"] = data.pop("items")
-        return data
+    async def query(body: LegacySearch, request: Request):
+        def execute(work):
+            data = search(
+                s,
+                body.query,
+                min(1000, max(1, body.top_k or s.settings.cfg.retrieval.final_top_k)),
+                body.folder_id,
+                legacy=True,
+                debug=body.debug,
+                call=work,
+            )
+            data["results"] = data.pop("items")
+            return data
+
+        return await s.scheduler.run(request, body, execute, cost=15, cacheable=False)
 
     @api.post("/sync")
     def sync(body: Sync | None = None):

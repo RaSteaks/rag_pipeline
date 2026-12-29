@@ -5,7 +5,9 @@ import overview from "./manager/overview.js";
 import models from "./manager/models.js";
 import folders from "./manager/folders.js";
 import files from "./manager/files.js";
+import knowledge from "./manager/knowledge.js";
 import jobs from "./manager/jobs.js";
+import scheduler from "./manager/scheduler.js";
 import indexes from "./manager/indexes.js";
 import dependencies from "./manager/dependencies.js";
 import update from "./manager/update.js";
@@ -14,7 +16,7 @@ import logs from "./manager/logs.js";
 
 const SECTIONS = [
   ["", "概览", overview], ["models", "模型与切片", models], ["folders", "文件夹", folders], ["files", "文件", files],
-  ["jobs", "任务", jobs], ["indexes", "索引版本", indexes], ["dependencies", "服务依赖", dependencies], ["update", "代码更新", update],
+  ["knowledge", "知识治理", knowledge], ["jobs", "任务", jobs], ["scheduler", "调度与负载", scheduler], ["indexes", "索引版本", indexes], ["dependencies", "服务依赖", dependencies], ["update", "代码更新", update],
   ["settings", "设置", settings], ["logs", "日志", logs],
 ];
 
@@ -93,6 +95,21 @@ async function route() {
   const ctx = {
     main, go, params: new URLSearchParams(location.search), signal: abort.signal,
     current: () => mine === token,
+    currentPage(total, limit) {
+      if (!ctx.current()) return false;
+      const offset = Number(ctx.params.get("offset"));
+      if (offset > 0 && offset >= total) {
+        // 筛选结果缩减时回到有效的末页，避免后退按钮再次打开空页。
+        const last = Math.max(0, Math.ceil(total / limit) - 1) * limit;
+        const target = new URL(location.href);
+        if (last) target.searchParams.set("offset", last);
+        else target.searchParams.delete("offset");
+        history.replaceState({}, "", target);
+        route();
+        return false;
+      }
+      return true;
+    },
     onCleanup: (fn) => cleanups.push(fn),
     get: (path) => initializing ? initialGet(path, { signal: abort.signal }) : api(path, { signal: abort.signal }),
     // 页面隐藏时暂停。单个任务可以在结束时停止轮询，无需等到切换栏目。
@@ -100,7 +117,8 @@ async function route() {
       if (abort.signal.aborted) return;
       initializing = false;
       let timer = null;
-      let delay = ms;
+      const interval = () => typeof ms === "function" ? ms() : ms;
+      let delay = interval();
       let running = false;
       let stopped = false;
       const run = async () => {
@@ -110,12 +128,12 @@ async function route() {
           running = true;
           try {
             await fn(stop);
-            delay = ms;
+            delay = interval();
             if (!optional) connection(stop, true);
           } catch (e) {
             if (stopped || e.name === "AbortError") return;
             if (!optional) connection(stop, !isOffline(e));
-            if (!optional && e.code === "invalid_response" && delay === ms) toast(e.message, "error");
+            if (!optional && e.code === "invalid_response" && delay === interval()) toast(e.message, "error");
             if (!isOffline(e) && e.code !== "invalid_response") console.warn(e);
             delay = Math.min(30000, delay * 2);
           } finally { running = false; }

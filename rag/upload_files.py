@@ -75,6 +75,16 @@ class WordArchive(io.FileIO):
 
 def validate_content(path, name):
     ext = Path(name).suffix.lower()
+    if ext in (".mp4", ".mov"):
+        with path.open("rb") as file:
+            if file.read(12)[4:8] not in (b"ftyp", b"moov", b"mdat", b"wide"):
+                raise Problem("视频容器无效。")
+        return
+    if ext in (".png", ".jpg", ".jpeg"):
+        from .media import picture
+
+        picture(path, ext)
+        return
     if ext == ".docx":
         try:
             with (

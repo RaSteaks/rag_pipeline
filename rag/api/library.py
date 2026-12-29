@@ -8,12 +8,16 @@ from typing import Annotated, Literal
 import pymupdf
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator
+from starlette.concurrency import run_in_threadpool
 
-from .. import book_views, markdown_links
+from .. import audit, book_views, markdown_links
+from ..access import FULL_READER
 from ..config import Problem
 from ..context import build_context
+from ..contracts import ChunkIDs, ContextOptions, Filters
 from ..indexing import change_time, signature
+from ..media import PICTURES, picture_preview
 from ..parsing import content_hash
 from ..pdf import PDF_LOCK, render
 from ..retrieval import search
@@ -25,7 +29,7 @@ DETAIL = DOC + "/{doc_id}"
 SECTION = DETAIL + "/sections/{section_id}"
 
 
-class Search(BaseModel):
+class Search(Filters):
     query: str = Field(min_length=1, max_length=1024)
     top_k: int = Field(10, ge=1, le=50)
     folder_id: str | None = None
@@ -39,7 +43,9 @@ class Search(BaseModel):
         return v
 
 
-class ContextRequest(Search):
+class ContextRequest(ContextOptions, Search):
+    snapshot: bool = False
+    previous_chunk_ids: ChunkIDs = Field(default_factory=list)
     top_k: int = Field(5, ge=1, le=20)
     max_tokens: int = Field(4096, ge=64, le=32768)
     neighbors: int = Field(1, ge=0, le=2)
@@ -59,21 +65,21 @@ def documents(
     status=None,
     book=None,
     books=None,
-    guest=False,
+    reader=FULL_READER,
 ):
-    grouped = doc_id is None and status is None and book is None
+    # Agent listings expose a readable document ID for each book chapter.
+    grouped = doc_id is None and status is None and book is None and reader.agent_id is None
     if books is None:
         books = (
-            book_views.summaries(db, folder, manager=manager, guest=guest, entries=True, q=q)
+            book_views.summaries(db, folder, manager=manager, reader=reader, entries=True, q=q)
             if grouped
             else []
         )
     # Emit only active filters so SQLite can seek directly by document, book
     # or folder, and an empty search does not lowercase every path and title.
-    filters = [] if manager else ["f.enabled=1"]
-    if guest:
-        filters.append("f.guest_access=1")
-    args = []
+    visible, params = reader.folders
+    filters = [] if manager else [visible]
+    args = [] if manager else list(params)
     for column, value in (
         ("book_id", book),
         ("folder_id", folder),
@@ -175,23 +181,30 @@ def router(s):
     db = s.db
 
     def get(doc_id, request):
-        return s.watch.document(doc_id, guest=request.state.guest)
+        return s.watch.document(doc_id, reader=request.state.reader)
 
     @api.get("/api/v1/library/home")
     def home(request: Request):
-        guest = request.state.guest
+        reader = request.state.reader
+        visible, params = reader.folders
         today = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         with db.lock:
-            books = book_views.summaries(db, entries=True, guest=guest)
-            folders = book_views.folders(db, books, today, guest=guest)
-            recent = documents(db, limit=8, books=books, guest=guest)["items"]
+            books = book_views.summaries(db, entries=True, reader=reader)
+            folders = book_views.folders(db, books, today, reader=reader)
+            # Folder discovery is available even to a context-only token.
+            recent = (
+                [] if reader.agent_id else documents(db, limit=8, books=books, reader=reader)["items"]
+            )
+            if reader.agent_id:
+                for folder in folders:
+                    folder.pop("book", None)
             totals = db.one(
-                """SELECT count(*) FILTER(WHERE d.book_id IS NULL) documents,
+                f"""SELECT count(*) FILTER(WHERE d.book_id IS NULL) documents,
                 coalesce(sum((SELECT count(*) FROM sections s WHERE s.doc_id=d.doc_id)),0) sections,
                 coalesce(sum((SELECT count(*) FROM chunks c WHERE c.doc_id=d.doc_id AND version=?)),0) chunks
                 FROM documents d JOIN folders f ON f.id=d.folder_id
-                WHERE f.enabled=1 AND (NOT ? OR f.guest_access)""",
-                (db.version(), guest),
+                WHERE {visible}""",
+                (db.version(), *params),
             )
         return {
             "folders": folders,
@@ -202,11 +215,11 @@ def router(s):
 
     @api.get("/api/v1/library/graph")
     def graph(request: Request):
-        return JSONResponse(s.graph.snapshot(guest=request.state.guest))
+        return JSONResponse(s.graph.snapshot(guest=request.state.reader.guest))
 
     @api.get("/api/v1/library/books/{book_id}")
     def book(book_id: str, request: Request):
-        return book_views.detail(db, book_id, guest=request.state.guest)
+        return book_views.detail(db, book_id, reader=request.state.reader)
 
     @api.get(DOC)
     def listing(
@@ -217,13 +230,13 @@ def router(s):
         limit: Limit = 50,
         offset: Offset = 0,
     ):
-        return documents(db, folder, q, sort, limit, offset, guest=request.state.guest)
+        return documents(db, folder, q, sort, limit, offset, reader=request.state.reader)
 
     @api.get(DETAIL)
     def detail(doc_id: str, request: Request):
         with db.lock:
             doc = get(doc_id, request)
-            summary = documents(db, doc_id=doc_id, guest=request.state.guest)["items"][0]
+            summary = documents(db, doc_id=doc_id, reader=request.state.reader)["items"][0]
         outline = db.rows(
             """SELECT section_id,title,level,parent_id,page_start,page_end,synthetic,size
                           FROM sections WHERE doc_id=? ORDER BY position""",
@@ -241,6 +254,8 @@ def router(s):
     @api.get(SECTION)
     def section(doc_id: str, section_id: str, request: Request):
         doc = get(doc_id, request)
+        if request.state.agent_call:
+            request.state.agent_call.details["sources"] = [{"doc_id": doc_id, "section_id": section_id}]
         prefix = request.state.connection.prefix
         row = db.one(
             """SELECT section_id,title,path,page_start,page_end,synthetic,position FROM sections
@@ -276,7 +291,7 @@ def router(s):
             if b["type"] == "image" and doc["format"] != "md":
                 b["markdown"] = b["markdown"].replace("](assets/", f"]({prefix}{DOC}/{doc_id}/assets/")
         if doc["format"] == "md":
-            markdown_links.rewrite(db, doc, blocks, guest=request.state.guest, prefix=prefix)
+            markdown_links.rewrite(db, doc, blocks, reader=request.state.reader, prefix=prefix)
         row["blocks"] = blocks
         for name, delta in (("prev", -1), ("next", 1)):
             row[name] = db.one(
@@ -295,7 +310,19 @@ def router(s):
         return row
 
     @api.get(SECTION + "/related")
-    def related(doc_id: str, section_id: str, request: Request, limit: Limit = 5):
+    async def related(doc_id: str, section_id: str, request: Request, limit: Limit = 5):
+        body = Search(query=section_id, top_k=min(50, limit * 3))
+        result = await s.scheduler.run(
+            request,
+            body,
+            lambda work: related_items(doc_id, section_id, request, body.top_k, work),
+            cacheable=False,
+        )
+        # Different page sizes can share the capped candidate search. Slice
+        # only the per-caller result, never the shared collection.
+        return result | {"items": result["items"][:limit]}
+
+    def related_items(doc_id, section_id, request, top_k, work):
         get(doc_id, request)
         row = db.one(
             "SELECT title FROM sections WHERE doc_id=? AND section_id=?", (doc_id, section_id), True
@@ -303,7 +330,12 @@ def router(s):
         items = {}
         if db.active() and s.models.use("embedding"):
             result = search(
-                s, row["title"][:500], min(50, limit * 3), record=False, guest=request.state.guest
+                s,
+                row["title"][:500],
+                top_k,
+                record=False,
+                reader=request.state.reader,
+                call=work,
             )
             if result["mode"] != "hybrid":
                 return {"items": []}
@@ -323,7 +355,7 @@ def router(s):
                             )
                         },
                     )
-        return {"items": list(items.values())[:limit]}
+        return {"items": list(items.values())}
 
     @api.get(DETAIL + "/pages/{n}")
     def page(doc_id: str, n: int, request: Request, width: int = Query(1000, ge=200, le=2000)):
@@ -353,6 +385,8 @@ def router(s):
         path = s.settings.data / "parsed" / doc["cache"] / "assets" / name
         if not path.is_file() or path.resolve() != path:
             raise Problem("图片不存在。", 404)
+        if "." + doc["format"] in PICTURES:
+            return Response(picture_preview(path), media_type="image/png")
         return FileResponse(path)
 
     @api.get(DETAIL + "/media/{name}")
@@ -375,13 +409,46 @@ def router(s):
         return FileResponse(file, filename=file.name, media_type="application/octet-stream")
 
     @api.post("/api/v1/search")
-    def query(body: Search, request: Request):
-        return search(
-            s, body.query, body.top_k, body.folder_id, debug=body.debug, guest=request.state.guest
-        )
+    async def query(body: Search, request: Request):
+        def execute(work):
+            return search(
+                s,
+                body.query,
+                body.top_k,
+                body.folder_id,
+                debug=body.debug,
+                reader=work.reader,
+                filters=body,
+                call=work,
+            )
+
+        return await s.scheduler.run(request, body, execute, cost=8 if body.top_k <= 10 else 12)
 
     @api.post("/api/v1/context")
-    def context(body: ContextRequest, request: Request):
-        return build_context(s, body, guest=request.state.guest, prefix=request.state.connection.prefix)
+    async def context(body: ContextRequest, request: Request):
+        def execute(work):
+            capped = (
+                body.model_copy(update={"max_tokens": work.reservation}) if work.reservation else body
+            )
+            return build_context(
+                s, capped, reader=work.reader, prefix=request.state.connection.prefix, call=work
+            )
+
+        if (
+            body.snapshot
+            and request.state.role != "admin"
+            and "knowledge.audit" not in request.state.reader.permissions
+        ):
+            raise Problem("保存快照需要审计权限。", 403)
+        result = await s.scheduler.run(
+            request,
+            body,
+            execute,
+            cost=15 if body.follow_links else 12,
+            cacheable=not body.snapshot and not body.workspace_id,
+        )
+        if body.snapshot:
+            result["snapshot_id"] = await run_in_threadpool(audit.capture, s, request, body, result)
+        return result
 
     return api

@@ -109,6 +109,12 @@ def plan_query(query, options):
         pieces = [COMPARE.sub(" ", p) for p in SEPARATOR.split(subject, maxsplit=3)]
     else:
         pieces = CLAUSES.split(text, maxsplit=3)
+        # Parallel fields often share one question mark ("视频编码和音频采样率").
+        # Require a meaningful term on both sides to avoid splitting single words.
+        if not any(part.strip() for part in pieces[1:]):
+            fields = re.split(r"(?<!饱)和|与|、|\band\b", text, maxsplit=3)
+            if len(fields) > 1 and all(units(clean(part)) for part in fields):
+                pieces = [field.replace("分别", "") for field in fields]
         if re.search(r"故障|报错|错误|失败|无法|异常|\b(?:error|fail\w*|troubleshoot)\b", text):
             intent = "troubleshoot"
         elif re.search(r"如何|怎么|步骤|设置|配置|启用|\b(?:how|steps|configure)\b", text):

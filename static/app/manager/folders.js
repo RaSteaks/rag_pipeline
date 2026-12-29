@@ -10,7 +10,7 @@ function shelf(books) {
       b.failed > 0 && `${num(b.failed)} 章失败`, b.skipped > 0 && `另有 ${num(b.skipped)} 个文件不属于正文，没有收录`].filter(Boolean).join("，"))));
 }
 
-const TYPES = [".md", ".pdf", ".docx", ".html", ".htm", ".txt", ".ipynb", ".py", ".json", ".yaml", ".yml"];
+const TYPES = [".md", ".pdf", ".docx", ".html", ".htm", ".txt", ".ipynb", ".py", ".json", ".yaml", ".yml", ".csv", ".srt", ".vtt", ".png", ".jpg", ".jpeg", ".mp4", ".mov"];
 const MODES = { auto: "自动识别", book: "整个文件夹是一本书", files: "每个文件单独收录" };
 const STATUS = { ok: "正常", offline: "找不到文件夹", scanning: "正在检查" };
 

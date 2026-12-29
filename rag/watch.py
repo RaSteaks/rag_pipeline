@@ -218,14 +218,15 @@ class Watcher:
             folder = next(f for f in self.folders() if f["path"] == path)
             return folder | {"job_id": job_id}
 
-    def document(self, id, *, guest=None):
+    def document(self, id, *, reader=None):
         # Internal callers also work with disabled folders. Reader requests
         # always supply their identity so a hidden ID behaves like a missing ID.
+        visible, params = reader.folders if reader is not None else ("1", ())
         return self.db.one(
-            """SELECT d.*,f.path root,b.title book_title FROM documents d JOIN folders f ON d.folder_id=f.id
+            f"""SELECT d.*,f.path root,b.title book_title FROM documents d JOIN folders f ON d.folder_id=f.id
                      LEFT JOIN books b ON d.book_id=b.book_id
-                     WHERE d.doc_id=? AND (? IS NULL OR (f.enabled AND (NOT ? OR f.guest_access)))""",
-            (id, guest, guest),
+                     WHERE d.doc_id=? AND {visible}""",
+            (id, *params),
             True,
         )
 

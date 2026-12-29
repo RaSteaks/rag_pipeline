@@ -9,7 +9,7 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
-from . import chunking
+from . import chunking, entities, knowledge, provenance
 from .catalog import encode, section_ring, uid
 from .config import Problem
 from .inference import fingerprint
@@ -55,6 +55,7 @@ class Index:
         self.settings = settings
         self.db = db
         self.models = models
+        self.scheduler = None
         self.publish = threading.RLock()
         self.parsing = {}
         self.chroma_lock = threading.Lock()
@@ -275,7 +276,22 @@ class Index:
         chunks = self.split(doc, outline, model, target, job, spec=spec, reused=reused)
         if not chunks:
             raise Problem("未生成有效切片，请检查源文件。")
+        vocabulary = entities.vocabulary(self.settings.cfg.retrieval.aliases)
+        visuals = {
+            b["block_id"]: b["visual"]
+            for section in outline
+            for b in section["blocks"]
+            if "visual" in b
+        }
+        kinds = {b["block_id"]: b["type"] for section in outline for b in section["blocks"]}
         for c in chunks:
+            job.check()
+            c["features"] = knowledge.features(
+                c["body"], vocabulary, [kinds.get(k) for k in c["block_ids"]]
+            )
+            c["features"].extend(
+                ("visual", "rgb", encode(visuals[k])) for k in c["block_ids"] if k in visuals
+            )
             c["chunk_id"] = digest([version, doc["doc_id"], doc["revision"], c["index"]])
         if model:
             collection = self.collection(version, create=True)
@@ -305,6 +321,8 @@ class Index:
                     if texts:
                         job.check()
                         self.check_embedding(doc["folder_id"])
+                        if self.scheduler:
+                            self.scheduler.background_turn(job)
                         generated = model.embed(texts)
                     if len(generated) != len(texts):
                         raise Problem("向量数量不完整，请检查模型。", 503)
@@ -418,6 +436,7 @@ class Index:
                     c["tokens"],
                 ),
             )
+            knowledge.store_features(db, c["chunk_id"], c["features"])
             db.execute(
                 "INSERT INTO keywords(rowid,terms) VALUES(?,?)",
                 (row.lastrowid, " ".join(terms(c["text"]))),
@@ -562,7 +581,7 @@ class Index:
                             for b in s["blocks"]:
                                 attrs = {
                                     key: b[key]
-                                    for key in ("row_pages", "caption", "navigation_only")
+                                    for key in ("row_pages", "caption", "navigation_only", "visual")
                                     if key in b
                                 }
                                 if attrs:
@@ -574,6 +593,9 @@ class Index:
                         # this version. Keep keyword hits, but force re-embedding
                         # before a rollback or later activation.
                         published = doc if model or not active else doc | {"revision": "deferred"}
+                        before_facts = (
+                            provenance.fact_values(db, id, version) if doc.get("content") else None
+                        )
                         old = self.store(db, published, version, chunks)
                         db.execute(
                             """UPDATE documents SET status='ready',title=?,content=?,changed=?,cache=?,
@@ -598,6 +620,8 @@ class Index:
                                 id,
                             ),
                         )
+                        if before_facts is not None:
+                            provenance.changed_values(db, id, version, before_facts)
                     staged = []
                     self.discard(version, old)
                     if doc["cache"] != cache:

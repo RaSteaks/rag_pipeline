@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from itertools import islice
 from pathlib import Path
 
+from .budgets import StopQuery
 from .chunking import pieces
 from .config import Problem
 from .inference import fingerprint
@@ -176,6 +177,8 @@ def score_pairs(service, model, query, batch, rows, timings, scope):
     for pos in range(0, len(inputs), size):
         check()
         request = inputs[pos : pos + size]
+        if scope.call:
+            scope.call.model_request()
         scores = model.rank(query, [part for _, part in request])
         for i, (key, _) in enumerate(request):
             results[key] = max(results.get(key, -float("inf")), scores[i])
@@ -193,13 +196,19 @@ def rerank(service, plan, ranked, rows, top_k, timings, scope):
     result = {}
     if models.circuit["until"] <= time.time():
         limit = service.settings.cfg.reranker.max_candidates
+        if scope.call and scope.call.level:
+            limit = min(limit, max(top_k, 4))
         if plan.intent == "fact" and rows[ranked[0]]["matches"]:
             limit = min(limit, max(8, top_k))
         try:
             result = score_pairs(service, model, plan.query, ranked[:limit], rows, timings, scope)
             if result:
                 models.circuit = {"failures": 0, "until": 0.0}
+        except StopQuery:
+            raise
         except (Problem, OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError):
+            if scope.call:
+                scope.call.model_failed = True
             if models.use("reranker") is model:
                 models.rerank_failed()
     if not result:

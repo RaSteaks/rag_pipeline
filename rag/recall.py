@@ -3,7 +3,9 @@
 import time
 from itertools import pairwise
 
+from .budgets import StopQuery
 from .config import Problem
+from .contracts import Filters
 from .inference import fingerprint
 from .queries import COMMON, HAN, contains, identifiers, normalize, terms
 
@@ -26,23 +28,78 @@ def phrase(text):
 class SearchScope:
     """Keep one folder selection through all recall, reranking and evidence passes."""
 
-    sql = "f.enabled=1 AND (NOT ? OR f.guest_access=1) AND (? IS NULL OR f.id=?)"
-
-    def __init__(self, db, folder, guest):
+    def __init__(self, db, folder, reader, filters=None, previous=(), call=None, strategy="hybrid"):
+        self.call = call
         self.folder = folder
-        self.guest = guest
-        self.params = (guest, folder, folder)
-        # None is unrestricted by guest permissions. An empty tuple grants nothing.
-        self.guest_ids = self.visible_ids(db) if guest else None
-        self.key = (fingerprint(folder) if folder is not None else None, self.guest_ids)
+        self.reader = reader
+        self.strategy = strategy
+        filters = filters or Filters()
+        sql, params = reader.folders
+        self.folder_sql = f"{sql} AND (? IS NULL OR f.id=?)"
+        self.folder_params = (*params, folder, folder)
+        if filters.folder_ids is not None:
+            marks = ",".join("?" * len(filters.folder_ids))
+            self.folder_sql += f" AND f.id IN ({marks})" if marks else " AND 0"
+            self.folder_params += tuple(filters.folder_ids)
+        # None is unrestricted. An empty tuple grants nothing.
+        restricted = reader.restricted or filters.folder_ids is not None
+        self.visible = self.visible_ids(db) if restricted else None
+
+        self.excluded = frozenset((*filters.exclude_chunk_ids, *previous))
+        self.vector_terms = []
+        self.empty = False
+        self.chunk_sql = ""
+        self.chunk_params = ()
+        for column, values, negative in (
+            ("doc_id", filters.doc_ids, False),
+            ("section_id", filters.section_ids, False),
+            ("doc_id", filters.exclude_doc_ids, True),
+            ("chunk_id", self.excluded, True),
+        ):
+            if values is None or (negative and not values):
+                continue
+            if not values:
+                self.empty = True
+                self.chunk_sql += " AND 0"
+                continue
+            ids = sorted(set(values))
+            marks = ",".join("?" * len(ids))
+            operator = "NOT IN" if negative else "IN"
+            self.chunk_sql += f" AND c.{column} {operator} ({marks})"
+            self.chunk_params += tuple(ids)
+            if column != "chunk_id":
+                self.vector_terms.append({column: {"$nin" if negative else "$in": ids}})
+        # A type-specific query must not discard an older match just because
+        # other kinds of document occupied the first page of results.
+        if strategy == "media" and not filters.similar_to:
+            self.chunk_sql += " AND EXISTS (SELECT 1 FROM knowledge_items k WHERE k.chunk_id=c.chunk_id AND k.kind='media' AND (? IS NULL OR k.term=?))"
+            self.chunk_params += (filters.media_kind, filters.media_kind)
+        elif strategy == "memory":
+            self.chunk_sql += """ AND EXISTS (SELECT 1 FROM source_profiles p WHERE p.doc_id=c.doc_id
+              AND json_extract(p.profile,'$.source_type')='memory'
+              AND (? IS NULL OR json_extract(p.profile,'$.memory_kind')=?))"""
+            self.chunk_params += (filters.memory_kind, filters.memory_kind)
+        self.sql = self.folder_sql + self.chunk_sql
+        self.params = self.folder_params + self.chunk_params
+        self.key = (fingerprint(repr((folder, self.chunk_sql, self.chunk_params))), self.visible)
 
     def visible_ids(self, db):
-        rows = db.rows(f"SELECT f.id FROM folders f WHERE {self.sql} ORDER BY f.id", self.params)
+        rows = db.rows(
+            f"SELECT f.id FROM folders f WHERE {self.folder_sql} ORDER BY f.id", self.folder_params
+        )
         return tuple(row["id"] for row in rows)
 
+    def vector_where(self, folders):
+        terms = self.vector_terms.copy()
+        if folders is not None:
+            terms.append({"folder_id": {"$in": folders}})
+        if not terms:
+            return None
+        return terms[0] if len(terms) == 1 else {"$and": terms}
+
     def vector_filter(self, db):
-        if self.guest:
-            return list(self.guest_ids)
+        if self.visible is not None:
+            return list(self.visible)
         if self.folder is not None:
             return list(self.visible_ids(db))
         folders = db.rows("SELECT id,enabled FROM folders")
@@ -81,15 +138,16 @@ def label_hits(db, version, scope, match, limit, headings):
         table = "doc_labels"
         source = "doc_labels JOIN documents d ON d.rowid=doc_labels.rowid"
         target = "doc_id=d.doc_id"
+    require_chunk = " AND chunk_id IS NOT NULL" if scope.chunk_sql else ""
     return [
         row["chunk_id"]
         for row in db.rows(
-            f"""SELECT (SELECT chunk_id FROM chunks WHERE version=? AND {target}
+            f"""SELECT (SELECT c.chunk_id FROM chunks c WHERE c.version=? AND {target} {scope.chunk_sql}
                      ORDER BY position LIMIT 1) chunk_id
                 FROM {source} JOIN folders f ON f.id=d.folder_id
-                WHERE {table} MATCH ? AND {scope.sql}
+                WHERE {table} MATCH ? AND {scope.folder_sql}{require_chunk}
                 ORDER BY rank LIMIT ?""",
-            (version, match, *scope.params, limit),
+            (version, *scope.chunk_params, match, *scope.folder_params, limit),
         )
         if row["chunk_id"]
     ]
@@ -149,7 +207,8 @@ def lexical(db, version, plan, scope, limit, timings):
     return channels
 
 
-def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope_key):
+def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope):
+    scope_key = scope.key
     from chromadb.errors import ChromaError
 
     runtime = service.models.inference
@@ -175,12 +234,25 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
                 if service.models.use("embedding") is not embed:
                     return None
                 try:
-                    values = embed.embed([queries[i] for i in missing], True)
+                    if scope.call:
+                        scope.call.model_request()
+                    cfg = service.settings.cfg
+                    values = runtime.embed_queries(
+                        embed,
+                        [queries[i] for i in missing],
+                        (embed, version, scope_key, prefix),
+                        cfg.scheduling.batch_ms if scope.call else 0,
+                        cfg.embedding.batch_size,
+                    )
+                except StopQuery:
+                    raise
                 except Problem:
                     # Optional variants may exceed an endpoint's context or batch size.
                     if not plan.variants or service.models.use("embedding") is not embed:
                         raise
                     missing = [0] if inputs[0] is None else []
+                    if missing and scope.call:
+                        scope.call.model_request()
                     values = embed.embed([plan.query], True) if missing else []
                     inputs = inputs[:1]
                 for i, value in zip(missing, values, strict=True):
@@ -188,8 +260,10 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
                     cache.put(keys[i], value)
             timings["embedding"] = elapsed(start)
             start = time.monotonic()
-            where = None if folders is None else {"folder_id": {"$in": folders}}
-            count = min(size, limit)
+            where = scope.vector_where(folders)
+            # Chroma stores the chunk ID as the record key, not as metadata.
+            # Overfetch at most the excluded count so it cannot displace fresh hits.
+            count = min(size, limit + len(scope.excluded))
             if where and size >= 20_000:
                 # Group only identical publication, model, scope and limits.
                 # For small or unfiltered queries the wait costs more than the filter.
@@ -199,6 +273,8 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
                 result = collection.query(
                     query_embeddings=inputs, n_results=count, where=where, include=[]
                 )["ids"]
+            if scope.excluded:
+                result = [[key for key in ids if key not in scope.excluded][:limit] for ids in result]
             timings["vector"] = elapsed(start)
             channels = {
                 ("vector" if not i else f"semantic_{i - 1}"): ids for i, ids in enumerate(result)
@@ -206,6 +282,8 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
             if len(inputs) == len(queries) and sum(map(len, channels.values())) <= 1024:
                 runtime.candidates.put(candidate_key, channels)
             return channels
+    except StopQuery:
+        raise
     except (
         Problem,
         ChromaError,
@@ -216,6 +294,8 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
         TypeError,
         IndexError,
     ) as exc:
+        if scope.call:
+            scope.call.model_failed = True
         if not isinstance(exc, Problem):
             service.index.suspect = True
         service.db.log("向量检索失败，已切换为关键词检索。", "WARNING")
@@ -225,10 +305,16 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
 def recall(service, plan, top_k, scope, timings):
     db = service.db
     opts = service.settings.cfg.retrieval
+    waiting = time.monotonic()
     with db.lock:
+        if scope.call:
+            scope.call.catalog_wait += elapsed(waiting)
         version = db.version()
         epoch = db.search_generation
-        embed = service.models.use("embedding") if version != "keyword" else None
+        if scope.strategy in ("skip", "live", "graph", "global"):
+            return version, {}, "keyword"
+        allow_vectors = scope.strategy != "keyword" and (not scope.call or scope.call.level < 3)
+        embed = service.models.use("embedding") if version != "keyword" and allow_vectors else None
         folders = scope.vector_filter(db) if embed else None
     runtime = service.models.inference
     limit = max(top_k, opts.bm25_top_k)
@@ -255,6 +341,8 @@ def recall(service, plan, top_k, scope, timings):
                 runtime.candidates.put(key, channel)
             return channel
 
+    if scope.empty or scope.visible == ():
+        return version, {}, "hybrid" if embed else "keyword"
     if not embed:
         return version, keywords(), "keyword"
     if folders == []:
@@ -262,10 +350,13 @@ def recall(service, plan, top_k, scope, timings):
     # The SQLite connection and its lock stay in the lexical worker. The
     # inference thread holds neither during network calls or Chroma reads.
     task = runtime.pool.submit(keywords)
-    semantic = vectors(
-        service, embed, version, plan, folders, max(top_k, opts.vector_top_k), timings, epoch, scope.key
-    )
-    channels = task.result()
+    try:
+        semantic = vectors(
+            service, embed, version, plan, folders, max(top_k, opts.vector_top_k), timings, epoch, scope
+        )
+    finally:
+        # Model quota/cancellation cannot leave a stale SQLite worker outside the admission bound.
+        channels = task.result()
     return version, (semantic or {}) | channels, "keyword" if semantic is None else "hybrid"
 
 
@@ -296,7 +387,7 @@ def check_publication(db, version, scope, ids):
     """Reject stale results if a long model call crossed a publication or removal."""
     with db.lock:
         # Revocation during embedding can make even the candidate set empty.
-        if scope.guest and scope.visible_ids(db) != scope.guest_ids:
+        if scope.visible is not None and scope.visible_ids(db) != scope.visible:
             raise Problem("搜索期间文档或可见范围已改变，请重试。", 409)
         if not ids:
             return

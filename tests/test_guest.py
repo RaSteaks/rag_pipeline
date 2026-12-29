@@ -125,6 +125,28 @@ def test_guest_pdf_assets_and_markdown_media(admin, guest, books, tmp_path):
                 assert guest.get(path).content == response.content
 
 
+def test_guest_standalone_picture_is_a_preview(admin, guest, books):
+    folder = guest.get(LIBRARY + "/home").json()["folders"][0]["id"]
+    admin.patch(
+        FOLDERS + "/" + folder, json={"file_types": [".png"], "auto_index": False}
+    ).raise_for_status()
+    pix = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 2400, 120), 0)
+    pix.clear_with(75)
+    original = pix.tobytes("png") + b"source-only metadata"
+    (books / "photo.png").write_bytes(original)
+    admin.post("/sync").raise_for_status()
+    doc = DOCUMENTS + "/" + guest.get(DOCUMENTS).json()["items"][0]["doc_id"]
+    section = guest.get(doc).json()["outline"][0]["section_id"]
+    page = guest.get(doc + "/sections/" + section)
+    resource = re.search(r"/api/v1/library/documents/\w+/assets/[\w.-]+", page.text)[0]
+    preview = guest.get(resource)
+    assert preview.headers["content-type"] == "image/png"
+    assert b"source-only metadata" not in preview.content
+    assert pymupdf.Pixmap(preview.content).width == 2000
+    assert guest.get(doc + "/original").status_code == 401
+    assert admin.get(doc + "/original").content == original
+
+
 def test_guest_links_relations_neighbors_and_parent(admin, guest, books, tmp_path):
     private = tmp_path / "private"
     (books / "guide.md").write_text(

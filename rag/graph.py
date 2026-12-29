@@ -7,6 +7,7 @@ import time
 from collections import defaultdict
 
 from . import book_views, graph_terms, graph_topics
+from .access import Reader
 from .config import Problem
 from .graph_topics import ALIKE, centered, spiral
 
@@ -387,8 +388,9 @@ class Graph:
         deadline = time.monotonic() + budget
         with self.db.lock:
             rows = self.nodes()
-            books = book_views.summaries(self.db, pages=True, guest=guest)
-            folders = book_views.folders(self.db, books, guest=guest)
+            reader = Reader(guest=guest)
+            books = book_views.summaries(self.db, pages=True, reader=reader)
+            folders = book_views.folders(self.db, books, reader=reader)
             active = self.db.active()
         version = active and active["version"]
         visible = {folder["id"] for folder in folders} if guest else None

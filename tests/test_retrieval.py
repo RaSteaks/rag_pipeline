@@ -12,6 +12,7 @@ from rag.blocks import block, sections
 from rag.chunking import chunk
 from rag.config import Problem
 from rag.context import build_context
+from rag.jobs import Progress
 from rag.llama import Client
 from rag.models import external
 from rag.queries import identifiers
@@ -487,3 +488,58 @@ def test_filtered_query_preserves_ownership_across_groups(service):
         results = list(pool.map(request, range(12)))
     for i, result in enumerate(results):
         assert result == [[str(i % 2), f"query-{i}"], [str(i % 2), f"variant-{i}"]]
+
+
+def test_compound_coverage_and_followup_references(books, admin):
+    (books / "video.md").write_text(
+        "# A 项目\n\n交付母版的视频编码必须使用 ProRes 422 HQ。", encoding="utf8"
+    )
+    admin.post("/sync").raise_for_status()
+    endpoint = "/api/v1/context"
+    body = {"query": "A 项目交付母版的视频编码和音频采样率分别是什么？", "top_k": 1}
+    first = admin.post(endpoint, json=body).json()
+    assert first["status"] == "partial" and not first["answerable"]
+    assert [p["covered"] for p in first["coverage"]] == [True, False]
+    assert any("音频采样率" in m for m in first["missing"])
+    source = first["evidence"][0]
+    (books / "audio.md").write_text("# A 项目\n\n音频采样率为 48 kHz。", encoding="utf8")
+    admin.post("/sync").raise_for_status()
+    previous = source["chunk_ids"] * 2 + ["0" * 32]
+    merged = admin.post(endpoint, json=body | {"previous_chunk_ids": previous}).json()
+    assert merged["answerable"] and merged["unavailable_previous"] == 1
+    assert [c["citations"] for c in merged["coverage"]] == [[1], [2]]
+    assert merged["context"].count("ProRes") == merged["context"].count("48 kHz") == 1
+    assert merged["evidence"][0]["sources"][0]["kind"] == "previous"
+    assert len(merged["context"].encode()) <= 4096
+    limited = admin.post(
+        endpoint, json=body | {"previous_chunk_ids": previous, "exclude_doc_ids": [source["doc_id"]]}
+    ).json()
+    assert "ProRes" not in limited["context"] and not limited["answerable"]
+    assert admin.post(endpoint, json=body | {"previous_chunk_ids": ["not-an-id"]}).status_code == 422
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_filters_are_applied_before_ranking_and_evidence_expansion(books, admin, hybrid):
+    for name in ("first", "second"):
+        (books / f"{name}.md").write_text(f"# A\n\nneedle {name}\n\n# B\n\nneedle another {name}")
+    admin.post("/sync").raise_for_status()
+    if hybrid:
+        service = admin.app.state.service
+        service.models.clients["candidate"] = Model()
+        service.index.build(Progress(service.db), 100)
+    search = "/api/v1/search"
+    body = {"query": "needle", "top_k": 1}
+    first = admin.post(search, json=body).json()["items"][0]
+    folder = first["folder"]["id"]
+    assert not admin.post(search, json=body | {"folder_ids": []}).json()["items"]
+    scope = body | {"doc_ids": [first["doc_id"]], "folder_ids": [folder, "0" * 32]}
+    for filt in ({"exclude_doc_ids": [first["doc_id"]]}, {"section_ids": []}):
+        assert not admin.post(search, json=scope | filt).json()["items"]
+    next_hit = admin.post(search, json=scope | {"exclude_chunk_ids": [first["chunk_id"]]}).json()
+    assert next_hit["mode"] == ("hybrid" if hybrid else "keyword")
+    second = next_hit["items"][0]
+    assert second["doc_id"] == first["doc_id"] and second["section_id"] != first["section_id"]
+    bound = scope | {"section_ids": [second["section_id"]], "previous_chunk_ids": [first["chunk_id"]]}
+    result = admin.post("/api/v1/context", json=bound).json()
+    assert {e["section_id"] for e in result["evidence"]} == {second["section_id"]}
+    assert result["unavailable_previous"] == 1

@@ -2,17 +2,19 @@ import { api, query } from "../api.js";
 import { h, put, num, dateTime, empty, pager } from "../dom.js";
 import { heading, action, confirm, table, cell } from "./common.js";
 import retrieval from "./retrieval.js";
+import { agentCalls } from "./agents.js";
 
 export default async function logs(ctx) {
   const view = ctx.params.get("view") || "logs";
   const tabs = h("nav", { class: "tabs", "aria-label": "日志类型" },
     h("a", { href: "/manager/logs", "aria-current": view === "logs" ? "page" : null }, "运行日志"),
     h("a", { href: "/manager/logs?view=history", "aria-current": view === "history" ? "page" : null }, "搜索记录"),
+    h("a", { href: "/manager/logs?view=agents", "aria-current": view === "agents" ? "page" : null }, "Agent 调用"),
     h("a", { href: "/manager/logs?view=retrieval", "aria-current": view === "retrieval" ? "page" : null }, "检索诊断"));
   const box = h("div");
-  if (view === "retrieval") {
+  if (view === "retrieval" || view === "agents") {
     put(ctx.main, heading("日志"), tabs, box);
-    return retrieval(ctx, box);
+    return view === "agents" ? agentCalls(ctx, box) : retrieval(ctx, box);
   }
   if (view !== "history") {
     let refresh = null;
@@ -41,7 +43,7 @@ export default async function logs(ctx) {
   const keyword = ctx.params.get("keyword") || "";
   const input = h("input", { type: "search", value: keyword, placeholder: "按搜索内容筛选", "aria-label": "按搜索内容筛选" });
   const data = await ctx.get(`/manager/history${query({ limit, offset: offset || "", keyword })}`);
-  if (!ctx.current()) return;
+  if (!ctx.currentPage(data.total, limit)) return;
   put(box, h("form", { class: "filters", onsubmit: (e) => { e.preventDefault(); ctx.go(`/manager/logs${query({ view: "history", keyword: input.value.trim() })}`); } }, input,
     data.total > 0 && action("清空记录", async () => {
       if (await confirm("清空搜索记录？", "全部搜索记录会被删除，无法恢复。", "清空", () => api("/manager/history", { method: "DELETE" }))) ctx.go("/manager/logs?view=history");

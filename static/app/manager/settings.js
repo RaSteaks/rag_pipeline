@@ -1,6 +1,7 @@
 import { api } from "../api.js";
+import { agentMemories } from "./agents.js";
 import { h, put, field, check, dialog, toast } from "../dom.js";
-import { heading, panel, action, post, confirm, passwordField, follow } from "./common.js";
+import { heading, panel, action, post, confirm, passwordField, follow, cell, table } from "./common.js";
 
 const MASK_NOTE = "密钥显示为 ********，保持不变即可保留原值。";
 
@@ -20,7 +21,94 @@ function guestFolderError(library, granted) {
   return null;
 }
 
+async function showToken(title, token) {
+  const input = h("input", { value: token, readonly: true, class: "mono", onfocus: (e) => e.target.select() });
+  await dialog({ title, cancelText: "我已保存", body: [h("p", {}, "只显示这一次，请现在保存。"),
+    h("div", { class: "input-row" }, input, action("复制", async () => {
+      // 非 HTTPS 页面没有剪贴板接口，选中后由用户自行复制
+      if (navigator.clipboard) { await navigator.clipboard.writeText(token); toast("已复制"); } else { input.select(); toast("已选中，请按复制快捷键"); }
+    }))] });
+}
+
+const permissions = {
+  "knowledge.search": "搜索摘要",
+  "knowledge.context": "获取上下文",
+  "knowledge.read": "浏览文档和阅读原文",
+  "knowledge.propose": "提交记忆待审核",
+  "knowledge.analyze": "图谱和全库分析",
+  "knowledge.collaborate": "工作区协作",
+  "knowledge.audit": "保存快照和决策",
+};
+
+function agentPanel(agents, folders, folderError, folderName, reload) {
+  if (agents.error || !Array.isArray(agents.items)) {
+    return panel("Agent 令牌", h("p", { class: "form-error" }, agents.error || "无法读取 Agent 令牌。"));
+  }
+  const names = new Map(folders.map((f) => [f.id, folderName(f) + (f.enabled ? "" : "（已停用）")]));
+  const edit = async (item) => {
+    const group = (label, key, choices, selected) => h("fieldset", {},
+      h("legend", {}, label), h("div", { class: "types" }, choices.map(([id, text]) =>
+        h("label", {}, h("input", { type: "checkbox", name: key, value: id, checked: selected.includes(id) }), text))));
+    const limit = (key, label, min, max, fallback) => field(label, h("input", { type: "number", name: key,
+      min, max, value: String(item?.limits[key] ?? fallback), required: true }));
+    const result = await dialog({
+      title: item ? "编辑 Agent 权限" : "创建 Agent 令牌", submitText: item ? "保存" : "创建",
+      lockWhileSubmitting: true,
+      body: [
+        field("Agent 名称", h("input", { name: "name", value: item?.name || "", maxlength: "80", required: true, placeholder: "例如 技术文档助手" })),
+        group("允许的操作", "permissions", Object.entries(permissions), item?.permissions || ["knowledge.search", "knowledge.context", "knowledge.read"]),
+        group("允许访问的文件夹", "folder_ids", [...names], item?.folder_ids || []),
+        h("p", { class: "hint" }, "只授权勾选的文件夹。停用期间不可访问，重新启用后恢复授权。"),
+        field("调度优先级", h("select", { name: "priority" },
+          h("option", { value: "interactive" }, "P1 · 实时查询"),
+          h("option", { value: "batch", selected: item?.limits.priority === "batch" }, "P2 · 批量研究")),
+          "高负载时优先保留实时查询，批量任务稍后重试。"),
+        h("details", {}, h("summary", {}, "调用限额"),
+          h("div", { class: "grid-3" }, limit("per_minute", "每分钟次数", 1, 3600, 60),
+            limit("concurrent", "最大并发", 1, 32, 2), limit("context_bytes", "上下文字节", 64, 32768, 8192))),
+        passwordField(),
+      ],
+      submit: (form) => {
+        const body = { name: form.get("name").trim(), password: form.get("password"),
+          limits: { priority: form.get("priority"), per_minute: Number(form.get("per_minute")), concurrent: Number(form.get("concurrent")), context_bytes: Number(form.get("context_bytes")) },
+          permissions: form.getAll("permissions"), folder_ids: form.getAll("folder_ids") };
+        if (!body.name || !body.permissions.length || !body.folder_ids.length) {
+          throw new Error("请填写名称，并至少选择一项权限和一个文件夹。");
+        }
+        if (!body.permissions.includes("knowledge.context") && body.permissions.some((p) => ["knowledge.collaborate", "knowledge.audit", "knowledge.analyze"].includes(p))) {
+          throw new Error("分析、协作和审计需要同时勾选“获取上下文”。");
+        }
+        return item ? api(`/manager/agent-tokens/${item.id}`, { method: "PUT", body }) : post("/agent-tokens", body);
+      },
+    });
+    if (!result) return;
+    if (result.token) await showToken("新 Agent 令牌", result.token);
+    else toast("Agent 权限已更新");
+    await reload();
+  };
+  const revoke = async (item) => {
+    if (await confirm("撤销 Agent 令牌？", `“${item.name}”将立即失去访问权限。`, "撤销",
+      () => api(`/manager/agent-tokens/${item.id}`, { method: "DELETE" }))) await reload();
+  };
+  return panel("Agent 令牌",
+    h("p", { class: "meta" }, "默认只读。允许提交记忆后，提案仍需管理员审核才能入库。"),
+    agents.mcp_url ? field("MCP HTTP 地址", h("input", { value: agents.mcp_url, readonly: true, class: "mono", onfocus: (e) => e.target.select() }))
+      : h("p", { class: "hint" }, "MCP HTTP 未启用。使用本机 stdio 连接时无需开启。"),
+    h("div", { class: "actions" },
+      h("a", { href: "/manager/settings?section=memories" }, `审核记忆（${agents.pending_memories}）`),
+      h("a", { href: "/manager/logs?view=agents" }, "查看 Agent 调用")),
+    agents.items.length > 0 && table(["名称", "权限", "文件夹", "操作"], agents.items.map((item) =>
+      h("tr", {}, cell("名称", h("a", { href: `/manager/logs?view=agents&agent_id=${item.id}` }, item.name), h("span", { class: "hint" }, item.limits.priority === "batch" ? "批量研究" : "实时查询")), cell("权限", item.permissions.map((p) => permissions[p]).join("、")),
+        cell("文件夹", item.folder_ids.map((id) => names.get(id) || "列表已变化").join("、") || "无可用授权"),
+        cell("操作", h("div", { class: "actions" },
+          names.size > 0 && item.folder_ids.every((id) => names.has(id)) && action("编辑权限", () => edit(item)),
+          action("撤销", () => revoke(item), { kind: "danger" }))))), "Agent 令牌"),
+    names.size ? h("div", { class: "actions" }, action("创建 Agent 令牌", () => edit(null)))
+      : h("p", { class: "hint" }, folderError || "请先添加知识库文件夹。"));
+}
+
 export default async function settings(ctx) {
+  if (ctx.params.get("section") === "memories") return agentMemories(ctx);
   // 单个接口被代理拦截时，保留访问设置，方便管理员修正代理配置。
   const extra = async (path) => {
     try { return await api(path, { signal: ctx.signal }); } catch (e) {
@@ -28,7 +116,10 @@ export default async function settings(ctx) {
       return { error: e.message };
     }
   };
-  const [s, pdf, token, library] = await Promise.all([ctx.get("/manager/settings"), extra("/manager/pdf"), extra("/manager/api-token"), extra("/manager/folders?limit=500")]);
+  const [s, pdf, token, library, agents] = await Promise.all([
+    ctx.get("/manager/settings"), extra("/manager/pdf"), extra("/manager/api-token"),
+    extra("/manager/folders?limit=500"), extra("/manager/agent-tokens"),
+  ]);
   if (!ctx.current()) return;
   const folderError = guestFolderError(library, s.access.guest_folders);
   const folders = folderError ? [] : library.items;
@@ -139,19 +230,15 @@ export default async function settings(ctx) {
       try { aliases = JSON.parse(d.get("aliases")); } catch { throw new Error("别名格式无效，请检查引号、逗号和括号。"); }
       return patch({ retrieval: { aliases } });
     })),
-    token.error ? panel("接口令牌", h("p", { class: "form-error" }, token.error)) : panel("接口令牌", h("p", { class: "meta" }, "供 OpenClaw 等程序调用搜索和同步接口，不能进入管理页面。"),
+    agentPanel(agents, folders, folderError, folderName, reload),
+    token.error ? panel("接口令牌", h("p", { class: "form-error" }, token.error)) : panel("接口令牌", h("p", { class: "meta" }, "可访问所有已启用的文件夹、同步索引和关闭服务。只读接入请使用上方的 Agent 令牌。"),
       h("p", {}, token.configured ? "已设置令牌。" : "还没有令牌。"),
       h("div", { class: "actions" }, action(token.configured ? "重新生成" : "生成令牌", async () => {
         // 轮换成功后旧令牌立即失效，新令牌只在此次响应中返回。
         const result = await dialog({ title: token.configured ? "重新生成令牌" : "生成令牌", submitText: "生成", lockWhileSubmitting: true,
           body: [token.configured && h("p", {}, "旧令牌会立即失效，正在使用它的程序需要更新。"), passwordField()], submit: (f) => post("/api-token", { password: f.get("password") }) });
         if (!result?.token) return;
-        const input = h("input", { value: result.token, readonly: true, class: "mono", onfocus: (e) => e.target.select() });
-        await dialog({ title: "新令牌", cancelText: "我已保存", body: [h("p", {}, "只显示这一次，请现在保存。"),
-          h("div", { class: "input-row" }, input, action("复制", async () => {
-            // 非 HTTPS 页面没有剪贴板接口，选中后由用户自行复制
-            if (navigator.clipboard) { await navigator.clipboard.writeText(result.token); toast("已复制"); } else { input.select(); toast("已选中，请按复制快捷键"); }
-          }))] });
+        await showToken("新令牌", result.token);
         await reload();
       }), token.configured && action("删除令牌", async () => {
         if (await confirm("删除令牌？", "正在使用它的程序将无法继续调用接口。", "删除", () => api("/manager/api-token", { method: "DELETE" }))) await reload();
@@ -163,5 +250,9 @@ export default async function settings(ctx) {
         submit: (f) => api("/manager/config", { method: "PUT", body: { yaml_text: f.get("yaml"), version: cfg.version } }) });
       if (saved) { toast(saved.job_id ? "配置已保存，正在更新文件夹的索引" : "配置已保存"); await reload(); }
     })))));
+  if (ctx.params.get("section") === "agents") {
+    const title = [...ctx.main.querySelectorAll("h2")].find((el) => el.textContent === "Agent 令牌");
+    title?.closest("section")?.scrollIntoView();
+  }
   if (ctx.params.get("section") === "pdf") engine.closest("section")?.scrollIntoView();
 }

@@ -9,6 +9,8 @@ access:
   trusted_proxies: []      # 受控代理的 IP 或 CIDR 列表。proxy 模式额外信任回环地址
   proxy_url: ""            # 可信代理的固定外部地址，如 https://kb.example.com:8901/rag，留空按转发头识别
 data_dir: data
+# 仅影响额外勾选的独立图片和视频。需要本机 tesseract 及相应语言包。
+media_ocr_language: ""     # 例如 eng 或 chi_sim+eng。空字符串关闭本地媒体 OCR。
 download_proxy: auto       # auto 自动，system 系统代理，tun 交给系统路由（需自行开启 TUN）
 deleted_retention_days: 3
 uploads:
@@ -48,6 +50,31 @@ retrieval:
   max_expansions: 3        # 0–6，原始问题始终保留，0 关闭额外查询
   diversity: 0.25          # 0–1，越高越倾向于保留不同内容
   aliases: {}              # 例如 {"光圈": ["aperture", "f-stop"]}
+
+# 服务进程共享的调度策略。管理页“调度与负载”可在线调整。
+scheduling:
+  concurrent: 4             # 同时执行的检索数
+  read_concurrent: 8        # 独立的阅读并发
+  per_minute: 600           # 检索和阅读共用最近 60 秒的额度
+  queue_sizes: [8, 16, 32]  # P0 网页、P1 实时、P2 批量。0 表示无空位就拒绝
+  wait_ms: [1000, 3000, 15000]
+  weights: [50, 30, 15, 5]  # 前三项分配检索机会，最后一项给后台向量批次
+  read_queue: 16
+  agent_queue: 8
+  task_queue: 4
+  task_concurrent: 2
+  task_queries: 20
+  task_bytes: 131072
+  task_model_calls: 40
+  task_seconds: 300
+  repeat_limit: 3
+  no_progress: 3
+  batch_ms: 5               # 查询向量合批窗口，0 关闭
+  auto_degrade: true
+  busy_percent: 50
+  high_percent: 75
+  overload_percent: 95
+  recovery_seconds: 5
 
 knowledge_sources: []
 #   - name: 论文

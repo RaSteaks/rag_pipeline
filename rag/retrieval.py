@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from .access import FULL_READER
 from .book_views import reference
 from .queries import COMMON, Plan, plan_query, terms
 from .ranking import fuse, rerank, select, shortlist
@@ -105,12 +106,19 @@ class Hits:
 def retrieve(service, query, top_k, scope: SearchScope):
     db = service.db
     opts = service.settings.cfg.retrieval
+    level = scope.call.level if scope.call else 0
+    if level:
+        opts = opts.model_copy(
+            update={"max_expansions": min(opts.max_expansions, 1 if level == 1 else 0)}
+        )
     start = time.monotonic()
     plan = plan_query(query, opts)
     timings = {"plan": elapsed(start)}
     start = time.monotonic()
     limit = top_k
     for attempt in range(3):
+        if scope.call:
+            scope.call.check()
         version, channels, mode = recall(service, plan, limit, scope, timings)
         rows = candidates(db, version, channels, scope)
         available = Counter(r["doc_id"] for r in rows.values())
@@ -138,10 +146,20 @@ def retrieve(service, query, top_k, scope: SearchScope):
     ranked, scores = fuse(plan, channels, rows, opts.rrf_k)
     ranked = shortlist(ranked, rows, max(opts.rrf_top_k, top_k), opts.max_chunks_per_doc)
     timings["fusion"] = elapsed(start)
-    if service.models.use("reranker"):
-        check_publication(db, version, scope, ranked)
-    rerank_scores, warning = rerank(service, plan, ranked, rows, top_k, timings, scope)
-    notice = "向量模型尚未就绪，已使用关键词检索。" if mode == "keyword" else None
+    if scope.call:
+        scope.call.check()
+    if level >= 2:
+        rerank_scores, warning = {}, None
+    else:
+        if service.models.use("reranker"):
+            check_publication(db, version, scope, ranked)
+        rerank_scores, warning = rerank(service, plan, ranked, rows, top_k, timings, scope)
+    notice = "向量模型尚未就绪，已使用关键词检索。" if mode == "keyword" and level < 3 else None
+    if scope.strategy in ("skip", "live", "keyword", "graph", "global"):
+        notice = None
+    if level:
+        reasons = ("", "已减少查询扩展和重排候选。", "已暂停扩展与重排序。", "已切换为关键词检索。")
+        notice = (notice or "") + "当前负载较高，" + reasons[level]
     if warning:
         notice = (notice or "") + warning
     start = time.monotonic()
@@ -165,23 +183,40 @@ def retrieve(service, query, top_k, scope: SearchScope):
     return Hits(plan, version, hits, mode, bool(rerank_scores), notice, timings, channels)
 
 
-def finish(service, hits, started, record):
+def finish(service, hits, started, record, *, gap=None):
     duration = elapsed(started)
     hits.timings["total"] = duration
     service.models.inference.observe(hits.timings, hits.mode, hits.reranked)
     if record:
         with service.db.transaction() as conn:
-            conn.execute(
+            row = conn.execute(
                 "INSERT INTO history(query,count,latency_ms,created_at) VALUES(?,?,?,?)",
                 (hits.plan.query, len(hits.rows), duration, time.time()),
             )
+            if gap:
+                conn.execute(
+                    "INSERT INTO knowledge_gaps(history_id,kind,fields) VALUES(?,?,?)",
+                    (row.lastrowid, gap["kind"], json.dumps(gap["fields"], ensure_ascii=False)),
+                )
             conn.execute("DELETE FROM history WHERE id <= (SELECT max(id)-10000 FROM history)")
     return duration
 
 
-def search(service, query, top_k, folder=None, legacy=False, record=True, debug=False, *, guest=False):
+def search(
+    service,
+    query,
+    top_k,
+    folder=None,
+    legacy=False,
+    record=True,
+    debug=False,
+    *,
+    reader=FULL_READER,
+    filters=None,
+    call=None,
+):
     started = time.monotonic()
-    scope = SearchScope(service.db, folder, guest)
+    scope = SearchScope(service.db, folder, reader, filters, call=call)
     hits = retrieve(service, query, top_k, scope)
     if legacy:
         totals = chunk_totals(
@@ -250,6 +285,6 @@ def search(service, query, top_k, folder=None, legacy=False, record=True, debug=
         "reranked": hits.reranked,
         "notice": hits.notice,
     }
-    if debug and not guest:
+    if debug and not reader.restricted:
         result["diagnostics"] = hits.diagnostics()
     return result

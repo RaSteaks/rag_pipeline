@@ -32,7 +32,7 @@ CSP：`default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self';
 - 401 `login_required`（未登录或会话失效）、`wrong_password`（密码输错，会话仍有效）；403 `forbidden`；409 `conflict` 类；422 `invalid_request`；429 `too_many_attempts`（带 `Retry-After`）；503 `not_ready`。
 - 列表接口支持 `limit`、`offset`，返回 `{"items":[],"total":0}`。
 - 登录、首次设置和管理员会话的写请求必须带 `X-Requested-With: rag`。非 Bearer 身份的写请求如带 `Origin`，必须与服务识别的外部协议、主机及端口一致，默认端口归一化后比较。挂载前缀不属于 Origin。
-- 耗时操作返回 202 `{"job_id":"..."}`，前端轮询 `GET /api/v1/manager/jobs/{id}`。
+- 耗时操作返回 202 `{"job_id":"..."}`，前端可订阅任务事件，或批量查询状态。
 
 ## 4. 访问控制
 
@@ -46,21 +46,55 @@ CSP：`default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self';
 
 身份：
 
-- 管理员会话 `rag_session` 有全部权限。Cookie 设置 HttpOnly、SameSite=Lax，按外部协议决定 Secure。登录和退出使用相同的 Path，即挂载前缀或 `/`。
+- 管理员会话 `rag_session` 有全部网页和管理权限。Cookie 设置 HttpOnly、SameSite=Lax，按外部协议决定 Secure。登录和退出使用相同的 Path，即挂载前缀或 `/`。
 - Bearer `api_token`：阅读、检索、`/sync`、`/status`、`/stats`、`/reload-config`、`/shutdown`。不能访问 `/api/v1/manager/*`、`/config/*`、`/logs`。
+- 专用 Agent 令牌通过 Bearer 传入，只能访问下方列出的授权接口和可选 MCP 端点。令牌的权限和文件夹范围取交集。
+- 显式传入的 Bearer 优先于 Cookie。无效或已撤销的 Bearer 返回 401 `invalid_token`，即使请求同时带有有效会话、本机允许匿名访问或开启了访客模式。
 - `/api/v1/manager/*` 在任何模式下都需要管理员会话。
 
 登录按来源和全局限速，失败信息不区分用户名与密码。改密码后旧会话全部失效。首次设置需要一次性设置码，服务启动且无密码时生成，打印在本机控制台，也可用 `python cli.py setup-code` 查看。设置成功即作废。重置密码可用 `python cli.py set-password`。这两个命令仅支持本机配置。
 
-任何接口和日志都不得返回 `api_key`、`password_hash`、`session_secret`、`api_token` 明文；配置原文中以 `"********"` 代替，保存时遇到该占位符保留原值。
+只有创建或轮换令牌的成功响应会返回一次新令牌。其他接口和日志不得返回 `api_key`、`password_hash`、`session_secret`、`api_token` 明文；配置原文中以 `"********"` 代替，保存时遇到该占位符保留原值。
 
 ```
-GET  /api/v1/auth/session   -> {authenticated, role:"admin"|"api"|"anonymous", username|null,
+GET  /api/v1/auth/session   -> {authenticated, role:"admin"|"api"|"agent"|"anonymous", username|null,
+                               permissions?:[string]（仅 agent 返回）,
                                setup_required, can_read, guest, access_mode:"local"|"proxy"|"public"}
 POST /api/v1/auth/login     {username,password}               -> session 对象
 POST /api/v1/auth/setup     {setup_code,username,password}    -> session 对象（密码至少 10 位）
 POST /api/v1/auth/logout
 ```
+
+### Agent 授权
+
+| 权限 | 允许访问的接口 |
+|---|---|
+| 所有 Agent 令牌 | `GET /health`、`GET /api/v1/auth/session`、`GET /api/v1/library/home`，以及下方本令牌的任务状态查询和订阅。首页只返回已授权且已启用的文件夹、统计和索引状态，`recent` 为空。 |
+| `knowledge.search` | `POST /api/v1/search` |
+| `knowledge.context` | `POST /api/v1/context` |
+| `knowledge.read` | `GET /api/v1/library/documents`、文档详情及 `/sections/{section_id}`。列表直接列出书中的文档，便于按 ID 读取。 |
+| `knowledge.propose` | `POST /api/v1/agent/memories` 提交待审核提案，`GET /api/v1/agent/memories/{id}` 只查自己的提案。默认不授予。 |
+| `knowledge.analyze` | 使用 `graph` 和 `global` 进行受限聚合和关系遍历。 |
+| `knowledge.collaborate` | 加入管理员指定的工作区，读取和共享可见切片引用。 |
+| `knowledge.audit` | 创建证据快照，追加本凭证的决策，查询受影响的任务。 |
+
+以上三项都须同时拥有 `knowledge.context`。未授权的操作返回 403。范围外文档和章节返回 404，范围外的检索或列表为空。旧接口、管理、原文件、首页图谱、原始图片及诊断信息不在授权范围内。`debug` 无效。文件夹限制应用于各召回通道、重排、证据扩展和章节链接。停用文件夹时暂时不可见，移除则删除对应授权。权限变更无需重建索引。
+
+可选的 `/mcp` 接收 Streamable HTTP 请求，仅接受专用 Agent 令牌。启用方法和工具表见 [MCP 接入](agent.md#连接-mcp)。使用静态 Bearer 凭证，不提供 OAuth 自动发现。带有 Origin 的请求必须与服务识别的外部源匹配。
+
+专用令牌的业务请求可传 `X-RAG-Task-ID`，响应返回 `X-RAG-Call-ID`。超出每分钟或并发限额返回 429 `agent_rate_limit` 或 `agent_concurrency_limit`。计数按服务进程、令牌隔离，频率窗口为最近 60 秒。MCP 计入实际调用的 HTTP 业务接口，握手、工具发现、会话检查和健康检查除外。
+
+```
+POST /api/v1/agent/tasks/batch {ids:[string]} -> {total,items:[Task]}
+GET  /api/v1/agent/tasks/events?ids=task1,task2 -> text/event-stream
+Task = {task_id,state:"running"|"queued"|"idle",active,waiting,queries,model_calls,context_bytes,reason|null}
+POST /api/v1/agent/memories {folder_id,title,content} -> 202 {id,state}
+GET  /api/v1/agent/memories/{id} -> {id,state,doc_id|null,document_status|null}
+```
+
+任务状态键由专用令牌 ID 和 `X-RAG-Task-ID` 共同构成。批量查询与订阅一次最多 100 个 ID，返回时去重并忽略其他令牌、未知或过期的任务。每个令牌最多 2 条任务订阅，不占用普通业务并发槽。凭证变更后，在下一次变化或心跳检查时断开连接。此接口不暴露管理后台的任务或其他 Agent 的资料。
+
+记忆仅允许提交到已授权、已启用且接收 Markdown 的文件夹。标题单行 1–48 字符，正文 1–16000 字符。同一令牌对同一文件夹提交相同标题与正文会返回已有提案。待审核最多 50 条，超限返回 429 `memory_queue_full`。只有管理员审核后才会发布源文件，`approved` 表示已批准，`document_status="ready"` 表示入库成功。撤销令牌或移除文件夹会级联删除关联提案记录，已发布的源文件按原文档规则处理。
 
 ### 反向代理
 
@@ -109,7 +143,7 @@ GET /api/v1/library/documents/{doc_id}/sections/{section_id}
 GET /api/v1/library/documents/{doc_id}/sections/{section_id}/related?limit=5
   -> {items:[{doc_id,doc_title,section_id,title,page_start|null}]}   不含同一章节；索引不可用时返回空
 GET /api/v1/library/documents/{doc_id}/pages/{n}?width=   PNG，width 限制 200–2000
-GET /api/v1/library/documents/{doc_id}/assets/{name}      解析出的图片
+GET /api/v1/library/documents/{doc_id}/assets/{name}      解析出的图片。独立图片返回最长边不超过 2000 像素的 PNG 预览
 GET /api/v1/library/documents/{doc_id}/original           原文件；仅登录用户；Content-Disposition: attachment
 
 POST /api/v1/search {query, top_k=10(1–50), folder_id?, debug=false}
@@ -129,6 +163,10 @@ POST /api/v1/search {query, top_k=10(1–50), folder_id?, debug=false}
 
 ### 检索诊断与 Agent 上下文
 
+将 `POST /api/v1/context` 注册为 `search_knowledge` 工具时，可使用 [HTTP 工具接入指南](agent.md) 中的 Python 调用方式或导出 JSON 声明。工具将原始响应的 `evidence` 整理为 `sources`，正文只保留在 `context` 中。
+
+`/api/v1/search` 和 `/api/v1/context` 均接受可选的 `folder_ids`、`doc_ids`、`section_ids`、`exclude_doc_ids`（各最多 50 个）和 `exclude_chunk_ids`（最多 128 个）。ID 为 32 位小写十六进制字符串。包含条件取交集，再扣除排除项。显式空的包含列表匹配零条。过滤覆盖关键词与向量、标题命中、关联扩展和旧证据。
+
 新版搜索、旧版 `/search` 和上下文接口支持 `debug=true`。响应增加 `diagnostics`，包含 `version`、`intent`、`subqueries`、`expansions`、`stages_ms`、各通道候选数 `candidates` 及命中项 `ranking`。每个命中提供 `chunk_id`、各路排名 `ranks`（从 1 开始）、`fusion`、`rerank`（未评分时为 null）、词项覆盖率 `coverage` 和精确命中项 `exact`。融合分数与重排分数使用不同量表，结果以返回顺序为准。并行阶段耗时会重叠。
 
 原查询始终参与检索。规则识别比较、故障、步骤、导航、事实与概念问题，扩展查询来自子问题及配置的中英文别名。正文 BM25、连续短语、双字组合、文档名和章节名与向量通道加权融合。候选被同一文档占满时会扩大召回范围，最多补充两轮，单路最多 1,000 条。常规查询使用词项集合的 Jaccard 相似度抑制重复，保留精确标识符优先级与文档条数上限。超过 50 条的旧版批量查询跳过多样性计算。
@@ -136,21 +174,52 @@ POST /api/v1/search {query, top_k=10(1–50), folder_id?, debug=false}
 ```
 POST /api/v1/context
   {query,folder_id?,top_k=5(1–20),max_tokens=4096(64–32768),neighbors=1(0–2),
-   include_parent=true,follow_links=true,debug=false}
+   include_parent=true,follow_links=true,previous_chunk_ids?:[string],debug=false}
   -> {query,mode,reranked,notice|null,version,intent,latency_ms,diagnostics?,
       answerable,status:"sufficient"|"partial"|"insufficient",missing:[string],
+      coverage:[{part,covered,citations:[int]}],unavailable_previous:int,
       context,budget:{limit,used,unit:"utf8_bytes",truncated},
       evidence:[{citation,doc_id,doc_title,file_name,book|null,folder:{id,name},
                  section_id,path:[],page_start|null,url,deleted,chunk_ids:[],content,
-                 sources:[{chunk_id,page|null,block_ids:[],kind:"hit"|"parent"|"neighbor"|"link"|"relation",
+                 sources:[{chunk_id,page|null,block_ids:[],kind:"hit"|"parent"|"neighbor"|"link"|"relation"|"previous",
                            via|null,clipped}],
                  entities:[string],relations:[{subject,predicate,object,chunk_id}]}]}
 ```
 
+- `previous_chunk_ids` 最多传入 128 个旧切片。去重后从本轮召回排除，再按本轮范围、版本和权限重读，与新结果合并。旧切片失效、不可见或版本不匹配时只计入 `unavailable_previous`。预算优先保留新命中，合并时优先沿用保留下来的旧证据顺序，每轮按当前结果统一编号。
+- `coverage` 只针对识别到的并列子问题，标记覆盖情况和当前引用编号。只是文本覆盖提示，不能用于保证事实成立。
 - `top_k` 限制初始命中数。按预算补充同章节左右各 `neighbors` 个切片、直接父章节的首个切片及一跳关联。相邻切片按原文顺序合并，最终证据数量可以与 `top_k` 不同。每个 `[编号]` 对应 `evidence[].citation`，通过 `sources` 找回具体切片、块和实际页码。
 - `follow_links` 控制知识库内 Markdown 链接及明确实体关系的一跳扩展。关系从证据文字中的型号、缩写、术语及“支持”“采用”等直接描述提取。只读当前可见目录，不访问外部网址。设置 `folder_id` 时，关联材料也必须位于该文件夹内。读取期间索引切换或命中文档失效可返回 409，调用方可以重新检索。
-- 预算只覆盖带编号的 `context`。每个 UTF-8 字节按一单位保守估算，`budget.used` 为实际字节数。预算不足时优先省略补充内容，首个命中过长时保留匹配附近的完整 Unicode 字符并标记 `clipped`。下游仍需按实际模型计入提示、输出预留和其他字段。
+- 预算只覆盖带编号的 `context`。Agent 的 `budget.limit` 取请求值与令牌 `context_bytes` 的较小值。每个 UTF-8 字节按一单位保守估算，`budget.used` 为实际字节数。预算不足时优先省略补充内容，首个命中过长时保留匹配附近的完整 Unicode 字符并标记 `clipped`。下游仍需按实际模型计入提示、输出预留和其他字段。
 - `answerable` 表示已返回材料是否通过规则检查。没有可核实的内容时返回 `insufficient`，缺少必要实体、子问题信息或正文被截短时返回 `partial`。调用方应核对引用，在证据不足时继续检索或说明缺口。该接口不调用生成模型，也不保证事实成立。
+
+### 证据与知识治理
+
+`POST /api/v1/context` 的可选查询参数和使用场景见 [知识治理指南](knowledge.md)。授权范围始终先由服务端确定。项目、适用对象和日期参与事实核验，不能代替文档或文件夹的访问控制。
+
+```
+route = auto | keyword | hybrid | facts | memory | graph | global | media | live | skip
+purpose = answer | configure | execute
+context_mode = balanced | brief | research | audit
+可选参数
+  project_id,subject,properties[最多12],as_of,entity,hops(1–3),media_kind,similar_to,
+  memory_kind,workspace_id,questions[最多6],check_counterexamples,window_tokens,reserved_tokens,snapshot
+新增返回
+  route,context_mode,condensed,analysis,research[],facts[],checks[],
+  decision:{can_prefill,requires_approval,next},snapshot_id?,
+  evidence[].source,evidence[].media,budget.token_limit,budget.tokens_used
+```
+
+`snapshot=true` 仅限管理员或具有审计权限的 Agent。保存快照与选择 `context_mode=audit` 相互独立。原始快照和重放只对管理员可见。工作区共享标记无审批效力。记忆提案扩展参数见 [审核与长期记忆](agent.md#审核与长期记忆)。
+
+```
+GET  /api/v1/agent/workspaces
+GET  /api/v1/agent/workspaces/{id}
+POST /api/v1/agent/workspaces/{id}/pins {chunk_ids:[1–32],state:lead|review|conflict|confirmed}
+POST /api/v1/agent/snapshots/{id}/decision {outcome:answered|held|executed|failed,conclusion,model?}
+GET  /api/v1/agent/changes
+GET  /api/v1/agent/changes/events
+```
 
 ### 网状图的规则
 
@@ -361,13 +430,56 @@ DELETE /uploads/{id}
 - 保存后立即入库，不等下一轮扫描，也不受 `auto_index=false` 影响。`doc_id` 立刻出现在网状图里，状态为 `processing`。
 - 单个文件上限 `uploads.max_mb`，默认 512 MiB。仅管理员的 `POST /uploads` 使用流式读取。其他请求体上限为 1 MiB。超过上限返回 413，磁盘空间不足返回 507。反向代理也需放行对应大小的请求体。
 
+### 知识治理管理
+
+下列路径相对于 `/api/v1/manager/knowledge`。来源保存需传入读取时的原文修订 ID 和档案标识，内容或档案过期返回 409。来源关系、授权工作区、缺口与快照保存在目录库。
+
+```
+GET  /sources?q=&offset=&limit=30
+PUT  /sources/{doc_id} {revision,stamp,source_type,status,authority,project_id,subject,version,
+                        effective_from?,effective_until?,supersedes?,dependencies?,memory_kind?}
+GET  /sources/{doc_id}/history
+POST /backfill -> 202 {job_id}
+GET  /changes                   GET /changes/events
+GET  /gaps?offset=&limit=50     POST /gaps/resolve {query,kind,fields}
+GET  /workspaces                POST /workspaces {name,goal,folder_id,members}
+PUT  /workspaces/{id} {name,goal,folder_id,members}   DELETE /workspaces/{id}
+GET  /snapshots?task_id=&offset=&limit=30
+GET  /snapshots/{id}            DELETE /snapshots/{id}
+POST /snapshots/{id}/decision {outcome,conclusion,model?}
+POST /snapshots/{id}/replay -> {snapshot_id,changed,before,after,context_changed,current}
+```
+
+### 调度与负载
+
+```
+GET  /scheduler -> {config,level,reasons,qps,active,waiting,read_active,read_waiting,
+                    queues,requests,agents,counts,queue_ms,execution_ms,trend,inference,
+                    cpu_percent,memory_percent,gpu_percent|null,catalog_p95_ms}
+PUT  /scheduler {完整 scheduling 配置} -> 保存后的调度快照
+POST /scheduler/{id}/cancel -> {state:"cancelled"|"cancelling"}
+```
+
+路径相对于 `/api/v1/manager`，需要管理员会话。配置项见 [config.example.yaml](../config.example.yaml)。保存后立即按新并发上限调度，已经执行的工作不抢占，已经排队的工作保留原截止时间。取消一项合并检索会影响所有等待该计算的请求。客户端单独断开时只退出自己的等待。最后一个调用方离开后撤掉排队项，已发出的模型计算等返回后在检查点停止。
+
+- `POST /api/v1/context`、`POST /api/v1/search`、旧版 `POST /search` 和相关章节查询共用检索队列。阅读接口使用独立槽位。健康检查和管理接口不占查询名额。服务进程之间不共享限额、任务和缓存。
+- 检索采用队列间加权轮询、同级按调用方和成本进行差额轮询。达到等待时限的 75% 后优先调度截止时间更早的工作。前三个权重用于前台分配，最后一个权重决定有后台工作等待时前台最多连续占用多少次模型槽位。P3 仍由后台任务系统执行。
+- 只有相同身份和权限版本、任务 ID、查询参数、挂载路径、检索配置、模型及目录代次的请求可共享计算。一次计算最多 100 个调用方。每个调用方独立通过限流和权限检查。只在负载升高时复用最近 2 秒内正常完成的非调试检索结果，最多 64 项，排除旧版接口和相关章节。兼容的查询向量可在短窗口内合并推理，窗口为 0 时关闭。
+- 检索返回 `degraded`、`degradation_reason`。非访客另有 `scheduler:{priority,queue_wait_ms,execution_ms,merged,cached,level}`。专用令牌带有效任务 ID 时，搜索和上下文另有 `task:{queries,model_calls,context_bytes,new_evidence,repeated_queries,should_stop,reason}`。详见 [任务预算与重试](agent.md#任务预算与重试)。
+- 等级 0 正常，1 减少扩展与重排候选，2 暂缓 P2 并跳过重排，3 仅做关键词检索，4 暂停新的检索和阅读。压力综合队列占用、等待时间、模型排队、近期失败、CPU、内存和目录锁等待。有本地模型进程时按需在后台通过已有的设备检测读取独立显存，间隔至少 30 秒。设备不可见时不估算显存。阈值按综合压力判断，恢复需持续低于当前等级。
+- 单令牌、调用方或任务额度不足返回 429。全局请求量、队列容量、等待时间或负载超过允许范围时返回 503，例如 `global_rate_limit`、`queue_full`、`queue_timeout`、`overloaded`。调度拒绝携带 `Retry-After` 和 `error.retry_after`（秒）。取消请求返回 409 `query_cancelled`。传入 `allow_degrade=false` 时，繁忙期间无法提供完整计算会返回 503。
+- `qps` 取近 10 秒每秒检索执行次数。趋势显示近 60 秒每秒完成量和平均等待。分位数统计最近最多 2048 次执行。合并等待和缓存命中独立计数，Agent 的重复率取最近一分钟的重复检索数除以其业务调用数。
+
 ### 任务
 ```
-Job = {job_id,kind:"model_load"|"index_build"|"index_activate"|"scan"|"ingest"|"engine_install",
+Job = {job_id,kind:"model_load"|"index_build"|"index_activate"|"scan"|"ingest"|"engine_install"|"knowledge_backfill",
        title,state:"queued"|"running"|"succeeded"|"failed"|"cancelled",
        stage|null,done,total|null,current|null,error|null,result|null,
        created_at,started_at|null,finished_at|null,cancellable}
 GET /jobs?state=&limit=&offset=   GET /jobs/{id}   POST /jobs/{id}/cancel   POST /jobs/{id}/retry
+POST /jobs/batch {ids:[string]} -> {items:[Job],total}       最多 100 个，去重并忽略未知 ID
+GET /jobs/events?state=&limit=&offset= -> text/event-stream   首次发送当前页，后续只推送变化
+GET /jobs/events?ids=id1,id2 -> text/event-stream            指定任务全部结束后结束推送
 ```
 
 ### 服务依赖与 PDF 引擎
@@ -425,6 +537,20 @@ PUT  /config {yaml_text,version} -> {yaml_text,path,version,job_id:string|null}
                       PUT 带回读取时的 version。期间配置有其他改动或磁盘文件有未重载的编辑，返回 409 并保留磁盘文件
 POST /account {current_password,username?,new_password?}
 GET  /api-token -> {configured}    POST /api-token {password} -> {token}（只显示一次）   DELETE /api-token
+AgentLimits = {priority:"interactive"|"batch",per_minute:60(1–3600),concurrent:2(1–32),context_bytes:8192(64–32768)}
+GET  /agent-tokens -> {items:[{id,name,permissions,folder_ids,limits,created_at}],mcp_url|null,pending_memories}
+POST /agent-tokens {password,name,permissions:[string],folder_ids:[string],limits?:AgentLimits} -> {id,token}
+PUT  /agent-tokens/{id} {password,name,permissions:[string],folder_ids:[string],limits?:AgentLimits} -> {id}
+                      全量替换授权，原令牌不变。省略 limits 则保留当前限额。名称、权限、文件夹都不能为空，文件夹已移除时返回 409
+DELETE /agent-tokens/{id} -> {status:"ok"}   撤销令牌并清理该令牌的授权
+GET  /agent-calls?agent_id=&task_id=&limit=50&offset=0
+  -> {total,errors,repeated,response_bytes,model_calls,items:[{call_id,agent_id,name,task_id|null,
+      operation,created_at,status,latency_ms,response_bytes,model_calls,repeated,details}]}
+GET  /agent-memories?state=pending|approved|rejected&limit=20&offset=0
+  -> {total,items:[{id,title,agent,folder,state,created_at,reviewed_at|null,doc_id|null,document_status|null}]}
+GET  /agent-memories/{id} -> {id,title,content,folder_id,folder,agent,guest_access}   仅待审核
+POST /agent-memories/{id}/approve -> 202 {doc_id,relative_path,job_id}
+POST /agent-memories/{id}/reject  -> {state:"rejected"}
 GET  /logs?limit=&min_level=       GET /history?limit=&offset=&keyword=   DELETE /history
 ```
 

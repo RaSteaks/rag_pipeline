@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 import yaml
@@ -20,13 +20,34 @@ from .proxy import ProxyMode
 ROOT = Path(__file__).resolve().parents[1]
 MASK = "********"
 SECRETS = {"api_key", "session_secret", "api_token", "password_hash", "password"}
-TYPES = [".md", ".pdf", ".docx", ".html", ".htm", ".txt", ".py", ".ipynb", ".json", ".yaml", ".yml"]
+TYPES = [
+    ".md",
+    ".pdf",
+    ".docx",
+    ".html",
+    ".htm",
+    ".txt",
+    ".py",
+    ".ipynb",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".csv",
+    ".srt",
+    ".vtt",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".mp4",
+    ".mov",
+]
 
 
 class Problem(Exception):
     def __init__(self, message, status=422, code=None, **details):
         super().__init__(message)
         self.details = details
+        self.retry_after = details.get("retry_after", 60 if status == 429 else None)
         self.status = status
         self.code = code or {
             401: "login_required",
@@ -186,6 +207,42 @@ class Models(Options):
     llama_server_path: str = ""
 
 
+QueueSize = Annotated[int, Field(ge=0, le=256)]
+WaitMs = Annotated[int, Field(ge=1, le=60000)]
+Weight = Annotated[int, Field(ge=1, le=100)]
+
+
+class Scheduling(BaseModel, extra="forbid", frozen=True):
+    concurrent: int = Field(4, ge=1, le=32)
+    read_concurrent: int = Field(8, ge=1, le=32)
+    per_minute: int = Field(600, ge=1, le=60000)
+    queue_sizes: tuple[QueueSize, QueueSize, QueueSize] = (8, 16, 32)
+    wait_ms: tuple[WaitMs, WaitMs, WaitMs] = (1000, 3000, 15000)
+    weights: tuple[Weight, Weight, Weight, Weight] = (50, 30, 15, 5)
+    read_queue: QueueSize = 16
+    agent_queue: int = Field(8, ge=1, le=128)
+    task_queue: int = Field(4, ge=1, le=64)
+    task_concurrent: int = Field(2, ge=1, le=32)
+    task_queries: int = Field(20, ge=1, le=500)
+    task_bytes: int = Field(131072, ge=64, le=8388608)
+    task_model_calls: int = Field(40, ge=1, le=1000)
+    task_seconds: int = Field(300, ge=1, le=86400)
+    repeat_limit: int = Field(3, ge=1, le=100)
+    no_progress: int = Field(3, ge=1, le=100)
+    batch_ms: int = Field(5, ge=0, le=50)
+    auto_degrade: bool = True
+    busy_percent: int = Field(50, ge=1, le=98)
+    high_percent: int = Field(75, ge=2, le=99)
+    overload_percent: int = Field(95, ge=3, le=100)
+    recovery_seconds: int = Field(5, ge=1, le=120)
+
+    @model_validator(mode="after")
+    def ordered_thresholds(self):
+        if not self.busy_percent < self.high_percent < self.overload_percent:
+            raise ValueError("繁忙、高负载和过载阈值必须依次递增。")
+        return self
+
+
 class Retrieval(Options):
     vector_top_k: int = Field(30, ge=1, le=1000)
     bm25_top_k: int = Field(30, ge=1, le=1000)
@@ -269,6 +326,7 @@ class Config(Options):
     embedding: Remote = Remote()
     reranker: Remote = Remote(timeout_seconds=20)
     retrieval: Retrieval = Retrieval()
+    scheduling: Scheduling = Scheduling()
     knowledge_sources: list[Folder] = []
     indexes: dict = {}
     chunking: dict = {}
@@ -276,6 +334,9 @@ class Config(Options):
     watchdog: Watch = Watch()
     uploads: Uploads = Uploads()
     image_description: Vision = Vision()
+    media_ocr_language: str = Field(
+        "", max_length=64, pattern=r"^(?:[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*)?$"
+    )
     deleted_retention_days: int = Field(3, ge=1, le=3650)
     download_proxy: ProxyMode = "auto"
     pdf_engine: Literal["auto", "pymupdf", "mineru"] = "auto"

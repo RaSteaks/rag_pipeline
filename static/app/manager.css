@@ -289,3 +289,24 @@ pre { margin: 0; padding: 0.8rem 1rem; max-height: 20rem; overflow: auto; border
   .commits li { grid-template-columns: max-content minmax(0, 1fr); }
   .commits .meta { grid-column: 2; }
 }
+
+/* 调度页的吞吐量和排队时间使用独立刻度，避免把毫秒当成请求数。 */
+.schedule-stats, .schedule-queues { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
+.schedule-stats { padding: 0.75rem 0 1.25rem; border-bottom: 1px solid var(--rule); }
+.schedule-stats > div, .schedule-queues > div { display: grid; gap: 0.35rem; align-content: start; min-width: 0; }
+.schedule-stats strong { font-size: clamp(1.5rem, 2.2vw, 2.1rem); font-variant-numeric: tabular-nums; }
+.schedule-chart { display: grid; min-width: 0; gap: 0.4rem; }
+.schedule-chart svg { width: 100%; height: 5.5rem; fill: var(--link); }
+.schedule-chart + .schedule-chart svg { fill: var(--accent-solid); }
+.schedule-chart rect:hover { fill: var(--ink); }
+.schedule-queues progress { width: 100%; height: 0.5rem; margin-block: 0.4rem; }
+@media (max-width: 66rem) {
+  .schedule-stats, .schedule-queues { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.governance-tabs { flex-wrap: wrap; }
+.governance-tabs a { white-space: nowrap; }
+@media (max-width: 36rem) {
+  .manager .governance-tabs { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 0.25rem; }
+  .governance-tabs a { justify-content: center; }
+}

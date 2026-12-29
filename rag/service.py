@@ -3,7 +3,7 @@ import sqlite3
 import threading
 import time
 
-from . import mineru, update
+from . import knowledge, mineru, update
 from .auth import Auth, setup_code
 from .catalog import Catalog
 from .cleanup import FolderCleanup
@@ -13,6 +13,7 @@ from .indexing import Index
 from .jobs import Cancelled, Jobs
 from .legacy_indexes import LegacyIndexes
 from .models import Models
+from .scheduler import Scheduler
 from .uploads import Uploads
 from .watch import Watcher
 
@@ -42,6 +43,8 @@ class Service:
         self.reason = None
         self.exit = None
         self.stop = self.models.stop
+        self.scheduler = Scheduler(self)
+        self.index.scheduler = self.scheduler
         self.uploads = Uploads(self)
         self.bootstrapped = None
         self.worker = threading.Thread(target=self.startup, name="models", daemon=True)
@@ -87,6 +90,7 @@ class Service:
         self.watch.stop.set()
         self.jobs.stop()
         self.models.abort()
+        self.scheduler.close()
         self.uploads.close()
         self.jobs.close()
         if self.worker.is_alive():
@@ -124,6 +128,8 @@ class Service:
             return None
 
     def dispatch(self, job, kind, **kwargs):
+        if kind == "knowledge_backfill":
+            return knowledge.backfill(self, job)
         if kind == "model_load":
             return self.models.load(job, **kwargs)
         if kind in ("index_activate", "index_build"):

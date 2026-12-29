@@ -9,6 +9,7 @@ import sys
 import requests
 
 from rag.auth import set_account, setup_code
+from rag.client import request
 from rag.config import Problem, Settings
 from rag.forwarded import base_url
 
@@ -66,22 +67,14 @@ def main():
         set_account(settings, args["username"] or settings.cfg.access.username, password)
         print("密码已保存。服务运行中请重启以读取新配置。")
         return
-    token = os.getenv("RAG_API_TOKEN")
-    client = requests.Session()
-    client.trust_env = False
-    if remote and os.getenv("REQUESTS_CA_BUNDLE"):
-        client.verify = os.environ["REQUESTS_CA_BUNDLE"]
-    if token:
-        client.headers["Authorization"] = "Bearer " + token
     endpoint = "api/v1/context" if command == "context" else command
     url = f"{base}/{endpoint}"
     try:
-        response = client.request(
+        response = request(
             "GET" if command == "stats" else "POST",
             url,
-            json=args or None,
+            body=args or None,
             timeout=args.get("timeout_seconds", 110) + 10,
-            allow_redirects=False,
         )
         if response.is_redirect:
             raise Problem("服务返回重定向，请检查外部协议、端口和反向代理子路径。")

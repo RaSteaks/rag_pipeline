@@ -5,7 +5,7 @@ import zipfile
 import pymupdf
 import requests
 
-from . import mineru, pdf
+from . import media, mineru, pdf
 from .blocks import block, other, sections
 from .catalog import encode
 from .config import Problem, atomic
@@ -104,7 +104,10 @@ def parse_file(path, settings, job, force=False, *, reserve=None):
             engine = "mineru" if mineru.available(data) else "pymupdf"
 
     def prepare(engine):
-        key = cache_key(content, engine, vision)
+        mode = engine
+        if fmt in media.PICTURES or fmt in media.VIDEO:
+            mode = f"{engine}:visual-1:{cfg.media_ocr_language}"
+        key = cache_key(content, mode, vision)
         if reserve:
             reserve(key)
         root = data / "parsed" / key
@@ -123,6 +126,14 @@ def parse_file(path, settings, job, force=False, *, reserve=None):
         todo = json.loads(pending.read_text("utf-8")) if pending.is_file() else []
         if not todo or not vision.enabled:
             return content, key, engine, pages, sections(blocks, pages)
+    elif fmt in media.VIDEO:
+        blocks = media.video_blocks(path, assets, cfg.media_ocr_language, job)
+    elif fmt in media.PICTURES:
+        raw, visual = media.picture(path, fmt)
+        name = f"page-1-1{fmt}"
+        (assets / name).write_bytes(raw)
+        blocks = media.image_blocks(raw, visual, name, cfg.media_ocr_language)
+        blocks.append(block("独立图片"))
     elif fmt != ".pdf":
         blocks = list(other(path))
     else:

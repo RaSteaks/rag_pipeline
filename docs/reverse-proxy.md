@@ -150,3 +150,10 @@ curl -fsS https://kb.example.com:8901/rag/health
 | 更新或重启后短时断线 | 管理页会重试读取状态。先核对“任务”和“代码更新”中的结果，再决定是否重新提交。网关超时并不能确认之前的写操作失败。网页“关闭服务”后需在服务主机重新启动 |
 
 排查时可对照 Nginx 错误日志、管理页“日志”、服务控制台和数据目录中的 `update.json`。模型错误可查看 `embedding.log` 与 `reranker.log`。分享日志前请移除令牌、会话、搜索词、文件路径等敏感内容。
+
+
+## 任务事件流
+
+管理页的 `/api/v1/manager/jobs/events` 和专用 Agent 的 `/api/v1/agent/tasks/events` 使用 SSE。它们沿用上述挂载前缀、身份和请求头配置，返回 `X-Accel-Buffering: no`。如果网关覆盖了此响应头，请为这两个路径关闭响应缓冲，并让读取超时长于 15 秒的心跳间隔。Nginx 可在对应代理位置设置 `proxy_buffering off` 和 `proxy_read_timeout 60s`。
+
+首次连接后应立即收到一条 JSON 状态快照。任务页在 4 秒内未收到快照或事件流断开时改用轮询，执行中约 2.5 秒一次，排队或空闲时约 10 秒一次，隐藏页面会暂停。不要将令牌放入 URL。

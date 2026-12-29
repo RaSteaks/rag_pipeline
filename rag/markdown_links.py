@@ -9,6 +9,7 @@ from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote, urlsplit
 
+from .access import FULL_READER
 from .config import Problem
 
 IMAGES = {
@@ -140,15 +141,14 @@ def references(block):
             yield start, end, path, anchor, None
 
 
-def document_at(db, doc, path, *, guest=False):
+def document_at(db, doc, path, *, reader=FULL_READER):
     folder = doc["folder_id"]
     if ".." in path.parts:
         # Cross-folder links may address another visible document, never
         # arbitrary local files. Only compare catalogue paths here.
         absolute = Path(os.path.normpath(Path(doc["root"]) / path))
-        for row in db.rows(
-            "SELECT id,path FROM folders WHERE enabled AND (NOT ? OR guest_access)", (guest,)
-        ):
+        visible, params = reader.folders
+        for row in db.rows(f"SELECT id,path FROM folders f WHERE {visible}", params):
             if absolute.is_relative_to(row["path"]):
                 folder, path = row["id"], absolute.relative_to(row["path"])
                 break
@@ -161,10 +161,10 @@ def document_at(db, doc, path, *, guest=False):
     )
 
 
-def rewrite(db, doc, blocks, *, guest=False, prefix=""):
+def rewrite(db, doc, blocks, *, reader=FULL_READER, prefix=""):
     @lru_cache(maxsize=128)
     def destination(path):
-        return document_at(db, doc, path, guest=guest)
+        return document_at(db, doc, path, reader=reader)
 
     @lru_cache(maxsize=32)
     def sections(doc_id):

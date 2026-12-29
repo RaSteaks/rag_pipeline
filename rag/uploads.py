@@ -297,63 +297,73 @@ class Uploads:
         return root, retained, folder["book_mode"]
 
     def save(self, key, folder_id, name):
-        s = self.service
         with self.claim(key) as (row, source):
             name = filename(name) if name is not None else row["name"]
             path = Path(name)
             if path.suffix.lower() != Path(row["name"]).suffix.lower():
                 raise Problem("重命名时请保留原文件的扩展名。")
-            root, _, mode = self.target(folder_id, name)
-            if mode == "book":
-                heading, readable = books.page_info(source, row["size"], row["content"])
-                if not readable or name in books.CONTENTS:
-                    raise Problem("请上传带有正文的 Markdown 章节。")
-            with prepared(source, root, row, s.stop) as publish:
 
-                def prepare(db):
-                    now = time.time()
-                    if retained:
-                        # Keep the published revision (including search results) and
-                        # slot until ingest can atomically replace the old content.
-                        changed = db.execute(
-                            """UPDATE documents SET relative_path=?,updated_at=?,status='queued',
-                               deleted_at=NULL,purge_at=NULL,error=NULL,retries=0,retry_at=0
-                               WHERE doc_id=? AND deleted_at IS NOT NULL""",
-                            (name, now, doc_id),
-                        )
-                        if not changed.rowcount:
-                            raise Problem("文档已改变，请重新保存。", 409)
-                    else:
-                        db.execute(
-                            """INSERT INTO documents(doc_id,folder_id,relative_path,title,format,added_at,updated_at,status)
-                               VALUES(?,?,?,?,?,?,?,'queued')""",
-                            (doc_id, folder_id, name, path.stem, path.suffix.lower()[1:], now, now),
-                        )
-                    if mode == "book":
-                        books.add_upload(db, folder_id, root, name, heading, now)
-                    db.execute("DELETE FROM uploads WHERE upload_id=?", (key,))
-                    publish(name)
+            def complete(db, doc_id):
+                db.execute("DELETE FROM uploads WHERE upload_id=?", (key,))
 
-                # Copying may take a while. Recheck the current folder rules at
-                # publication, but never queue the HTTP request behind a scan.
-                with s.watch.edit, s.control_lock:
-                    if s.stopping or s.stop.is_set():
-                        raise Problem("服务正在停止，请稍后重试。", 503)
-                    current, retained, current_mode = self.target(folder_id, name)
-                    if current != root or current_mode != mode:
-                        raise Problem("文件夹已改变，请重新选择。", 409)
-                    doc_id = retained or uid()
-                    job = s.jobs.submit(
-                        "ingest",
-                        "上传文件入库",
-                        prepare=prepare,
-                        id=doc_id,
-                        force=False,
-                        book=mode == "book",
-                    )
+            result = self.publish_document(source, row, folder_id, name, complete)
             try:
                 source.unlink(missing_ok=True)
             except OSError:
                 # The document and its job are already visible. Startup will retry cleanup.
                 self.db.log("暂存副本清理失败，服务重启时会重新清理。", "WARNING")
-            return {"doc_id": doc_id, "relative_path": name, **job}
+            return result
+
+    def publish_document(self, source, row, folder_id, name, on_publish):
+        """Commit the source, caller state and ingest job in the same publication."""
+        s = self.service
+        path = Path(name)
+        root, _, mode = self.target(folder_id, name)
+        if mode == "book":
+            heading, readable = books.page_info(source, row["size"], row["content"])
+            if not readable or name in books.CONTENTS:
+                raise Problem("请上传带有正文的 Markdown 章节。")
+        with prepared(source, root, row, s.stop) as publish:
+
+            def prepare(db):
+                now = time.time()
+                if retained:
+                    # Keep the published revision (including search results) and
+                    # slot until ingest can atomically replace the old content.
+                    changed = db.execute(
+                        """UPDATE documents SET relative_path=?,updated_at=?,status='queued',
+                           deleted_at=NULL,purge_at=NULL,error=NULL,retries=0,retry_at=0
+                           WHERE doc_id=? AND deleted_at IS NOT NULL""",
+                        (name, now, doc_id),
+                    )
+                    if not changed.rowcount:
+                        raise Problem("文档已改变，请重新保存。", 409)
+                else:
+                    db.execute(
+                        """INSERT INTO documents(doc_id,folder_id,relative_path,title,format,added_at,updated_at,status)
+                           VALUES(?,?,?,?,?,?,?,'queued')""",
+                        (doc_id, folder_id, name, path.stem, path.suffix.lower()[1:], now, now),
+                    )
+                if mode == "book":
+                    books.add_upload(db, folder_id, root, name, heading, now)
+                on_publish(db, doc_id)
+                publish(name)
+
+            # Copying may take a while. Recheck the current folder rules at
+            # publication, but never queue the HTTP request behind a scan.
+            with s.watch.edit, s.control_lock:
+                if s.stopping or s.stop.is_set():
+                    raise Problem("服务正在停止，请稍后重试。", 503)
+                current, retained, current_mode = self.target(folder_id, name)
+                if current != root or current_mode != mode:
+                    raise Problem("文件夹已改变，请重新选择。", 409)
+                doc_id = retained or uid()
+                job = s.jobs.submit(
+                    "ingest",
+                    "上传文件入库",
+                    prepare=prepare,
+                    id=doc_id,
+                    force=False,
+                    book=mode == "book",
+                )
+        return {"doc_id": doc_id, "relative_path": name, **job}

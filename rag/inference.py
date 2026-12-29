@@ -11,12 +11,16 @@ from weakref import WeakValueDictionary
 
 import psutil
 
+from .config import Problem
+
 
 class Slots:
-    """Reserve the next available slot for a waiting interactive request."""
+    """Prefer interactive work but reserve occasional turns for waiting index batches."""
 
-    def __init__(self, capacity):
+    def __init__(self, capacity, settings=None):
         self.capacity = capacity
+        self.settings = settings
+        self.foreground = 0
         self.condition = threading.Condition()
         self.active = self.waiting = self.interactive = 0
 
@@ -25,14 +29,25 @@ class Slots:
         with self.condition:
             self.waiting += 1
             self.interactive += priority
-            try:
-                self.condition.wait_for(
-                    lambda: self.active < self.capacity and (priority or not self.interactive)
+
+            def available():
+                if self.active >= self.capacity:
+                    return False
+                weights = self.settings.cfg.scheduling.weights if self.settings else (50, 30, 15, 5)
+                owe_background = self.waiting > self.interactive and self.foreground >= math.ceil(
+                    sum(weights[:3]) / weights[3]
                 )
+                return not self.interactive or (priority != owe_background)
+
+            try:
+                if not self.condition.wait_for(available, timeout=30 if priority else None):
+                    raise Problem("等待模型超时。", 503, "model_busy", retry_after=1)
+                self.foreground = self.foreground + 1 if priority else 0
+                self.active += 1
             finally:
                 self.waiting -= 1
                 self.interactive -= priority
-            self.active += 1
+                self.condition.notify_all()
         try:
             yield
         finally:
@@ -94,6 +109,7 @@ class Inference:
         self.pool = ThreadPoolExecutor(4, thread_name_prefix="retrieval")
         self.lock = threading.Lock()
         self.pending = {}
+        self.embedding_batches = {}
         self.filter_slot = threading.Lock()
         self.samples = deque(maxlen=512)
         self.counts = Counter()
@@ -101,6 +117,44 @@ class Inference:
         self.started = time.monotonic()
         self.process = psutil.Process()
         self.process.cpu_percent()
+
+    def embed_queries(self, model, texts, group, window, limit):
+        """Combine compatible misses before acquiring a model slot, never mix output slices."""
+        if not window or len(texts) >= limit:
+            return model.embed(texts, True)
+        ticket = Future()
+        with self.lock:
+            batch = self.embedding_batches.get(group)
+            if batch and sum(len(items) for items, _ in batch[1]) + len(texts) > limit:
+                batch[0].set()
+                batch = None
+            if not batch:
+                batch = self.embedding_batches[group] = (threading.Event(), [])
+            ready, requests = batch
+            leader = not requests
+            requests.append((texts, ticket))
+            if sum(len(items) for items, _ in requests) >= limit:
+                ready.set()
+        if leader:
+            ready.wait(window / 1000)
+            with self.lock:
+                if self.embedding_batches.get(group) is batch:
+                    del self.embedding_batches[group]
+            inputs = [text for items, _ in requests for text in items]
+            try:
+                values = model.embed(inputs, True)
+                if len(values) != len(inputs):
+                    raise Problem("批量向量数量不完整。", 503)
+            except Exception as exc:
+                for _, future in requests:
+                    future.set_exception(exc)
+                raise
+            self.record(embedding_batches=1, embedding_requests=len(requests))
+            offset = 0
+            for items, future in requests:
+                future.set_result(values[offset : offset + len(items)])
+                offset += len(items)
+        return ticket.result()
 
     def scoped_query(self, collection, group, vectors, where, limit):
         """Share one expensive Chroma metadata filter across up to six callers."""

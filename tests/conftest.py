@@ -1,7 +1,10 @@
+import socket
 from contextlib import ExitStack
 from pathlib import Path
+from threading import Thread
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 from rag.app import create_app
@@ -13,6 +16,7 @@ from rag.service import Service
 @pytest.fixture
 def settings(tmp_path, monkeypatch):
     monkeypatch.delenv("RAG_SUPERVISOR", raising=False)
+    monkeypatch.delenv("RAG_MCP_HTTP", raising=False)
     # A developer's checkout may still contain indexes from the old service.
     monkeypatch.setattr("rag.legacy_indexes.ROOT", tmp_path / "project")
     root = tmp_path / "books"
@@ -66,3 +70,22 @@ def admin(web, settings):
     )
     assert result.status_code == 200, result.text
     return web
+
+
+@pytest.fixture
+def endpoint(gateway, monkeypatch):
+    config = uvicorn.Config(gateway, lifespan="on", log_config=None, proxy_headers=False, ws="none")
+    server = uvicorn.Server(config)
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/kb"
+        monkeypatch.setenv("RAG_BASE_URL", url + "/")
+        monkeypatch.delenv("RAG_API_TOKEN", raising=False)
+        monkeypatch.delenv("RAG_AGENT_TOKEN", raising=False)
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            yield url
+        finally:
+            server.should_exit = True
+            thread.join(5)
+            assert not thread.is_alive()

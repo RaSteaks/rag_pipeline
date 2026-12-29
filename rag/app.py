@@ -1,5 +1,6 @@
+import os
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
@@ -9,34 +10,46 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
+from starlette.routing import Route
 
 from . import __version__
-from .api import account, legacy, library, manager, settings
+from .api import account, audit, knowledge, legacy, library, manager, memories, settings, workspaces
 from .auth import Security, error
 from .config import ROOT, Problem, Settings
 from .service import Service
 
 
 def create_app(config=None, templates_dir=None):
+    mcp = None
+    if os.getenv("RAG_MCP_HTTP") == "1":
+        from .mcp_server import http_manager
+
+        mcp = http_manager()
     service = Service(config or Settings())
 
     @asynccontextmanager
     async def lifespan(app):
         service.start()
         try:
-            yield
+            async with mcp.run() if mcp else nullcontext():
+                yield
         finally:
             await run_in_threadpool(service.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.service = service
-    app.add_middleware(Security, auth=service.auth)
+    app.state.mcp_http = mcp is not None
+    app.add_middleware(Security, auth=service.auth, scheduler=service.scheduler)
+    if mcp:
+        app.router.routes.append(Route("/mcp", mcp.asgi_app, methods=["POST", "GET", "DELETE"]))
     app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
     templates = Jinja2Templates(directory=str(templates_dir or ROOT / "templates"))
     version = service.update["commit"] or __version__
 
     @app.exception_handler(Problem)
     async def problem(request, exc):
+        if request.state.agent_call:
+            request.state.agent_call.details["error"] = exc.code
         return error(exc)
 
     @app.exception_handler(RequestValidationError)
@@ -108,6 +121,6 @@ def create_app(config=None, templates_dir=None):
             },
         )
 
-    for module in (account, library, manager, settings, legacy):
+    for module in (account, audit, knowledge, library, manager, memories, settings, workspaces, legacy):
         app.include_router(module.router(service))
     return app

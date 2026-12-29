@@ -1,4 +1,4 @@
-import { api } from "../api.js";
+import { api, ApiError } from "../api.js";
 import { h, put, dialog, field, num, toast } from "../dom.js";
 
 export const heading = (title, ...actions) => h("div", { class: "page-head" }, h("h1", {}, title), h("div", { class: "actions" }, actions));
@@ -80,10 +80,38 @@ export function jobProgress(job) {
     job.error && h("p", { class: "form-error" }, job.error));
 }
 
+// 同一页面的多个进度框共享一批请求。任务提交和重试操作本身不合并。
+const pending = new WeakMap();
+export function jobStatus(ctx, id) {
+  return new Promise((resolve, reject) => {
+    let batch = pending.get(ctx);
+    if (!batch || batch.length >= 100) {
+      batch = [];
+      pending.set(ctx, batch);
+      setTimeout(async () => {
+        if (pending.get(ctx) === batch) pending.delete(ctx);
+        try {
+          const ids = [...new Set(batch.map((entry) => entry.id))];
+          const rows = ids.length === 1 ? [await ctx.get(`/manager/jobs/${ids[0]}`)]
+            : (await api("/manager/jobs/batch", { method: "POST", body: { ids }, signal: ctx.signal })).items;
+          const jobs = new Map(rows.map((row) => [row.job_id, row]));
+          for (const entry of batch) {
+            if (jobs.has(entry.id)) entry.resolve(jobs.get(entry.id));
+            else entry.reject(new ApiError("未找到该任务。", 404, "not_found"));
+          }
+        } catch (e) { for (const entry of batch) entry.reject(e); }
+      }, 50);
+    }
+    batch.push({ id, resolve, reject });
+  });
+}
+
 // 跟踪一个任务直到结束，结果显示在 box 中
 export function follow(ctx, jobId, box, done) {
+  let delay = 2500;
   ctx.poll(async (stop) => {
-    const job = await ctx.get(`/manager/jobs/${jobId}`);
+    const job = await jobStatus(ctx, jobId);
+    delay = job.state === "queued" ? 10000 : 2500;
     if (!ctx.current()) return;
     if (jobActive(job)) {
       put(box, jobProgress(job), job.cancellable && action("取消", () => post(`/jobs/${jobId}/cancel`)));
@@ -96,7 +124,7 @@ export function follow(ctx, jobId, box, done) {
       toast(`${job.title}：${JOB_STATE[job.state]}`);
     }
     await done?.(job);
-  }, 1200);
+  }, () => delay);
 }
 
 export const MODEL_STATE = {

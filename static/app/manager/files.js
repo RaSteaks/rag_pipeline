@@ -1,6 +1,6 @@
 import { api, isOffline, query } from "../api.js";
 import { h, put, num, ago, purgeText, empty, pager, toast } from "../dom.js";
-import { heading, action, post, confirm, renameBook, table, cell, jobActive } from "./common.js";
+import { heading, action, post, confirm, renameBook, table, cell, jobActive, jobStatus } from "./common.js";
 
 const STATUS = {
   queued: "排队中", parsing: "正在解析", chunking: "正在切片", embedding: "正在生成向量", ready: "可以搜索", failed: "失败", deleted: "源文件已删除",
@@ -26,7 +26,7 @@ export default async function files(ctx) {
 
   async function refresh() {
     const data = await ctx.get(`/manager/files${query({ ...state, limit })}`);
-    if (!ctx.current()) return;
+    if (!ctx.currentPage(data.total, limit)) return;
     count.textContent = data.items.some((f) => f.kind === "book") ? `${num(data.total)} 项` : `${num(data.total)} 份`;
     if (!data.items.length) { put(box, empty("没有符合条件的文件")); return; }
     put(box, table(COLUMNS, data.items.map((f) => (f.kind === "book" ? bookRow(f, refresh) : fileRow(ctx, f, refresh, retrying))), "文件列表"),
@@ -90,10 +90,12 @@ function fileRow(ctx, f, refresh, retrying, of = true) {
     // 扫描件可能在列表第一次刷新前就再次失败，按任务结果区分入队和处理成功。
     let waiting = false;
     let failures = 0;
+    let delay = 2500;
     await ctx.poll(async (stop) => {
       let result;
       try {
-        result = await ctx.get(`/manager/jobs/${job.job_id}`);
+        result = await jobStatus(ctx, job.job_id);
+        delay = result.state === "queued" ? 10000 : 2500;
         failures = 0;
       } catch (e) {
         if (!ctx.current() || e.name === "AbortError") return;
@@ -118,7 +120,7 @@ function fileRow(ctx, f, refresh, retrying, of = true) {
         else toast("未能读取重试结果，请查看任务列表。", "error");
       }
       await refresh();
-    }, 1200, { optional: true });
+    }, () => delay, { optional: true });
   }
   return h("tr", {},
     cell("文件", ["ready", "deleted"].includes(f.status) ? h("a", { href: `/read/${encodeURIComponent(f.doc_id)}` }, f.title) : h("strong", {}, f.title),

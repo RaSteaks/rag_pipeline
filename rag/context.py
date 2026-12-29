@@ -7,8 +7,10 @@ from collections import defaultdict
 from pathlib import Path
 from urllib.parse import quote
 
-from . import entities, markdown_links
+from . import audit, entities, facts, insights, knowledge, markdown_links, media, research, workspaces
+from .access import FULL_READER
 from .book_views import reference
+from .config import Problem
 from .queries import clean, contains, identifiers, normalize, units
 from .recall import (
     SearchScope,
@@ -77,7 +79,7 @@ def linked_chunks(db, hits, scope, row):
                     (
                         d
                         for p in markdown_links.locations(doc, path)
-                        if (d := markdown_links.document_at(db, doc, p, guest=scope.guest))
+                        if (d := markdown_links.document_at(db, doc, p, reader=scope.reader))
                     ),
                     None,
                 )
@@ -214,6 +216,7 @@ def citation(group, number, dictionary, prefix):
                 "kind": row["kind"],
                 "via": row.get("via"),
                 "clipped": bool(row.get("clipped")),
+                "condensed": bool(row.get("condensed")),
             }
         )
     hit = next((r for r in group if r["kind"] == "hit"), first)
@@ -254,36 +257,48 @@ def render_context(evidence, budget):
 
 def sufficiency(plan, evidence):
     """Conservative coverage check over what actually fits, not unreturned candidates."""
-    if not evidence:
-        return "insufficient", ["没有找到能够核实问题的证据。"]
-    text = normalize(
-        "\n".join(
-            e["doc_title"]
-            + " "
-            + Path(e["file_name"]).stem
-            + " "
-            + (e["book"] or {}).get("title", "")
-            + " "
-            + " / ".join(e["path"])
-            + "\n"
-            + e["content"]
-            for e in evidence
+    excerpts = [
+        normalize(
+            "\n".join(
+                filter(
+                    None,
+                    (
+                        item["doc_title"],
+                        Path(item["file_name"]).stem,
+                        (item["book"] or {}).get("title"),
+                        " / ".join(item["path"]),
+                        item["content"],
+                    ),
+                )
+            )
         )
-    )
+        for item in evidence
+    ]
+    text = "\n".join(excerpts)
     present = units(text)
     required = plan.literals | {g[0] for g in plan.aliases}
     missing = sorted(required - plan.matches(text))
+    coverage = []
     for part in plan.parts:
-        words = units(part)
-        if (
-            words
-            and not (words & present)
-            and not any(
-                any(contains(part, v) for v in group) and group[0] in plan.matches(text)
-                for group in plan.aliases
-            )
-        ):
+        # An unrelated subquestion must not borrow the other part's coverage.
+        needed = plan.matches(part)
+        detail = part
+        for name in (*plan.literals, *(v for g in plan.aliases for v in g)):
+            detail = detail.replace(name, " ")
+        words = units(re.sub("版本|型号|手册|文档|分别|查询|请问", " ", detail))
+        citations = []
+        for item, excerpt in zip(evidence, excerpts, strict=True):
+            if not needed <= plan.matches(excerpt):
+                continue
+            if words and len(words & units(excerpt)) * 2 < len(words):
+                continue
+            if needed or words or part in excerpt:
+                citations.append(item["citation"])
+        coverage.append({"part": part, "covered": bool(citations), "citations": citations})
+        if not citations:
             missing.append(part)
+    if not evidence:
+        return "insufficient", ["没有找到能够核实问题的证据。"], coverage
     question = clean(plan.query)
     for name in (*plan.literals, *(v for g in plan.aliases for v in g)):
         question = question.replace(name, " ")
@@ -294,17 +309,12 @@ def sufficiency(plan, evidence):
         missing.append("缺少可核对的关键词。")
     if any(s["clipped"] for item in evidence for s in item["sources"]):
         missing.append("证据受上下文预算限制，正文不完整。")
-    return ("partial" if missing else "sufficient"), list(dict.fromkeys(missing))
+    return ("partial" if missing else "sufficient"), list(dict.fromkeys(missing)), coverage
 
 
-def build_context(service, body, *, guest=False, prefix=""):
-    started = time.monotonic()
-    scope = SearchScope(service.db, body.folder_id, guest)
-    hits = retrieve(service, body.query, body.top_k, scope)
-    start = time.monotonic()
-    db = service.db
+def select_evidence(db, body, scope, hits, followup, previous, requested, dictionary):
     plan = hits.plan
-    dictionary = entities.vocabulary(service.settings.cfg.retrieval.aliases)
+    strategy = scope.strategy
     # A shared word such as "supports" cannot tie a different product to
     # an explicit model. Other entities need an actual link from a seed.
     if plan.literals and plan.intent != "compare":
@@ -313,15 +323,236 @@ def build_context(service, body, *, guest=False, prefix=""):
         keys = [r["chunk_id"] for r in hits.rows if r["matches"]]
     else:
         keys = [r["chunk_id"] for r in hits.rows if r["coverage"] >= 0.25 or r["full_phrase"]]
-    found = visible(db, hits, scope, keys)
+    keys = list(dict.fromkeys(followup + keys))
+    lookup = "facts" if requested and strategy in ("hybrid", "keyword") else strategy
+    supplement, limited = knowledge.extra_candidates(db, hits.version, scope, body, lookup, requested)
+    analysis, examples = insights.analyze(db, scope, hits.version, body, strategy, dictionary)
+    if strategy in ("global", "graph"):
+        keys = examples
+    if body.similar_to and strategy == "media":
+        analysis, supplement = media.similar(db, scope, hits.version, body)
+        keys = supplement
+    candidate_keys = list(dict.fromkeys([*keys, *supplement]))
+    found = visible(db, hits, scope, candidate_keys)
+    comparisons = []
+    if strategy in ("media", "memory"):
+        if not keys and re.search(r"列出|展示|全部|最近|历史经验|长期记忆", body.query):
+            keys = supplement[: body.top_k]
+    elif lookup == "facts":
+        docs = knowledge.profiles(db, {r["doc_id"] for r in found.values()}, body.as_of)
+        target = knowledge.scope_of(body)
+        relevant = []
+        for key in candidate_keys:
+            row = found.get(key)
+            if not row or not compatible(plan, row):
+                continue
+            if (
+                plan.literals
+                and not plan.matches(normalize(row["text"] + " " + row["doc_title"])) & plan.literals
+            ):
+                continue
+            profile = docs[row["doc_id"]]
+            claims = [f for f in knowledge.collect(row, profile, target) if f["property"] in requested]
+            comparisons.extend(claims)
+            if key not in previous and any(f["scope"] == "applicable" for f in claims):
+                relevant.append(key)
+        # The first page of semantic hits can miss a higher authority or a
+        # contradicting value. Compare the structured channel before packing.
+        relevant.sort(
+            key=lambda k: (
+                docs[found[k]["doc_id"]]["effective"] == "approved",
+                docs[found[k]["doc_id"]]["authority"],
+            ),
+            reverse=True,
+        )
+        keys = list(dict.fromkeys(followup + relevant + keys))[: body.top_k + len(followup)]
+        # A top-1 request must not disguise disagreement. Keep a witness for
+        # each distinct competing value, still subject to the same byte budget.
+        for name in requested:
+            status, conflicting = knowledge.resolve(comparisons, name)
+            if status == "conflicting":
+                witnesses = {}
+                for fact in conflicting:
+                    witnesses.setdefault((fact["value"], fact["polarity"]), fact["chunk_id"])
+                keys.extend(
+                    k for k in list(witnesses.values())[:4] if k not in keys and k not in previous
+                )
     seeds = [found[k] | {"kind": "hit"} for k in keys if k in found and compatible(plan, found[k])]
-    related = associations(db, hits, scope, seeds, dictionary) if body.follow_links else []
-    extra = surroundings(db, hits, scope, seeds, body.neighbors, body.include_parent)
-    groups, truncated = pack(plan, seeds + related + extra, body.max_tokens)
+    return seeds, comparisons, limited, analysis
+
+
+def decision_for(
+    body, strategy, evidence, checks, analysis, matrix, status, missing, truncated, degraded
+):
+    condensed = any(s["condensed"] for e in evidence for s in e["sources"])
+    blocked = {
+        "conflicting",
+        "explicitly_unknown",
+        "contradicted",
+        "out_of_scope",
+        "outdated",
+        "partial",
+        "missing",
+    }
+    for check in checks:
+        if check["status"] in blocked or (body.purpose != "answer" and not check["verified"]):
+            missing.append(
+                f"{facts.LABELS.get(check['property'], check['property'])}（{check['status']}）"
+            )
+    if body.similar_to and strategy == "media" and evidence:
+        status, missing = "sufficient", []
+    if strategy == "global" and analysis["totals"]["chunks"]:
+        status = "sufficient" if analysis["complete"] else "partial"
+        missing = [] if analysis["complete"] else ["部分切片尚未提取知识条目。"]
+    if strategy == "graph" and analysis["edges"]:
+        status = "sufficient"
+        missing = ["图谱达到遍历上限。"] if analysis["truncated"] else []
+    if evidence and not any(
+        item["source"]["effective"] in ("approved", "unverified") for item in evidence
+    ):
+        missing.append("未找到当前可用的有效来源。")
+    if body.purpose != "answer":
+        if not checks:
+            missing.append("缺少可核验的结构化参数。")
+        if degraded or truncated or condensed:
+            missing.append("降级、截短或摘录结果需回读完整原文。")
+    if strategy in ("live", "skip"):
+        missing = ["需要宿主查询实时状态。" if strategy == "live" else "可直接使用会话上下文。"]
+    if missing:
+        status = "partial" if evidence else "insufficient"
+    counter = any(row["status"] == "counterevidence" for row in matrix)
+    can_fill = (
+        bool(checks)
+        and all(c["verified"] for c in checks)
+        and not truncated
+        and not missing
+        and not condensed
+        and not counter
+        and strategy in ("facts", "keyword", "hybrid")
+        and not degraded
+    )
+    next_step = "answer"
+    if strategy == "live":
+        next_step = "live_tool"
+    elif strategy == "skip":
+        next_step = "use_input"
+    elif missing or counter or (body.purpose != "answer" and not can_fill):
+        next_step = "review"
+    elif can_fill and body.purpose == "execute":
+        next_step = "verify_action"
+    elif can_fill and body.purpose == "configure":
+        next_step = "prefill"
+    return (
+        status,
+        list(dict.fromkeys(missing)),
+        condensed,
+        {"can_prefill": can_fill, "requires_approval": body.purpose == "execute", "next": next_step},
+    )
+
+
+def build_context(service, body, *, reader=FULL_READER, prefix="", call=None):
+    started = time.monotonic()
+    epoch = service.db.search_generation
+    budget = min(body.max_tokens, reader.limits.context_bytes) if reader.limits else body.max_tokens
+    budget, token_limit, tokenizer = research.window(body, budget)
+    if body.workspace_id:
+        body = workspaces.apply(service.db, reader, body)
+    strategy = knowledge.route(body)
+    requested = list(dict.fromkeys(normalize(v.strip()) for v in body.properties)) or (
+        facts.properties(body.query)
+        if strategy == "facts" or (body.route in ("hybrid", "keyword") and body.purpose != "answer")
+        else []
+    )
+    previous = (
+        []
+        if strategy in ("live", "skip", "graph", "global")
+        else list(dict.fromkeys(body.previous_chunk_ids))
+    )
+    scope = SearchScope(service.db, body.folder_id, reader, body, call=call, strategy=strategy)
+    # Old hits must not consume the new top_k. Resolve IDs again against this
+    # publication and this caller's current grants, never trust supplied text.
+    fresh = (
+        SearchScope(service.db, body.folder_id, reader, body, previous, call=call, strategy=strategy)
+        if previous
+        else scope
+    )
+    hits = retrieve(service, body.query, body.top_k, fresh)
+    followup, matrix = research.expand(service, body, fresh, hits)
+    start = time.monotonic()
+    db = service.db
+    plan = hits.plan
+    dictionary = entities.vocabulary(service.settings.cfg.retrieval.aliases)
+    seeds, comparisons, limited, analysis = select_evidence(
+        db, body, scope, hits, followup, previous, requested, dictionary
+    )
+    expand_links = body.follow_links and strategy not in ("global", "graph", "memory", "media")
+    related = associations(db, hits, scope, seeds, dictionary) if expand_links else []
+    extra = (
+        surroundings(db, hits, scope, seeds, body.neighbors, body.include_parent)
+        if strategy not in ("global", "graph", "memory", "media")
+        else []
+    )
+    known = visible(db, hits, scope, previous)
+    carried = [
+        known[k] | {"kind": "previous"} for k in previous if k in known and compatible(plan, known[k])
+    ]
+    rows = seeds + carried + related + extra
+    source_state = knowledge.profiles(db, {row["doc_id"] for row in rows}, body.as_of)
+    if body.context_mode != "audit":
+        rows = [
+            row
+            for row in rows
+            if source_state[row["doc_id"]]["source_type"] != "memory"
+            or source_state[row["doc_id"]]["effective"] == "approved"
+        ]
+    if body.context_mode == "brief":
+        rows = research.compact(plan, [row for row in rows if row["kind"] in ("hit", "previous")])
+    groups, truncated = pack(plan, rows, budget) if budget >= 9 else ([], bool(rows))
+    if previous:
+        # Prefer new hits for budget, but keep surviving references in the caller's order.
+        order = {key: i for i, key in enumerate(previous)}
+        groups.sort(key=lambda group: min(order.get(row["chunk_id"], len(order)) for row in group))
     evidence = [citation(g, i, dictionary, prefix) for i, g in enumerate(groups, 1)]
-    status, missing = sufficiency(plan, evidence)
+    context = render_context(evidence, budget)
+    token_count = None
+    if tokenizer:
+        token_count = len(tokenizer.encode(context, add_special_tokens=False).ids)
+        while token_count > token_limit and evidence:
+            # Drop entire citations, never a token range that could lose a negation.
+            truncated = True
+            evidence.pop()
+            groups.pop()
+            context = render_context(evidence, budget)
+            token_count = len(tokenizer.encode(context, add_special_tokens=False).ids)
+    media.evidence(db, evidence)
+    status, missing, coverage = sufficiency(plan, evidence)
+    matrix = research.coverage(matrix, evidence)
+    claims, checks = knowledge.verify(
+        body, groups, evidence, source_state, requested, comparisons, limited
+    )
+    research.check_matrix(matrix, claims)
+    for question in matrix:
+        if question["status"] not in ("covered", "counterevidence", "none_found"):
+            missing.append(question["question"])
+    status, missing, condensed, decision = decision_for(
+        body,
+        strategy,
+        evidence,
+        checks,
+        analysis,
+        matrix,
+        status,
+        missing,
+        truncated,
+        bool(call and call.level),
+    )
+    if epoch != db.search_generation and (
+        body.purpose != "answer" or strategy in ("graph", "global") or body.workspace_id
+    ):
+        raise Problem("核验期间来源或授权已变化，请重新检索。", 409)
+    if body.workspace_id and not workspaces.boards(db, reader, body.workspace_id):
+        raise Problem("工作区授权发生变化。", 409)
     check_publication(db, hits.version, scope, [k for e in evidence for k in e["chunk_ids"]])
-    context = render_context(evidence, body.max_tokens)
     hits.timings["context"] = elapsed(start)
     result = {
         "query": body.query,
@@ -330,19 +561,37 @@ def build_context(service, body, *, guest=False, prefix=""):
         "notice": hits.notice,
         "intent": plan.intent,
         "version": hits.version,
+        "route": strategy,
+        "analysis": analysis,
+        "research": matrix,
+        "context_mode": body.context_mode,
+        "condensed": condensed,
+        "facts": claims,
+        "checks": checks,
+        "decision": decision,
         "answerable": status == "sufficient",
         "status": status,
         "missing": missing,
+        "coverage": coverage,
+        "unavailable_previous": len(previous) - len(carried),
         "context": context,
         "evidence": evidence,
         "budget": {
-            "limit": body.max_tokens,
+            "limit": budget,
+            "token_limit": token_limit,
+            "tokens_used": token_count,
             "used": len(context.encode()),
             "unit": "utf8_bytes",
             "truncated": truncated,
         },
-        "latency_ms": finish(service, hits, started, True),
+        "latency_ms": finish(
+            service,
+            hits,
+            started,
+            True,
+            gap=audit.gap(body, strategy, checks, missing, status, reader, truncated, call),
+        ),
     }
-    if body.debug and not guest:
+    if body.debug and not reader.restricted:
         result["diagnostics"] = hits.diagnostics()
     return result

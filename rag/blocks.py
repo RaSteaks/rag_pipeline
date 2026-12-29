@@ -1,5 +1,7 @@
 """Parsing produces ordered, source-preserving Markdown blocks before indexing."""
 
+import csv
+import io
 import json
 import re
 from pathlib import Path
@@ -144,7 +146,17 @@ def other(path: Path):
                 yield block(item.text, level=int(title[1]) if title else 0)
         return
     text = decode(path.read_bytes(), ext in (".htm", ".html"))
-    if ext in (".htm", ".html"):
+    if ext == ".csv":
+        yield block(table(list(csv.reader(io.StringIO(text)))), "table")
+    elif ext in (".srt", ".vtt"):
+        for cue in re.split(r"\n\s*\n", text.replace("\r\n", "\n")):
+            lines = cue.strip().splitlines()
+            for i, line in enumerate(lines):
+                if "-->" in line and i + 1 < len(lines):
+                    yield block(line, level=2)
+                    yield block(line + "\n" + "\n".join(lines[i + 1 :]))
+                    break
+    elif ext in (".htm", ".html"):
         yield from html(text)
     elif ext == ".ipynb":
         for cell in json.loads(text)["cells"]:
