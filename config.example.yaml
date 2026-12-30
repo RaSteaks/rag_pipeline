@@ -26,7 +26,7 @@ embedding:
   model: ""
   query_prefix: null       # 自动匹配模型，空字符串表示不加前缀
   document_prefix: null    # 常规 E5 自动使用 "passage: "，更换文档前缀需构建新索引
-  batch_size: 16
+  batch_size: 16           # 入库和查询每次向量请求的输入条数上限，扩展查询也会分批
   batch_tokenize: false    # 仅对 /tokenize 支持 content 数组并返回逐条 tokens 数组的服务开启
   max_in_flight: 2         # 外部服务最大并发请求数，本地模型使用其 parallel
   timeout_seconds: 60

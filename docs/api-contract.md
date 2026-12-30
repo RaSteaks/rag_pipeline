@@ -169,7 +169,11 @@ POST /api/v1/search {query, top_k=10(1–50), folder_id?, debug=false}
 
 新版搜索、旧版 `/search` 和上下文接口支持 `debug=true`。响应增加 `diagnostics`，包含 `version`、`intent`、`subqueries`、`expansions`、`stages_ms`、各通道候选数 `candidates` 及命中项 `ranking`。每个命中提供 `chunk_id`、各路排名 `ranks`（从 1 开始）、`fusion`、`rerank`（未评分时为 null）、词项覆盖率 `coverage` 和精确命中项 `exact`。融合分数与重排分数使用不同量表，结果以返回顺序为准。并行阶段耗时会重叠。
 
-原查询始终参与检索。规则识别比较、故障、步骤、导航、事实与概念问题，扩展查询来自子问题及配置的中英文别名。正文 BM25、连续短语、双字组合、文档名和章节名与向量通道加权融合。候选被同一文档占满时会扩大召回范围，最多补充两轮，单路最多 1,000 条。常规查询使用词项集合的 Jaccard 相似度抑制重复，保留精确标识符优先级与文档条数上限。超过 50 条的旧版批量查询跳过多样性计算。
+原查询始终参与检索。规则识别比较、故障、步骤、导航、事实与概念问题，扩展查询来自子问题及配置的中英文别名。
+
+- 正文 BM25、连续短语、双字组合、文档名和章节名与向量通道加权融合。未拆分为子问题且包含 2–8 个独立检索词的查询会增加 `joint` 通道，在各路截取前独立查找多词共现，使用本轮启用的别名。标识符同时检索完整形式和兼容旧索引的分词序列。
+- 候选被同一文档占满时最多追加两轮召回，单路最多 1,000 条。已知范围内所有文档均已达到条数上限时提前结束。常规查询使用词项集合的 Jaccard 相似度抑制重复，保留精确标识符优先级与文档条数上限。超过 50 条的旧版批量查询跳过多样性计算。
+- 扩展向量生成失败时保留原问题及成功的通道。长候选的各段都完成重排后才计入重排分数，未完整评分的候选保留融合顺序。响应的 `notice` 说明部分失败或回退原因。取消、权限变化和任务配额错误仍按错误响应处理。
 
 ```
 POST /api/v1/context
@@ -187,6 +191,7 @@ POST /api/v1/context
 ```
 
 - `previous_chunk_ids` 最多传入 128 个旧切片。去重后从本轮召回排除，再按本轮范围、版本和权限重读，与新结果合并。旧切片失效、不可见或版本不匹配时只计入 `unavailable_previous`。预算优先保留新命中，合并时优先沿用保留下来的旧证据顺序，每轮按当前结果统一编号。
+- 在同一可见范围、文档和章节筛选下，单独改变排除的切片 ID 可以复用相同输入的查询向量和重排分数。每轮候选列表仍按完整过滤条件和当前发布版本隔离。
 - `coverage` 只针对识别到的并列子问题，标记覆盖情况和当前引用编号。只是文本覆盖提示，不能用于保证事实成立。
 - `top_k` 限制初始命中数。按预算补充同章节左右各 `neighbors` 个切片、直接父章节的首个切片及一跳关联。距离相同的邻段优先跟随排名靠前的命中。补充材料的 `via` 指向带出它的命中切片，预算未保留该命中时不单独引入其补充材料。相邻切片按原文顺序合并，最终证据数量可以与 `top_k` 不同。每个 `[编号]` 对应 `evidence[].citation`，通过 `sources` 找回具体切片、块和实际页码。
 - `follow_links` 控制知识库内 Markdown 链接及明确实体关系的一跳扩展。关系从证据文字中的型号、缩写、术语及“支持”“采用”等直接描述提取。只读当前可见目录，不访问外部网址。设置 `folder_id` 时，关联材料也必须位于该文件夹内。读取期间索引切换或命中文档失效可返回 409，调用方可以重新检索。
@@ -313,6 +318,7 @@ ModelState = {state:"not_selected"|"loading"|"ready"|"failed"|"stopped"|"disable
 ```
 - 最近一次检查发现旧版索引时，`alerts` 里有一条 `{level:"info",code:"legacy_index",message:"发现 N 处旧版索引文件，新版不再使用。",section:"indexes"}`。概览只读取缓存。
 - `/retrieval` 限管理员。`compute_backend` 表示当前进程加载的计算核心。接口统计自进程启动以来的检索、重排、向量生成和复用次数。最近 512 次检索按实际执行阶段给出毫秒 P50、P95、P99。缓存提供 `hits`、`misses` 和 `entries`，模型提供并发上限、运行和排队数量及可读取的本地进程 RSS。没有记录查询原文，搜索历史仍由 `/history` 管理。
+- `counts.context_sufficient`、`context_partial`、`context_insufficient` 分别统计生成的三类上下文，`context_truncated` 可与三者重叠。`refill_passes` 统计追加召回轮次，`expansion_failures`、`vector_fallbacks`、`rerank_failures` 统计扩展向量失败、向量检索失败回退、重排失败，包含补查。未出现的计数可按 0 处理。阶段耗时累计同一查询的召回轮次，`research` 为补查耗时，`packing` 和 `verification` 已包含在 `context` 中。
 
 ### 模型
 ```
@@ -372,7 +378,7 @@ LegacyIndexes = {checked_at:number|null,items:[{kind:"chroma"|"bm25"|"manifest",
                  size_bytes:number|null,modified_at:number|null,folder:{id,name}|null}]}
 ```
 - `hard_max_tokens = floor(min(embedding.max_input_tokens, reranker.max_input_tokens - 查询预留 256) * 0.9)`；Reranker 停用时只看 Embedding。推荐目标默认 512，并受硬上限约束。
-- 新建索引将实际使用的 `embedding.document_prefix` 计入分词和向量输入，预览和搜索返回的文字不带该模型前缀。旧索引没有前缀和切片器版本记录时沿用原规则，修改配置不会改变已发布版本的输入格式。在同一版本内增量更新时，相同章节可复用切片边界，相同输入可复用向量。强制重新解析不复用。
+- 新建索引将实际使用的 `embedding.document_prefix` 计入分词和向量输入，预览和搜索返回的文字不带该模型前缀。旧索引没有前缀和切片器版本记录时沿用原规则，修改配置不会改变已发布版本的输入格式。在同一版本内增量更新时，相同章节可复用切片边界，相同输入可复用向量。强制重新解析不复用历史向量。同一次处理内，同文档相邻批次的重复输入可共用向量计算，切片记录和出处各自发布。
 - `batch_tokenize` 默认关闭。开启时，支持该扩展的服务接受 `POST /tokenize` 的 `{content:[string],add_special:true}` 并返回 `{tokens:[[int]]}`。响应形状不符会退回单条。外部模型用 `max_in_flight` 限流，本地模型使用 `parallel`。
 - `keep_search`：构建期间旧模型继续服务。`save_memory`：先停旧模型，期间只做关键词检索，完成后恢复混合检索。
 - 当前索引和构建中的索引都必须接收构建期间的新增、修改、删除。

@@ -17,6 +17,7 @@ import psutil
 import requests
 
 from . import placement
+from .budgets import StopQuery
 from .catalog import encode, uid
 from .config import Problem, atomic
 from .inference import Slots
@@ -282,6 +283,25 @@ def document_prefix(settings, name):
         return configured
     key = name.lower()
     return "passage: " if "e5-" in key and "instruct" not in key else ""
+
+
+def ordered_rows(response, field, size, role):
+    """Map provider output to the input order before results can enter shared caches."""
+    rows = response.get(field) if isinstance(response, dict) else None
+    if not isinstance(rows, list) or len(rows) != size:
+        raise Problem(f"{role}返回的结果数量不完整，请检查模型。", 503)
+    ordered = [None] * size
+    for row in rows:
+        index = row.get("index") if isinstance(row, dict) else None
+        # JSON booleans also compare equal to integer indices in Python.
+        if type(index) is not int or not 0 <= index < size or ordered[index] is not None:
+            raise Problem(f"{role}返回的序号无效或重复，请检查模型。", 503)
+        ordered[index] = row
+    return ordered
+
+
+def token_list(value):
+    return isinstance(value, list) and all(type(token) is int for token in value)
 
 
 class Client:
@@ -565,7 +585,10 @@ class Client:
         if self.byte_count:
             return len(text.encode("utf-8")) + 2
         with self.slots.acquire(self.role == "reranker"):
-            return len(self.post("/tokenize", {"content": text, "add_special": True})["tokens"])
+            data = self.post("/tokenize", {"content": text, "add_special": True})
+        if not isinstance(data, dict) or not token_list(data.get("tokens")):
+            raise Problem("分词结果无效，请检查模型。", 503)
+        return len(data["tokens"])
 
     def count_many(self, texts, *, check=None):
         # An array is an opt-in extension. Single-input servers may interpret
@@ -579,9 +602,11 @@ class Client:
                 if (
                     isinstance(rows, list)
                     and len(rows) == len(texts)
-                    and all(isinstance(r, list) for r in rows)
+                    and all(token_list(r) for r in rows)
                 ):
                     return list(map(len, rows))
+            except StopQuery:
+                raise
             except (KeyError, TypeError, Problem) as exc:
                 if isinstance(exc, Problem) and exc.status == 409:
                     raise
@@ -601,23 +626,35 @@ class Client:
             texts = [instruction + text for text in texts]
         with self.slots.acquire(query):
             data = self.post("/v1/embeddings", {"model": self.model, "input": texts})
-        rows = sorted(data["data"], key=lambda x: x["index"])
-        vectors = [r["embedding"] for r in rows]
-        dim = self.profile["n_embd"] if self.profile else len(vectors[0]) if vectors else 0
-        if [r["index"] for r in rows] != list(range(len(texts))) or any(
-            len(v) != dim or not any(v) or not all(math.isfinite(x) for x in v) for v in vectors
-        ):
-            raise Problem("向量缺失、维度不一致或数值异常，请检查模型。", 503)
+        rows = ordered_rows(data, "data", len(texts), "向量模型")
+        dim = self.profile["n_embd"] if self.profile else None
+        vectors = []
+        for row in rows:
+            vector = row.get("embedding")
+            if (
+                not isinstance(vector, list)
+                or (dim is not None and len(vector) != dim)
+                or not any(vector)
+                or not all(type(x) in (float, int) and math.isfinite(x) for x in vector)
+            ):
+                raise Problem("向量缺失、维度不一致或数值异常，请检查模型。", 503)
+            dim = len(vector)
+            vectors.append(vector)
         return vectors
 
     def rank(self, query, texts):
         with self.slots.acquire(True):
-            rows = self.post("/v1/rerank", {"model": self.model, "query": query, "documents": texts})[
-                "results"
-            ]
-        scores = {row["index"]: float(row["relevance_score"]) for row in rows}
-        if set(scores) != set(range(len(texts))) or not all(math.isfinite(x) for x in scores.values()):
-            raise Problem("重排结果不完整，请检查重排模型。", 503)
+            data = self.post("/v1/rerank", {"model": self.model, "query": query, "documents": texts})
+        scores = {}
+        for i, row in enumerate(ordered_rows(data, "results", len(texts), "重排模型")):
+            value = row.get("relevance_score")
+            try:
+                score = float(value)
+            except (ValueError, TypeError, OverflowError):
+                raise Problem("重排分数无效，请检查重排模型。", 503) from None
+            if isinstance(value, bool) or not math.isfinite(score):
+                raise Problem("重排分数无效，请检查重排模型。", 503)
+            scores[i] = score
         return scores
 
     def probe(self, job):

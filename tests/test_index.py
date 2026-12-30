@@ -56,6 +56,45 @@ def test_split_reuses_exact_counts_only_during_one_split(service, job):
     assert len(counted) == 4
 
 
+def test_batch_tokenization_preserves_exact_cuts_while_reducing_short_section_requests(service, job):
+    doc = {"folder_id": service.watch.folders()[0]["id"]}
+    outline = sections(
+        [item for i in range(32) for item in (block(f"Unit {i}", level=1), block(f"资料 {i}"))]
+    )
+    requests = []
+
+    class Tokenizer(Model):
+        batch_tokenize = False
+
+        def count(self, text):
+            requests.append([text])
+            return len(text.encode()) + 2
+
+        def count_many(self, texts, *, check):
+            check()
+            requests.append(texts)
+            return [len(text.encode()) + 2 for text in texts]
+
+    model = Tokenizer("multilingual-e5-base")
+    serial = service.index.split(doc, outline, model, 128, job)
+    singles = {text for batch in requests for text in batch}
+    assert len(requests) == 96
+    model.batch_tokenize = True
+    requests.clear()
+    assert service.index.split(doc, outline, model, 128, job) == serial
+    assert {text for batch in requests for text in batch} == singles
+    assert len(requests) == 3 and all(len(batch) == 32 for batch in requests)
+
+    # Long headings may fall back to a shorter prefix. Never infer the packed
+    # count by adding the counts of its parts.
+    outline = sections(
+        [block("long " * 25, level=1), block("正文" * 100), block("Other", level=1), block("next")]
+    )
+    batched = service.index.split(doc, outline, model, 64, job)
+    model.batch_tokenize = False
+    assert batched == service.index.split(doc, outline, model, 64, job)
+
+
 def test_outline_reads_sections_and_ordered_blocks_in_bulk(books, service, job):
     (books / "parts.md").write_text(
         "\n\n".join(f"# Part {i}\n\nline {i}\n\nend {i}" for i in range(20))
@@ -278,6 +317,19 @@ def test_lost_and_left_over_vectors_are_repaired(indexed, job):
     indexed.index.repair(job)
     result = search(indexed, "document", 5)
     assert (result["mode"], result["count"], vectors(indexed)) == ("hybrid", 2, 2)
+
+
+def test_empty_live_collection_falls_back_and_triggers_repair(indexed, job):
+    indexed.index.repair(job)
+    collection = indexed.index.collection(indexed.db.version())
+    collection.delete(ids=collection.get()["ids"])
+    assert not indexed.index.suspect
+    result = search(indexed, "document", 2)
+    assert result["mode"] == "keyword" and result["count"] == 2
+    assert indexed.index.suspect and indexed.models.inference.counts["vector_fallbacks"] == 1
+    indexed.index.repair(job)
+    assert not indexed.index.suspect and vectors(indexed) == 2
+    assert search(indexed, "document", 2)["mode"] == "hybrid"
 
 
 def test_disabled_folder_does_not_use_up_vector_candidates(indexed, tmp_path, job):

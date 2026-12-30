@@ -223,26 +223,14 @@ class Index:
                 "document_prefix": document_prefix(self.settings, getattr(model, "name", "")),
             }
         prefix = spec.get("document_prefix", "")
-        prefetched = {}
-        if model and getattr(model, "batch_tokenize", False):
-            # Heading paths are known before the sequential packing decisions.
-            # Do not pre-tokenize paragraphs that may never be sent individually.
-            headings = dict.fromkeys(
-                " / ".join(s["path"]) + "\n\n"
-                for s in chunking.searchable(outline, context)
-                if not reused or s["section_id"] not in reused
-            )
-            inputs = [h for h in headings if len(h) <= target * 16]
 
-            def check():
-                if job:
-                    job.check()
-                self.check_embedding(doc["folder_id"])
+        def check():
+            if job:
+                job.check()
+            self.check_embedding(doc["folder_id"])
 
-            for pos in range(0, len(inputs), 32):
-                batch = inputs[pos : pos + 32]
-                lengths = model.count_many([prefix + h for h in batch], check=check)
-                prefetched.update(zip(batch, lengths, strict=True))
+        def count_many(texts):
+            return model.count_many([prefix + text for text in texts], check=check)
 
         # Fitting and emitting a slice often count the same text. Keep only recent
         # exact inputs, local to this document and tokenizer (counts are not additive).
@@ -255,12 +243,16 @@ class Index:
         def count(text):
             if job:
                 job.check()
-            if text in prefetched:
-                return prefetched[text]
             return tokens(text) if model else len(text)
 
         return chunking.chunk(
-            outline, count, target, context, adaptive=spec.get("chunk_version", 4) >= 5, reused=reused
+            outline,
+            count,
+            target,
+            context,
+            adaptive=spec.get("chunk_version", 4) >= 5,
+            reused=reused,
+            count_many=count_many if getattr(model, "batch_tokenize", False) else None,
         )
 
     def stage(self, doc, outline, model, version, target, job):
@@ -297,44 +289,49 @@ class Index:
             collection = self.collection(version, create=True)
             size = self.settings.cfg.embedding.batch_size
             staged = []
+            # Repeated blocks share an input, never a chunk ID. Keep at most
+            # the preceding batch across writes, local to this document/version.
+            recent = {}
             try:
                 for i in range(0, len(chunks), size):
                     job.check()
                     self.check_embedding(doc["folder_id"])
                     batch = chunks[i : i + size]
-                    keys = [previous.get(fingerprint(c["text"])) if previous else None for c in batch]
-                    ids = list(dict.fromkeys(key for key in keys if key))
-                    available = {}
-                    if ids:
-                        result = collection.get(ids=ids, include=["embeddings"])
+                    inputs = dict.fromkeys(c["text"] for c in batch)
+                    available = {text: recent[text] for text in inputs if text in recent}
+                    prior = {
+                        key: text
+                        for text in inputs
+                        if previous
+                        and text not in available
+                        and (key := previous.get(fingerprint(text)))
+                    }
+                    if prior:
+                        result = collection.get(ids=list(prior), include=["embeddings"])
                         found = result["embeddings"]
                         if found is not None and len(found) == len(result["ids"]):
-                            available = dict(zip(result["ids"], found))
+                            available.update(
+                                (prior[key], list(map(float, vector)))
+                                for key, vector in zip(result["ids"], found, strict=True)
+                            )
                     # A partial read is normal after a repair or collection loss.
                     # Generate only missing inputs, then publish all under fresh IDs.
-                    texts = [
-                        spec.get("document_prefix", "") + c["text"]
-                        for c, key in zip(batch, keys)
-                        if key not in available
-                    ]
-                    generated = []
-                    if texts:
+                    pending = [text for text in inputs if text not in available]
+                    if pending:
                         job.check()
                         self.check_embedding(doc["folder_id"])
                         if self.scheduler:
                             self.scheduler.background_turn(job)
-                        generated = model.embed(texts)
-                    if len(generated) != len(texts):
-                        raise Problem("向量数量不完整，请检查模型。", 503)
-                    new = iter(generated)
-                    vectors = [
-                        list(map(float, available[k])) if k in available else next(new) for k in keys
-                    ]
+                        generated = model.embed([spec.get("document_prefix", "") + t for t in pending])
+                        if len(generated) != len(pending):
+                            raise Problem("向量数量不完整，请检查模型。", 503)
+                        available.update(zip(pending, generated, strict=True))
+                    recent = available
                     ids = [c["chunk_id"] for c in batch]
                     staged.extend(ids)
                     collection.upsert(
                         ids=ids,
-                        embeddings=vectors,
+                        embeddings=[available[c["text"]] for c in batch],
                         metadatas=[
                             {
                                 "source": str(Path(doc["root"]) / doc["relative_path"]),
@@ -346,7 +343,7 @@ class Index:
                         ],
                     )
                     self.models.inference.record(
-                        embedded=len(texts), vectors_reused=len(batch) - len(texts)
+                        embedded=len(pending), vectors_reused=len(batch) - len(pending)
                     )
             except Exception:
                 # A late failed batch must not crowd out published hits in Chroma.

@@ -1,6 +1,7 @@
 """Each slice keeps its block IDs and unprefixed body. There is no character overlap."""
 
 import re
+from itertools import islice
 
 from . import native
 from .config import Problem
@@ -132,19 +133,71 @@ def searchable(outline, book_context):
         yield section
 
 
-def chunk(outline, count, limit, book_context=None, *, adaptive=True, reused=None):
+def section_prefix(section):
+    return " / ".join(section["path"]) + "\n\n"
+
+
+def prefetch(sections, count_many, lengths, limit, budget, reused):
+    """Batch only inputs the sequential packer will actually inspect."""
+
+    def measure(texts):
+        batch = list(dict.fromkeys(t for t in texts if t not in lengths and len(t) <= limit * 16))
+        if batch:
+            lengths.update(zip(batch, count_many(batch), strict=True))
+
+    while window := list(islice(sections, 32)):
+        lengths.clear()
+        pending = [
+            (section_prefix(s), s) for s in window if not reused or s["section_id"] not in reused
+        ]
+        measure(prefix for prefix, _ in pending)
+        first = []
+        for prefix, section in pending:
+            # Oversized headings and page-spanning tables use a different
+            # prefix or split path. Leave them to the regular packer.
+            if lengths.get(prefix, budget + 1) > budget:
+                continue
+            blocks = (b for b in section["blocks"] if b["markdown"] and not b.get("navigation_only"))
+            head = next(blocks, None)
+            if not head or head["type"] == "table" or len(head["markdown"]) > limit * 16:
+                continue
+            following = next(blocks, None) if head["type"] == "heading" else None
+            first.append((prefix + head["markdown"], following))
+        measure(text for text, _ in first)
+        # The first block after a fitting heading is always tried with it.
+        # Count this exact concatenation, never add the two token counts.
+        measure(
+            text + "\n\n" + block["markdown"]
+            for text, block in first
+            if block
+            and block["type"] != "table"
+            and lengths.get(text, limit + 1) <= limit
+            and len(block["markdown"]) <= limit * 16
+        )
+        yield from window
+
+
+def chunk(outline, count, limit, book_context=None, *, adaptive=True, reused=None, count_many=None):
     chunks = []
+    budget = limit - 8 if book_context else limit // 2
+    sections = searchable(outline, book_context)
+    lengths = {}
+    if count_many:
+        sections = prefetch(sections, count_many, lengths, limit, budget, reused)
+
+    def length(text):
+        return lengths[text] if text in lengths else count(text)
 
     def fits(text):
         # Do not send a multi-megabyte paragraph to /tokenize in one request.
-        return len(text) <= limit * 16 and count(text) <= limit
+        return len(text) <= limit * 16 and length(text) <= limit
 
     def emit(section, prefix, body, ids, page):
         text = prefix + body
         chunks.append(
             {
                 "index": len(chunks),
-                "tokens": count(text),
+                "tokens": length(text),
                 "page_start": page,
                 "path": section["path"],
                 "section_id": section["section_id"],
@@ -154,18 +207,17 @@ def chunk(outline, count, limit, book_context=None, *, adaptive=True, reused=Non
             }
         )
 
-    for section in searchable(outline, book_context):
+    for section in sections:
         if reused and section["section_id"] in reused:
             for item in reused[section["section_id"]]:
                 chunks.append(item | {"index": len(chunks), "path": section["path"]})
             continue
-        prefix = " / ".join(section["path"]) + "\n\n"
-        budget = limit - 8 if book_context else limit // 2
-        if len(prefix) > limit * 16 or count(prefix) > budget:
+        prefix = section_prefix(section)
+        if len(prefix) > limit * 16 or length(prefix) > budget:
             # Long headings remain in the body. Prefer keeping the book and
             # chapter, which may exist only in the external table of contents.
             prefix = " / ".join(book_context) + "\n\n" if book_context else ""
-            if prefix and (len(prefix) > limit * 16 or count(prefix) > budget):
+            if prefix and (len(prefix) > limit * 16 or length(prefix) > budget):
                 prefix = ""
         body = ""
         ids = []
@@ -187,7 +239,7 @@ def chunk(outline, count, limit, book_context=None, *, adaptive=True, reused=Non
                 and (
                     (kind != previous and (kind in structured or previous in structured))
                     or kind in ("table", "code")
-                    or (kind == "paragraph" and count(prefix + body) >= limit * 0.75)
+                    or (kind == "paragraph" and length(prefix + body) >= limit * 0.75)
                 )
             ):
                 emit(section, prefix, body, ids, page)
@@ -199,7 +251,7 @@ def chunk(outline, count, limit, book_context=None, *, adaptive=True, reused=Non
             if rows(b) and (pages and pages[0] != pages[-1] or not fits(prefix + text)):
                 if body:
                     emit(section, prefix, body, ids, page)
-                for part, number in table_pieces(b, prefix, count, limit):
+                for part, number in table_pieces(b, prefix, length, limit):
                     emit(section, prefix, part, [b["block_id"]], number)
                 body = ""
                 ids = []
@@ -221,7 +273,7 @@ def chunk(outline, count, limit, book_context=None, *, adaptive=True, reused=Non
             for body in pieces(
                 text,
                 prefix,
-                count,
+                length,
                 limit,
                 kind == "table",
                 linewise=adaptive and kind in ("code", "list"),

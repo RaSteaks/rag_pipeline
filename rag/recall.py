@@ -28,8 +28,11 @@ def phrase(text):
 class SearchScope:
     """Keep one folder selection through all recall, reranking and evidence passes."""
 
-    def __init__(self, db, folder, reader, filters=None, previous=(), call=None, strategy="hybrid"):
+    def __init__(
+        self, db, folder, reader, filters=None, previous=(), call=None, strategy="hybrid", sources=None
+    ):
         self.call = call
+        self.sources = sources
         self.folder = folder
         self.reader = reader
         self.strategy = strategy
@@ -46,15 +49,19 @@ class SearchScope:
         self.visible = self.visible_ids(db) if restricted else None
 
         self.excluded = frozenset((*filters.exclude_chunk_ids, *previous))
+        self.doc_limit = (
+            len(set(filters.doc_ids).difference(filters.exclude_doc_ids))
+            if filters.doc_ids is not None
+            else None
+        )
         self.vector_terms = []
-        self.empty = False
+        self.empty = self.doc_limit == 0
         self.chunk_sql = ""
         self.chunk_params = ()
         for column, values, negative in (
             ("doc_id", filters.doc_ids, False),
             ("section_id", filters.section_ids, False),
             ("doc_id", filters.exclude_doc_ids, True),
-            ("chunk_id", self.excluded, True),
         ):
             if values is None or (negative and not values):
                 continue
@@ -67,8 +74,7 @@ class SearchScope:
             operator = "NOT IN" if negative else "IN"
             self.chunk_sql += f" AND c.{column} {operator} ({marks})"
             self.chunk_params += tuple(ids)
-            if column != "chunk_id":
-                self.vector_terms.append({column: {"$nin" if negative else "$in": ids}})
+            self.vector_terms.append({column: {"$nin" if negative else "$in": ids}})
         # A type-specific query must not discard an older match just because
         # other kinds of document occupied the first page of results.
         if strategy == "media" and not filters.similar_to:
@@ -79,15 +85,38 @@ class SearchScope:
               AND json_extract(p.profile,'$.source_type')='memory'
               AND (? IS NULL OR json_extract(p.profile,'$.memory_kind')=?))"""
             self.chunk_params += (filters.memory_kind, filters.memory_kind)
+        # Pagination changes which IDs are eligible, not the model input.
+        # Keep grants and document/section filters in both cache identities.
+        self.model_key = (fingerprint(repr((folder, self.chunk_sql, self.chunk_params))), self.visible)
+        self.key = self.model_key
+        if self.excluded:
+            excluded = tuple(sorted(self.excluded))
+            marks = ",".join("?" * len(excluded))
+            self.chunk_sql += f" AND c.chunk_id NOT IN ({marks})"
+            self.chunk_params += excluded
+            self.key = (self.model_key, fingerprint(repr(excluded)))
         self.sql = self.folder_sql + self.chunk_sql
         self.params = self.folder_params + self.chunk_params
-        self.key = (fingerprint(repr((folder, self.chunk_sql, self.chunk_params))), self.visible)
 
     def visible_ids(self, db):
         rows = db.rows(
             f"SELECT f.id FROM folders f WHERE {self.folder_sql} ORDER BY f.id", self.folder_params
         )
         return tuple(row["id"] for row in rows)
+
+    def more_documents(self, db, seen):
+        # Only an upper bound is needed when all represented documents are
+        # capped. Stop at the next visible document instead of counting chunks.
+        if self.doc_limit is not None and seen >= self.doc_limit:
+            return False
+        return (
+            db.one(
+                f"""SELECT 1 FROM documents d JOIN folders f ON f.id=d.folder_id
+                WHERE {self.folder_sql} LIMIT 1 OFFSET ?""",
+                (*self.folder_params, seen),
+            )
+            is not None
+        )
 
     def vector_where(self, folders):
         terms = self.vector_terms.copy()
@@ -133,23 +162,23 @@ def label_hits(db, version, scope, match, limit, headings):
     if headings:
         table = "heading_labels"
         source = "heading_labels JOIN sections s ON s.rowid=heading_labels.rowid JOIN documents d ON d.doc_id=s.doc_id"
-        target = "section_id=s.section_id"
+        target = "c.section_id=s.section_id"
     else:
         table = "doc_labels"
         source = "doc_labels JOIN documents d ON d.rowid=doc_labels.rowid"
-        target = "doc_id=d.doc_id"
-    require_chunk = " AND chunk_id IS NOT NULL" if scope.chunk_sql else ""
+        target = "c.doc_id=d.doc_id"
+    # A discovered label may not have a published chunk. Join its first
+    # eligible row before LIMIT so it cannot displace a readable result.
     return [
         row["chunk_id"]
         for row in db.rows(
-            f"""SELECT (SELECT c.chunk_id FROM chunks c WHERE c.version=? AND {target} {scope.chunk_sql}
-                     ORDER BY position LIMIT 1) chunk_id
-                FROM {source} JOIN folders f ON f.id=d.folder_id
-                WHERE {table} MATCH ? AND {scope.folder_sql}{require_chunk}
+            f"""SELECT hit.chunk_id FROM {source} JOIN folders f ON f.id=d.folder_id
+                JOIN chunks hit ON hit.rowid=(SELECT c.rowid FROM chunks c
+                    WHERE c.version=? AND {target} {scope.chunk_sql} ORDER BY c.position LIMIT 1)
+                WHERE {table} MATCH ? AND {scope.folder_sql}
                 ORDER BY rank LIMIT ?""",
             (version, *scope.chunk_params, match, *scope.folder_params, limit),
         )
-        if row["chunk_id"]
     ]
 
 
@@ -159,9 +188,17 @@ def lexical(db, version, plan, scope, limit, timings):
     literals = sorted(identifiers(plan.query[:1024]))
     components = {t for name in literals for t in terms(name)}
     words = [t for t in tokens if t not in COMMON and t not in components and not HAN.fullmatch(t)]
-    phrases = [phrase(p) for p in (*plan.phrases, *literals)]
+    han_phrases = [phrase(p) for p in plan.phrases]
+    # New indexes also store the intact X-T5 token. Searching only "x t5"
+    # lets short, space-separated lookalikes fill the entire BM25 window.
+    phrases = [*han_phrases, *literals, *(phrase(p) for p in literals if not p.isalnum())]
     pairs = [f"{a} {b}" for run in plan.phrases for a, b in pairwise(run)]
     channels = {}
+    # Retrieve intersections before applying independent rank cutoffs. A long
+    # procedure naming a specific model can otherwise miss both shortlists.
+    joint = {term: [term] for term in (*literals, *words, *han_phrases)}
+    if plan.parts or not 2 <= len(joint) <= 8:
+        joint.clear()
     # Avoid running several full BM25 sorts for every frequent character in a
     # product code. Query ordered tokens first, then widen only on a miss.
     if phrases:
@@ -189,16 +226,28 @@ def lexical(db, version, plan, scope, limit, timings):
                 if any(contains(variant, name) for name in group):
                     alternatives.extend(phrase(name) for name in group)
         else:
-            alternatives = [
-                phrase(name)
-                for group in plan.aliases
-                for name in group
-                if contains(variant, name) and not contains(original, name)
-            ]
+            alternatives = []
+            for group in plan.aliases:
+                replacements = [
+                    phrase(name)
+                    for name in group
+                    if contains(variant, name) and not contains(original, name)
+                ]
+                alternatives.extend(replacements)
+                # Do not silently enable additional synonyms when expansion
+                # was limited by configuration or by the load controller.
+                if replacements and joint:
+                    for name in group:
+                        term = name if name in joint else phrase(name)
+                        if term in joint:
+                            joint[term].extend(replacements)
         query = expression(alternatives)
         if query:
             channels[f"expand_{i}"] = keyword_hits(db, version, scope, query, limit)
             labels.extend(alternatives)
+    if joint:
+        match = " AND ".join(f"({expression(group)})" for group in joint.values())
+        channels["joint"] = keyword_hits(db, version, scope, match, limit)
     match = expression(labels)
     if match:
         channels["document"] = label_hits(db, version, scope, match, limit, False)
@@ -217,12 +266,21 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
         collection = service.index.collection(version)
         size = collection.count()
         if not size:
+            # A valid empty library needs no repair. An emptied collection
+            # with published vectors must follow the missing-index path.
+            if service.db.one(
+                f"""SELECT 1 FROM chunks c JOIN documents d ON d.doc_id=c.doc_id
+                    JOIN folders f ON f.id=d.folder_id
+                    WHERE c.version=? AND c.revision<>'deferred' AND {scope.sql} LIMIT 1""",
+                (version, *scope.params),
+            ):
+                raise ValueError("已发布切片对应的向量集合为空。")
             return {}
         start = time.monotonic()
         queries = [plan.query, *plan.variants]
         prefix = service.settings.cfg.embedding.query_prefix
-        keys = [(embed, version, scope_key, prefix, fingerprint(q)) for q in queries]
-        candidate_key = ("vector", epoch, tuple(keys), limit, size)
+        keys = [(embed, version, scope.model_key, prefix, fingerprint(q)) for q in queries]
+        candidate_key = ("vector", epoch, scope_key, tuple(keys), limit, size)
         with runtime.candidates.gate(candidate_key):
             cached = runtime.candidates.get(candidate_key)
             if cached is not None:
@@ -230,34 +288,46 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
                 return cached
             inputs = [cache.get(key) for key in keys]
             missing = [i for i, v in enumerate(inputs) if v is None]
-            if missing:
+            cfg = service.settings.cfg
+            batch_size = cfg.embedding.batch_size
+            for pos in range(0, len(missing), batch_size):
                 if service.models.use("embedding") is not embed:
                     return None
+                batch = missing[pos : pos + batch_size]
                 try:
                     if scope.call:
                         scope.call.model_request()
-                    cfg = service.settings.cfg
                     values = runtime.embed_queries(
                         embed,
-                        [queries[i] for i in missing],
-                        (embed, version, scope_key, prefix),
+                        [queries[i] for i in batch],
+                        (embed, version, scope.model_key, prefix),
                         cfg.scheduling.batch_ms if scope.call else 0,
-                        cfg.embedding.batch_size,
+                        batch_size,
                     )
                 except StopQuery:
                     raise
                 except Problem:
-                    # Optional variants may exceed an endpoint's context or batch size.
-                    if not plan.variants or service.models.use("embedding") is not embed:
+                    # Keep completed batches. Retry the original only if it
+                    # shared the failed request with an optional expansion.
+                    if service.models.use("embedding") is not embed or batch == [0]:
                         raise
-                    missing = [0] if inputs[0] is None else []
-                    if missing and scope.call:
+                    runtime.record(expansion_failures=1)
+                    if scope.call:
+                        scope.call.cacheable = False
+                    if inputs[0] is not None:
+                        break
+                    if scope.call:
                         scope.call.model_request()
-                    values = embed.embed([plan.query], True) if missing else []
-                    inputs = inputs[:1]
-                for i, value in zip(missing, values, strict=True):
+                    inputs[0] = embed.embed([plan.query], True)[0]
+                    cache.put(keys[0], inputs[0])
+                    break
+                for i, value in zip(batch, values, strict=True):
                     inputs[i] = value
                     cache.put(keys[i], value)
+            # Cache hits after a failed batch still belong to their original
+            # expansion channel, even when an earlier variant was omitted.
+            ready = [i for i, value in enumerate(inputs) if value is not None]
+            inputs = [inputs[i] for i in ready]
             timings["embedding"] = elapsed(start)
             start = time.monotonic()
             where = scope.vector_where(folders)
@@ -277,7 +347,8 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
                 result = [[key for key in ids if key not in scope.excluded][:limit] for ids in result]
             timings["vector"] = elapsed(start)
             channels = {
-                ("vector" if not i else f"semantic_{i - 1}"): ids for i, ids in enumerate(result)
+                ("vector" if not i else f"semantic_{i - 1}"): ids
+                for i, ids in zip(ready, result, strict=True)
             }
             if len(inputs) == len(queries) and sum(map(len, channels.values())) <= 1024:
                 runtime.candidates.put(candidate_key, channels)
@@ -294,6 +365,7 @@ def vectors(service, embed, version, plan, folders, limit, timings, epoch, scope
         TypeError,
         IndexError,
     ) as exc:
+        runtime.record(vector_fallbacks=1)
         if scope.call:
             scope.call.model_failed = True
         if not isinstance(exc, Problem):
@@ -360,12 +432,17 @@ def recall(service, plan, top_k, scope, timings):
     return version, (semantic or {}) | channels, "keyword" if semantic is None else "hybrid"
 
 
-def candidates(db, version, channels, scope, *, evidence=False):
+def candidates(db, version, channels, scope, *, evidence=False, previous=None):
     keys = list(dict.fromkeys(key for channel in channels.values() for key in channel))
+    rows = {}
+    if previous:
+        # Approximate vector search can change its prefix as the pool grows.
+        # Reuse only the intersection, never carry forward dropped candidates.
+        rows = {key: previous[key] for key in keys if key in previous}
+        keys = [key for key in keys if key not in rows]
     # For an IN list SQLite may prefer a scan of every row in a version.
     # Unary + disqualifies that index term, leaving the unique chunk ID seek.
     extra = "c.block_ids,s.parent_id," if evidence else ""
-    rows = {}
     for pos in range(0, len(keys), 500):
         batch = keys[pos : pos + 500]
         marks = ",".join("?" * len(batch))

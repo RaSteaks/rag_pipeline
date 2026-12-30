@@ -44,7 +44,13 @@ PATTERNS = {
     "resolution": r"(\d{2,5})\s*[x×*]\s*(\d{2,5})",
     "bit_depth": NUMBER + r"[- ]?(bits?|位)",
     "bit_rate": NUMBER + r"(gbps|mbps|kbps|bps|[gmk]bit/s)",
-    "video_codec": r"(?:apple\s+)?prores\s*(?:4444(?:\s*xq)?|422(?:\s*(?:hq|lt|proxy))?|raw(?:\s*hq)?)|dnxhr(?:\s*(?:hqx|hq|lb|sq|444))?|h\.?26[45]|hevc|avc|av1\b",
+    # ASCII boundaries allow Chinese prose next to a codec but reject
+    # fragments of API names (libavcodec) and unrelated versions (H.2640).
+    "video_codec": (
+        r"(?<![a-z0-9_])(?:(?:apple\s+)?prores\s*"
+        r"(?:4444(?:\s*xq)?|422(?:\s*(?:hq|lt|proxy))?|raw(?:\s*hq)?)"
+        r"|dnxhr(?:\s*(?:hqx|hq|lb|sq|444))?|h\.?26[45]|hevc|avc|av1)(?![a-z0-9_]|\.\d)"
+    ),
 }
 VALUES = {key: re.compile(value, re.IGNORECASE) for key, value in PATTERNS.items()}
 LABEL = re.compile("|".join(f"(?P<{k}>{v})" for k, v in FIELDS.items()), re.IGNORECASE)
@@ -105,7 +111,7 @@ def statements(text):
 
 
 def extract(text, limit=MAX_FACTS):
-    return list(islice(iter_facts(text), limit))
+    return [fact for fact, _ in islice(witnesses(text), limit)]
 
 
 def claim(sentence, clause, key, value, unit):
@@ -127,7 +133,8 @@ def claim(sentence, clause, key, value, unit):
     }
 
 
-def iter_facts(text):
+def witnesses(text):
+    """Keep the exact clause for query-time scope checks, out of the stored fact."""
     for sentence in statements(text):
         # Split enumerations to keep a negation or a qualifier next to its own value.
         for clause in re.split(r"，|(?<!\d),|,(?!\d)", sentence):
@@ -144,12 +151,12 @@ def iter_facts(text):
                         continue
                     if key == "bit_depth" and key not in properties(clause) and match[2] == "位":
                         continue
-                    yield claim(sentence, clause, key, *normalized(key, match))
+                    yield claim(sentence, clause, key, *normalized(key, match)), clause
                     matched.add(key)
             for key in properties(clause):
                 if key not in matched and UNKNOWN.search(clause):
-                    yield claim(sentence, clause, key, None, None)
+                    yield claim(sentence, clause, key, None, None), clause
                     matched.add(key)
             pair = PAIR.fullmatch(clause)
             if pair and not matched:
-                yield claim(sentence, clause, normalize(pair[1].strip()), pair[2].strip(), None)
+                yield claim(sentence, clause, normalize(pair[1].strip()), pair[2].strip(), None), clause

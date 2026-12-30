@@ -146,7 +146,7 @@ export function snippet(item) {
   return h("p", { class: "snippet" }, out);
 }
 
-const channels = { vector: "向量", bm25: "关键词", heading: "章节", document: "文档", phrase: "短语", pairs: "相邻字" };
+const channels = { vector: "向量", bm25: "关键词", joint: "多词共现", heading: "章节", document: "文档", phrase: "短语", pairs: "相邻字" };
 export const intents = { fact: "具体事实", concept: "概念", compare: "比较", navigate: "查找文档", procedure: "操作步骤", troubleshoot: "故障排查" };
 
 export function hitRanking(row) {

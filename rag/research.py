@@ -4,10 +4,12 @@ import os
 import re
 from functools import lru_cache
 from itertools import zip_longest
+from pathlib import Path
+from typing import NamedTuple
 
 from . import facts, knowledge
 from .config import Problem
-from .queries import clean, normalize, normalized_units, units
+from .queries import normalize, normalized_units, units
 from .retrieval import retrieve
 
 COUNTER = re.compile(
@@ -83,6 +85,7 @@ def expand(service, body, scope, hits):
         tasks.append((body.query[:950] + " 例外 不支持 禁止 不得 废止", True))
     matrix = []
     channels = []
+    required = hits.plan.requirement().names
     for question, counter in tasks:
         if scope.call and scope.call.level >= 2:
             matrix.append({"question": question, "counter": counter, "keys": [], "skipped": True})
@@ -95,45 +98,79 @@ def expand(service, body, scope, hits):
         keys = []
         for row in batch.rows:
             if counter:
-                if COUNTER.search(row["body"]) and (
-                    hits.plan.concepts & units(row["text"]) or hits.plan.matches(normalize(row["text"]))
-                ):
+                # A shared verb like "支持" does not make another product's
+                # restrictions counterevidence for this one.
+                if not COUNTER.search(row["body"]):
+                    continue
+                if required:
+                    relevant = required <= row["matches"]
+                    if hits.plan.intent == "compare":
+                        relevant = not required.isdisjoint(row["matches"])
+                else:
+                    relevant = bool(hits.plan.concepts & units(row["text"]))
+                if relevant:
                     keys.append(row["chunk_id"])
                 continue
             if batch.plan.literals and not row["matches"] & batch.plan.literals:
                 continue
             if row["coverage"] >= 0.2 or row["matches"] or row["full_phrase"]:
                 keys.append(row["chunk_id"])
-        matrix.append({"question": question, "counter": counter, "keys": keys, "skipped": False})
+        matrix.append(
+            {
+                "question": question,
+                "counter": counter,
+                "keys": keys,
+                "skipped": False,
+                "plan": batch.plan,
+            }
+        )
         channels.append(keys)
     # Round-robin so one topic cannot consume the entire byte budget.
     return list(dict.fromkeys(k for group in zip_longest(*channels) for k in group if k)), matrix
 
 
-def coverage(matrix, evidence):
+class Passage(NamedTuple):
+    item: dict
+    text: str
+    terms: set[str]
+
+
+def passages(evidence):
+    """Only current, returned sources can satisfy a question, even in an audit packet."""
+    for item in evidence:
+        if item["source"]["effective"] not in knowledge.CURRENT:
+            continue
+        titles = (
+            item["doc_title"],
+            Path(item["file_name"]).stem,
+            (item["book"] or {}).get("title"),
+            " / ".join(item["path"]),
+            item["content"],
+        )
+        text = normalize("\n".join(filter(None, titles)))
+        yield Passage(item, text, normalized_units(text))
+
+
+def coverage(matrix, excerpts):
     result = []
-    terms = {}
     for query in matrix:
         cites = []
         keys = set(query["keys"])
-        words = normalized_units(clean(query["question"]))
-        for item in evidence:
+        requirement = query["plan"].requirement() if keys and not query["counter"] else None
+        for item, text, terms in excerpts:
             if keys.isdisjoint(item["chunk_ids"]):
                 continue
-            number = item["citation"]
             if query["counter"]:
                 if not COUNTER.search(item["content"]):
                     continue
-            elif words:
-                if number not in terms:
-                    terms[number] = units(item["content"] + " " + " ".join(item["path"]))
-                if len(words & terms[number]) * 2 < len(words):
-                    continue
-            cites.append(number)
+            elif not requirement.covered(text, terms, query["plan"].matches(text)):
+                continue
+            cites.append(item["citation"])
         status = "covered" if cites else "missing"
         if query["skipped"]:
             status = "skipped"
-        elif query["counter"]:
+        elif query["counter"] and (cites or not keys):
+            # A known exception dropped by the budget is still unresolved.
             status = "counterevidence" if cites else "none_found"
         result.append(
             {

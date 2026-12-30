@@ -11,7 +11,7 @@ from .budgets import StopQuery
 from .chunking import pieces
 from .config import Problem
 from .inference import fingerprint
-from .queries import contains, normalize, normalized_identifiers, normalized_units, units
+from .queries import normalize, normalized_identifiers, normalized_units, units
 from .recall import elapsed
 
 
@@ -25,7 +25,15 @@ class FusionFeatures(NamedTuple):
 
 def fuse(plan, channels, rows, k):
     # Expansions share one vote so a long alias list cannot drown out the query.
-    weights = {"vector": 1.0, "bm25": 1.0, "document": 1.3, "heading": 1.2, "phrase": 1.6, "pairs": 0.7}
+    weights = {
+        "vector": 1.0,
+        "bm25": 1.0,
+        "document": 1.3,
+        "heading": 1.2,
+        "phrase": 1.6,
+        "pairs": 0.7,
+        "joint": 2.6,
+    }
     if plan.intent == "navigate":
         weights.update(document=2.6, heading=2.0)
     elif plan.intent in ("fact", "troubleshoot"):
@@ -34,21 +42,22 @@ def fuse(plan, channels, rows, k):
         weights["vector"] = 1.4
     expansion = 0.9 / max(1, len(plan.variants))
     votes = [(weights.get(name, expansion), ids) for name, ids in channels.items()]
-    # The planner produces at most four parts. Compute alias membership once
-    # per query, then keep covered parts in a bit mask through both rank passes.
-    parts = [
-        (part, {g[0] for g in plan.aliases if any(contains(part, name) for name in g)})
-        for part in plan.parts
-    ]
+    # Use the same entity and detail requirements as the evidence check.
+    # At most four parts fit in a bit mask through both ranking passes.
+    parts = [plan.requirement(part) for part in plan.parts]
     short = len(plan.phrases) == 1 and len(plan.phrases[0]) <= 8
     semantic = set(channels.get("vector", ())) if short else set()
     features = {}
+    stems = {}
     for key, row in rows.items():
+        path = row["relative_path"]
+        if path not in stems:
+            stems[path] = Path(path).stem
         text = normalize(
             " ".join(
                 (
                     row["doc_title"],
-                    Path(row["relative_path"]).stem,
+                    stems[path],
                     row["title"],
                     row["book_title"] or "",
                     row["text"],
@@ -61,9 +70,7 @@ def fuse(plan, channels, rows, k):
         covered = normalized_units(text, plan.concepts)
         row["coverage"] = len(covered) / max(1, len(plan.concepts))
         row["facets"] = sum(
-            1 << i
-            for i, (part, aliases) in enumerate(parts)
-            if not aliases.isdisjoint(matches) or contains(text, part, found)
+            1 << i for i, part in enumerate(parts) if part.covered(text, covered, matches)
         )
         row["full_phrase"] = any(p in text for p in plan.phrases)
         features[key] = FusionFeatures(
@@ -129,38 +136,36 @@ def shortlist(ranked, rows, limit, per_doc):
     return chosen + overflow[: limit - len(chosen)]
 
 
-def score_pairs(service, model, query, batch, rows, timings, scope):
+def score_pairs(service, model, query, batch, rows, timings, scope, results):
+    """Publish a candidate score only when all its parts have succeeded."""
     cache = service.models.inference.scores
     query_id = fingerprint(query)
     limit = model.profile["max_input_tokens"]
-    cache_keys = {k: (model, scope.key, query_id, fingerprint(rows[k]["text"]), limit) for k in batch}
-    results = {}
-    pending = []
-    unique = {}
+    duplicates = defaultdict(list)
     for key in batch:
-        if unique.setdefault(cache_keys[key], key) != key:
+        token = (model, scope.model_key, query_id, fingerprint(rows[key]["text"]), limit)
+        duplicates[token].append(key)
+    pending = []
+    cache_keys = {}
+    for token, keys in duplicates.items():
+        score = cache.get(token)
+        if score is not None:
+            results.update(dict.fromkeys(keys, score))
             continue
-        score = cache.get(cache_keys[key])
-        if score is None:
-            pending.append(key)
-        else:
-            results[key] = score
-
-    def scored():
-        return {
-            k: results[unique[token]] for k, token in cache_keys.items() if unique[token] in results
-        }
-
+        pending.append(keys[0])
+        cache_keys[keys[0]] = token
     if not pending:
-        return scored()
+        return
     start = time.monotonic()
     prefix = query + "\n"
     cfg = service.settings.cfg
     folders = {rows[k]["id"] for k in pending}
 
     def check():
+        if scope.call:
+            scope.call.check()
         if service.models.use("reranker") is not model:
-            raise Problem("重排模型已切换。")
+            raise Problem("重排模型已切换。", 409)
         if service.settings.cfg is not cfg and not folders.issubset(scope.visible_ids(service.db)):
             raise Problem("搜索期间文档或可见范围已改变，请重试。", 409)
 
@@ -169,7 +174,7 @@ def score_pairs(service, model, query, batch, rows, timings, scope):
         return model.count(text)
 
     if len(prefix) > limit * 16:
-        return scored()
+        return
     lengths = {}
     for pos in range(0, len(pending), 32):
         keys = [k for k in pending[pos : pos + 32] if len(rows[k]["text"]) + len(prefix) <= limit * 16]
@@ -204,18 +209,25 @@ def score_pairs(service, model, query, batch, rows, timings, scope):
     inputs = [(key, part) for key, group in groups.items() for part in group]
     start = time.monotonic()
     size = cfg.reranker.max_candidates
-    for pos in range(0, len(inputs), size):
-        check()
-        request = inputs[pos : pos + size]
-        if scope.call:
-            scope.call.model_request()
-        scores = model.rank(query, [part for _, part in request])
-        for i, (key, _) in enumerate(request):
-            results[key] = max(results.get(key, -float("inf")), scores[i])
-    timings["rerank"] = elapsed(start)
-    for key in groups:
-        cache.put(cache_keys[key], results[key])
-    return scored()
+    best = -float("inf")
+    try:
+        for pos in range(0, len(inputs), size):
+            check()
+            request = inputs[pos : pos + size]
+            if scope.call:
+                scope.call.model_request()
+            scores = model.rank(query, [part for _, part in request])
+            for i, (key, _) in enumerate(request):
+                best = max(best, scores[i])
+                # Parts are contiguous but may span multiple model requests.
+                following = pos + i + 1
+                if following == len(inputs) or inputs[following][0] != key:
+                    token = cache_keys[key]
+                    cache.put(token, best)
+                    results.update(dict.fromkeys(duplicates[token], best))
+                    best = -float("inf")
+    finally:
+        timings["rerank"] = elapsed(start)
 
 
 def rerank(service, plan, ranked, rows, top_k, timings, scope):
@@ -223,33 +235,41 @@ def rerank(service, plan, ranked, rows, top_k, timings, scope):
     model = models.use("reranker")
     if not model or not ranked:
         return {}, None
+    unavailable = "重排暂不可用，已保留融合排序。"
+    if models.circuit["until"] > time.time():
+        return {}, unavailable
+    limit = service.settings.cfg.reranker.max_candidates
+    if scope.call and scope.call.level:
+        limit = min(limit, max(top_k, 4))
+    if plan.intent == "fact" and rows[ranked[0]]["matches"]:
+        limit = min(limit, max(8, top_k))
     result = {}
-    if models.circuit["until"] <= time.time():
-        limit = service.settings.cfg.reranker.max_candidates
-        if scope.call and scope.call.level:
-            limit = min(limit, max(top_k, 4))
-        if plan.intent == "fact" and rows[ranked[0]]["matches"]:
-            limit = min(limit, max(8, top_k))
-        try:
-            result = score_pairs(service, model, plan.query, ranked[:limit], rows, timings, scope)
-            if result:
-                models.circuit = {"failures": 0, "until": 0.0}
-        except StopQuery:
+    warning = None
+    try:
+        score_pairs(service, model, plan.query, ranked[:limit], rows, timings, scope, result)
+    except StopQuery:
+        raise
+    except (Problem, OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError) as exc:
+        if isinstance(exc, Problem) and exc.status == 409:
             raise
-        except (Problem, OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError):
-            if scope.call:
-                scope.call.model_failed = True
-            if models.use("reranker") is model:
-                models.rerank_failed()
+        models.inference.record(rerank_failures=1)
+        if scope.call:
+            scope.call.model_failed = True
+        if models.use("reranker") is model:
+            models.rerank_failed()
+        warning = "部分重排请求失败，未完整评分的候选已保留融合排序。"
+    else:
+        if result:
+            models.circuit = {"failures": 0, "until": 0.0}
     if not result:
-        return {}, "重排暂不可用，已保留融合排序。"
+        return {}, unavailable
     # Only scored slots trade places. Fusion and cross-encoder scores have
     # unrelated scales, and a different version must not outrank an exact hit.
-    ordered = iter(sorted(result, key=result.get, reverse=True))
+    # Ties follow fusion order even when cache hits completed first.
+    ordered = iter(sorted((k for k in ranked if k in result), key=result.get, reverse=True))
     ranked[:] = [next(ordered) if k in result else k for k in ranked]
     ranked.sort(key=lambda k: len(rows[k]["matches"]), reverse=True)
-    warning = None
-    if len(result) < min(limit, len(ranked)):
+    if not warning and len(result) < min(limit, len(ranked)):
         warning = "部分候选超过重排上限，已保留其融合排序。"
     return result, warning
 

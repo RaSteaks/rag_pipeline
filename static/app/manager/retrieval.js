@@ -5,7 +5,8 @@ const stages = {
   total: "总耗时", plan: "理解问题", recall: "召回与读取", lexical: "关键词与标题", embedding: "查询向量",
   vector: "向量检索", fusion: "融合", rerank_tokenize: "重排分词", rerank: "模型重排",
   vector_cache: "向量候选缓存", lexical_cache: "关键词候选缓存",
-  selection: "结果选择", context: "上下文构建",
+  selection: "结果选择", research: "子问题与反例补查", context: "上下文构建",
+  packing: "证据编排与裁减", verification: "覆盖与事实核验",
 };
 const duration = (v) => v == null ? "—" : `${num(v)} ms`;
 const cache = (c) => `${num(c.hits)} 次命中 / ${num(c.hits + c.misses)} 次查询`;
@@ -33,6 +34,19 @@ function metrics(stats) {
         ...Object.entries(stats.workers).map(([role, worker]) => [workers[role] || role,
           `${worker.active} / ${worker.limit} 运行中，${worker.waiting} 等待${worker.rss_bytes ? "，" + bytes(worker.rss_bytes) : ""}`]),
       ]))),
+    h("div", { class: "columns two" },
+      panel("证据覆盖", facts([
+        ["材料充分", num(totals.context_sufficient ?? 0)],
+        ["部分覆盖", num(totals.context_partial ?? 0)],
+        ["材料不足", num(totals.context_insufficient ?? 0)],
+        ["因预算裁减", num(totals.context_truncated ?? 0)],
+      ]), h("p", { class: "hint" }, "按返回的证据包统计。预算裁减可与以上三类重叠。")),
+      panel("召回与回退", facts([
+        ["追加召回轮次", num(totals.refill_passes ?? 0)],
+        ["扩展向量生成失败", num(totals.expansion_failures ?? 0)],
+        ["回退到关键词", num(totals.vector_fallbacks ?? 0)],
+        ["重排请求失败", num(totals.rerank_failures ?? 0)],
+      ]), h("p", { class: "hint" }, "包含子问题与反例补查。未启用向量模型时不计为回退。"))),
     stats.window > 0 && panel(`最近 ${num(stats.window)} 次检索`,
       h("p", { class: "hint" }, "P95 表示 95% 的请求在这个时间内完成。各阶段只统计实际执行的请求，并行阶段的时间会重叠。"),
       table(["阶段", "P50", "P95", "P99"], Object.entries(stages).flatMap(([key, label]) => {

@@ -5,6 +5,7 @@ import re
 import time
 from datetime import date
 from itertools import islice
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -13,7 +14,7 @@ from . import entities, facts, native, provenance
 from .catalog import encode, uid
 from .config import Problem
 from .contracts import LibraryID, MemoryKind
-from .queries import normalize
+from .queries import identifiers, normalize
 
 
 class Profile(BaseModel, extra="forbid"):
@@ -91,6 +92,44 @@ def profiles(db, ids, day=None, *, allow_missing=False):
     if not allow_missing and len(result) != len(set(ids)):
         raise Problem("读取期间来源已改变，请重试。", 409)
     return result
+
+
+CURRENT = {"approved", "unverified"}
+
+
+class Sources:
+    """Share source decisions only within one context request and publication."""
+
+    def __init__(self, db, body):
+        self.db = db
+        self.day = body.as_of or date.today().isoformat()
+        self.audit = body.context_mode == "audit"
+        self.generation = db.search_generation
+        self.loaded = {}
+
+    def load(self, rows):
+        if self.generation != self.db.search_generation:
+            self.generation = self.db.search_generation
+            self.loaded.clear()
+        missing = {row["doc_id"] for row in rows} - self.loaded.keys()
+        if missing:
+            self.loaded.update(profiles(self.db, missing, self.day))
+        return self.loaded
+
+    def partition(self, rows):
+        # Document search and audit still expose retained material. For a
+        # normal answer, reserve the shortlist for current sources first.
+        states = self.load(rows.values())
+        current, historical = {}, {}
+        for key, row in rows.items():
+            state = states[row["doc_id"]]
+            if state["source_type"] == "memory" and state["effective"] != "approved":
+                continue
+            if state["effective"] in CURRENT:
+                current[key] = row
+            else:
+                historical[key] = row
+        return current, historical
 
 
 def save_profile(db, key, profile, revision, expected):
@@ -325,28 +364,61 @@ def applicability(actual, target, configured, effective):
     return "unverified" if missing else "applicable"
 
 
-def collect(row, profile, target):
+def model_names(names):
+    # Version numbers and codecs may be the value being specified for a
+    # device. They should not override the model inherited from its heading.
+    return {
+        name
+        for name in names
+        if re.search("[a-z]", name)
+        and re.search("[0-9]", name)
+        and not re.fullmatch(r"v?\d+(?:\.\d+)+", name)
+        and not any(pattern.fullmatch(name) for pattern in facts.VALUES.values())
+    }
+
+
+def collect(row, profile, target, plan):
     # An unaltered candidate can later be cited. Only reuse text extraction on
     # this request's row, never the authority, effective dates or caller scope.
     if "extracted_facts" not in row:
-        row["extracted_facts"] = facts.extract(row["body"])
+        row["extracted_facts"] = list(islice(facts.witnesses(row["body"]), facts.MAX_FACTS))
     claims = row["extracted_facts"]
     if not claims:
         return []
     # Resolve the same project and subject for both the check and the returned
     # evidence. Sentence labels take precedence over headings and the profile.
     context = row["doc_title"] + " / " + " / ".join(json.loads(row["path"]))
+    # The same rule must apply during candidate comparison and after packing.
+    # A previous turn, another sentence, or an adjacent chunk may name a
+    # different device even though both contain the requested property.
+    if plan.literals:
+        heading = context + " / " + Path(row["relative_path"]).stem + " / " + (row["book_title"] or "")
+        labels = identifiers(heading)
+        models = model_names(plan.literals)
     configured = (canonical_project(profile["project_id"]), canonical_subject(profile["subject"]))
     project = facts.project(context) or configured[0]
     subject = facts.subject(context) or configured[1]
     entries = []
-    for fact in claims:
+    for fact, clause in claims:
         actual = (fact["project"] or project, fact["subject"] or subject)
+        scope = applicability(actual, target, configured, profile["effective"])
+        if plan.literals:
+            sentence = identifiers(fact["quote"])
+            # A model stated beside the value outranks the row label, which
+            # in turn outranks a heading. Ambiguous model lists need review.
+            if not plan.literals <= labels | sentence:
+                scope = "out_of_scope"
+            elif models:
+                actual_models = (
+                    model_names(identifiers(clause)) or model_names(sentence) or model_names(labels)
+                )
+                if actual_models != models:
+                    scope = "out_of_scope"
         entries.append(
             fact
             | {
                 "chunk_id": row["chunk_id"],
-                "scope": applicability(actual, target, configured, profile["effective"]),
+                "scope": scope,
                 "project": actual[0],
                 "subject": actual[1],
                 # Approval to remember something does not make it a binding specification.
@@ -422,7 +494,7 @@ def prioritize(claims, requested, previous):
     return decisions, list(dict.fromkeys(first + ranked)), conflicts
 
 
-def verify(body, groups, evidence, source_map, requested, comparisons, limited):
+def verify(body, groups, evidence, source_map, requested, comparisons, limited, plan):
     target = scope_of(body)
     entries = []
     for group, item in zip(groups, evidence, strict=True):
@@ -432,7 +504,9 @@ def verify(body, groups, evidence, source_map, requested, comparisons, limited):
         for row in group:
             if row.get("clipped") or row.get("condensed"):
                 continue
-            entries.extend(f | {"citation": item["citation"]} for f in collect(row, profile, target))
+            entries.extend(
+                f | {"citation": item["citation"]} for f in collect(row, profile, target, plan)
+            )
     expected = {}
     if requested and re.search(r"是否|是不是|吗|对吗|\bis\b", body.query, re.IGNORECASE):
         for fact in facts.extract(body.query):

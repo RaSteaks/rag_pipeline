@@ -33,6 +33,35 @@ def test_query_prefix_and_embedding_validation(settings, monkeypatch):
     assert payloads[1]["input"][0].endswith("Query: raw")
 
 
+def test_model_rows_are_reordered_only_after_validating_batch_ownership(settings, monkeypatch):
+    client = Client(settings, external("embedding", "http://localhost:1234", "fixture"))
+    responses = iter(
+        [
+            {"data": [{"index": 1, "embedding": [0, 1]}, {"index": 0, "embedding": [1, 0]}]},
+            {"data": [{"index": False, "embedding": [1, 0]}]},
+            {"data": [{"index": 0, "embedding": [True, 0]}]},
+            {"data": [{"index": 0, "embedding": None}]},
+            {"tokens": "invalid"},
+            {"results": [{"index": 0, "relevance_score": 0.2}, {"index": 0, "relevance_score": 0.8}]},
+            {"results": [{"index": 0, "relevance_score": float("nan")}]},
+        ]
+    )
+    monkeypatch.setattr(client, "post", lambda *_: next(responses))
+    try:
+        assert client.embed(["a", "b"]) == [[1, 0], [0, 1]]
+        for _ in range(3):
+            with pytest.raises(Problem) as error:
+                client.embed(["a"])
+            assert error.value.status == 503
+        with pytest.raises(Problem, match="分词"):
+            client.count("a")
+        for _ in range(2):
+            with pytest.raises(Problem, match="重排"):
+                client.rank("question", ["a"])
+    finally:
+        client.close()
+
+
 def test_server_paths(settings, tmp_path, monkeypatch):
     install = tmp_path / "工具 llama.cpp"
     server = install / "build" / "bin" / "Release" / "llama-server.exe"

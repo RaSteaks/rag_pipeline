@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .access import FULL_READER
 from .book_views import reference
-from .queries import COMMON, Plan, plan_query, terms
+from .queries import COMMON, IDENTIFIER, Plan, normalize, plan_query, term_pattern, terms
 from .ranking import fuse, rerank, select, shortlist
 from .recall import SearchScope, candidates, check_publication, elapsed, recall
 
@@ -20,16 +20,16 @@ MARKUP = re.compile(
 )
 
 
-def highlighter(query):
+def highlighter(query, aliases=()):
     """Match what a reader would call a hit: whole words and at least two Han characters."""
-    words = [re.escape(query.strip())]
-    for word in terms(query):
-        if len(word) > 1 and word not in COMMON:
-            words.append(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])")
+    text = normalize(query).strip()
+    # A version component like "265" is not a stand-alone hit for H.265.
+    names = [query.strip(), *IDENTIFIER.findall(text), *(n for group in aliases for n in group)]
+    names.extend(w for w in terms(IDENTIFIER.sub(" ", text)) if len(w) > 1 and w not in COMMON)
     for run in re.findall(r"[\u3400-\u9fff]{2,}", query):
-        words.extend(run[i : i + 2] for i in range(len(run) - 1) if run[i : i + 2] not in COMMON)
-    words = [w for w in words if w] or ["(?!)"]
-    return re.compile("|".join(sorted(dict.fromkeys(words), key=len, reverse=True)), re.IGNORECASE)
+        names.extend(run[i : i + 2] for i in range(len(run) - 1) if run[i : i + 2] not in COMMON)
+    words = [term_pattern(name) for name in sorted(dict.fromkeys(names), key=len, reverse=True) if name]
+    return re.compile("|".join(words) or "(?!)", re.IGNORECASE)
 
 
 def snippet(body, query: str | re.Pattern[str]):
@@ -119,15 +119,30 @@ def retrieve(service, query, top_k, scope: SearchScope):
     timings = {"plan": elapsed(start)}
     start = time.monotonic()
     limit = top_k
+    previous = None
+    generation = db.search_generation
     for attempt in range(3):
         if scope.call:
             scope.call.check()
-        version, channels, mode = recall(service, plan, limit, scope, timings)
-        rows = candidates(db, version, channels, scope)
+        stages = {}
+        version, channels, mode = recall(service, plan, limit, scope, stages)
+        for name, duration in stages.items():
+            timings[name] = round(timings.get(name, 0) + duration, 3)
+        if previous and (
+            generation != db.search_generation
+            or (scope.visible is not None and scope.visible_ids(db) != scope.visible)
+        ):
+            previous = None
+        generation = db.search_generation
+        rows = candidates(db, version, channels, scope, previous=previous)
+        previous = rows
+        historical = {}
+        if scope.sources and not scope.sources.audit:
+            rows, historical = scope.sources.partition(rows)
         available = Counter(r["doc_id"] for r in rows.values())
         capacity = sum(min(n, opts.max_chunks_per_doc) for n in available.values())
-        # A long manual can occupy every slot in both channels. Refill only
-        # saturated pools and reuse the cached query vector on subsequent passes.
+        # A long manual can fill every channel. Widen the pool only when
+        # at least one channel saturated and another document could help.
         if capacity >= top_k or attempt == 2:
             break
         saturated = [
@@ -143,9 +158,21 @@ def retrieve(service, query, top_k, scope: SearchScope):
         ]
         if not saturated or max(saturated) >= 1000:
             break
+        if (
+            available
+            and capacity == len(available) * opts.max_chunks_per_doc
+            and not scope.more_documents(db, len(available))
+        ):
+            break
         limit = min(1000, max(saturated) * 4)
+    if attempt:
+        service.models.inference.record(refill_passes=attempt)
     timings["recall"] = elapsed(start)
     start = time.monotonic()
+    # Only fall back to a superseded or unavailable source after refill.
+    # It can be inspected but cannot establish that the answer is current.
+    if not rows:
+        rows = historical
     ranked, scores = fuse(plan, channels, rows, opts.rrf_k)
     ranked = shortlist(ranked, rows, max(opts.rrf_top_k, top_k), opts.max_chunks_per_doc)
     timings["fusion"] = elapsed(start)
@@ -157,9 +184,11 @@ def retrieve(service, query, top_k, scope: SearchScope):
         if service.models.use("reranker"):
             check_publication(db, version, scope, ranked)
         rerank_scores, warning = rerank(service, plan, ranked, rows, top_k, timings, scope)
-    notice = "向量模型尚未就绪，已使用关键词检索。" if mode == "keyword" and level < 3 else None
+    notice = "向量检索暂不可用，已使用关键词检索。" if mode == "keyword" and level < 3 else None
     if scope.strategy in ("skip", "live", "keyword", "graph", "global"):
         notice = None
+    if "vector" in channels and any(f"semantic_{i}" not in channels for i in range(len(plan.variants))):
+        notice = "部分扩展查询未生成向量，已保留原问题和可用的检索结果。"
     if level:
         reasons = ("", "已减少查询扩展和重排候选。", "已暂停扩展与重排序。", "已切换为关键词检索。")
         notice = (notice or "") + "当前负载较高，" + reasons[level]
@@ -186,10 +215,10 @@ def retrieve(service, query, top_k, scope: SearchScope):
     return Hits(plan, version, hits, mode, bool(rerank_scores), notice, timings, channels)
 
 
-def finish(service, hits, started, record, *, gap=None):
+def finish(service, hits, started, record, *, gap=None, status=None, truncated=False):
     duration = elapsed(started)
     hits.timings["total"] = duration
-    service.models.inference.observe(hits.timings, hits.mode, hits.reranked)
+    service.models.inference.observe(hits.timings, hits.mode, hits.reranked, status, truncated)
     if record:
         with service.db.transaction() as conn:
             row = conn.execute(
@@ -229,7 +258,7 @@ def search(
     pattern = None
     for r in hits.rows:
         if pattern is None:
-            pattern = highlighter(query)
+            pattern = highlighter(query, hits.plan.aliases)
         plain, spans = snippet(r["body"], pattern)
         item = {
             k: r[k]

@@ -200,7 +200,7 @@ class Inference:
         with self.lock:
             self.counts.update(counts)
 
-    def observe(self, timings, mode, reranked):
+    def observe(self, timings, mode, reranked, status=None, truncated=False):
         with self.lock:
             second = int(time.monotonic())
             self.seconds[second] += 1
@@ -208,6 +208,10 @@ class Inference:
                 self.seconds.pop(next(iter(self.seconds)))
             self.samples.append(timings.copy())
             self.counts.update(searches=1, keyword=int(mode == "keyword"), reranked=int(reranked))
+            if status:
+                # Only bounded server-side categories, never user queries or excerpts.
+                self.counts[f"context_{status}"] += 1
+                self.counts["context_truncated"] += int(truncated)
 
     def stats(self, clients):
         with self.lock:

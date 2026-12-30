@@ -11,6 +11,12 @@ IDENTIFIER = re.compile(
     r"(?<![a-z0-9_.])(?:[a-z0-9]+(?:(?:[._-]|->)[a-z0-9]+)+|[a-z]+[0-9][a-z0-9]*)"
     r"(?![a-z0-9_]|[.-][a-z0-9])"
 )
+# Keep decimal measurements searchable, but do not require the very value
+# being checked as a release identifier on every candidate source.
+MEASUREMENT = re.compile(
+    r"(?<![a-z0-9_.])\d+\.\d+\s*(?:fps|k?hz|[gmk]?bps|[gmk]bit/s|bits?|帧/秒|帧每秒|千?赫兹?)"
+    r"(?![a-z0-9_])"
+)
 HAN = re.compile(r"[\u3400-\u9fff]+")
 WORDS = re.compile(r"[\u3400-\u9fff]|[^\W_\u3400-\u9fff]+")
 COMMON = """
@@ -34,7 +40,9 @@ DEFAULT_ALIASES = {
 COMPARE = re.compile(
     r"对比|比较|区别|差异|有何不同|\b(?:versus|vs|compare|difference)\b", re.IGNORECASE
 )
-SEPARATOR = re.compile(r"\s*(?:\b(?:versus|vs\.?|and|with)\b|以及|与|和|、|跟|相比)\s*", re.IGNORECASE)
+SEPARATOR = re.compile(
+    r"\s*(?:\b(?:versus|and|with)\b|\bvs\b\.?|以及|与|(?<!饱)和|、|跟|相比)\s*", re.IGNORECASE
+)
 CLAUSES = re.compile(
     r"[？?；;]|[，,]\s*(?:并且|同时|还要|再|然后|以及|还)|并且|同时|以及|\band then\b", re.IGNORECASE
 )
@@ -84,14 +92,38 @@ def clean(text):
     return " ".join(FILLER.sub(" ", normalize(text)).strip(" ?？,，。!！").split())
 
 
+def term_pattern(name):
+    """Preserve identifier boundaries for alias substitutions and source spans."""
+    literal = re.escape(name)
+    if HAN.search(name):
+        return literal
+    if IDENTIFIER.fullmatch(name.casefold()):
+        return rf"(?<![a-z0-9_.]){literal}(?![a-z0-9_]|[.-][a-z0-9])"
+    return rf"(?<![a-z0-9_]){literal}(?![a-z0-9_])"
+
+
 def contains(text, name, found=None):
-    if not name:
+    if not name or name not in text:
         return False
     if HAN.search(name):
-        return name in text
+        return True
     if IDENTIFIER.fullmatch(name):
         return name in (found if found is not None else normalized_identifiers(text))
     return bool(re.search(r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])", text))
+
+
+@dataclass(frozen=True)
+class Requirement:
+    """A query or subquestion needs its named entities and supporting details together."""
+
+    text: str
+    names: frozenset[str]
+    details: frozenset[str]
+
+    def covered(self, text, terms, matches):
+        if not self.names and not self.details:
+            return bool(self.text and self.text in text)
+        return self.names <= matches and len(self.details & terms) * 2 >= len(self.details)
 
 
 @dataclass(frozen=True)
@@ -117,12 +149,29 @@ class Plan:
                 result.add(group[0])
         return result
 
+    def requirement(self, part=None):
+        text = clean(self.query) if part is None else part
+        names = (
+            self.literals | {group[0] for group in self.aliases}
+            if part is None
+            else frozenset(self.matches(part))
+        )
+        # Strip longer identifiers first. Alias spellings are alternatives,
+        # so matching HEVC must not additionally require the tokens H and 265.
+        variants = self.literals | {name for group in self.aliases for name in group}
+        details = text
+        for name in sorted(variants, key=lambda value: (-len(value), value)):
+            if name in details:
+                details = re.sub(term_pattern(name), " ", details)
+        details = re.sub("版本|型号|手册|文档|分别|查询|请问", " ", details)
+        return Requirement(text, names, frozenset(normalized_units(details)))
+
 
 def plan_query(query, options):
     # The legacy endpoint accepts much longer inputs. Bound optional expansions
     # independently of the original query, which still reaches both retrievers.
     text = normalize(query[:1024]).strip()
-    found = normalized_identifiers(text)
+    found = normalized_identifiers(MEASUREMENT.sub(" ", text))
     if COMPARE.search(text):
         intent = "compare"
         subject = re.sub(r"^(?:what is the )?(?:the )?difference between\s+", "", text)
@@ -158,7 +207,10 @@ def plan_query(query, options):
             continue
         groups.append(group)
         literals.difference_update(group)
-        variants.extend(text.replace(matched, name) for name in group if name != matched)
+        pattern = re.compile(term_pattern(matched))
+        for name in group:
+            if name != matched:
+                variants.append(pattern.sub(lambda _, replacement=name: replacement, text))
         if len(groups) == 6:
             break
     phrases = []

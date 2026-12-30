@@ -213,6 +213,28 @@ def test_per_task_budget_is_scoped_to_token_and_model_calls(admin, books, settin
     )
 
 
+def test_expansion_batches_consume_task_budget_and_never_swallow_quota_errors(admin, books, settings):
+    (books / "guide.txt").write_text("HEVC and AVC")
+    admin.post("/sync").raise_for_status()
+    settings.save(
+        embedding={"batch_size": 1}, scheduling={"task_model_calls": 3, "auto_degrade": False}
+    )
+    service = admin.app.state.service
+    service.models.clients["candidate"] = Model()
+    service.index.build(Progress(service.db), 100)
+    actor = issue(admin)
+    headers = actor | {"X-RAG-Task-ID": "complete"}
+    result = admin.post(SEARCH, headers=headers, json={"query": "H.265"}).json()
+    assert result["mode"] == "hybrid"
+    assert result["task"]["model_calls"] == 3 and result["task"]["reason"] == "task_model_limit"
+
+    settings.save(scheduling={"task_model_calls": 2, "auto_degrade": False})
+    headers = actor | {"X-RAG-Task-ID": "short"}
+    error = admin.post(SEARCH, headers=headers, json={"query": "H.264"})
+    assert error.status_code == 429 and error.json()["error"]["code"] == "task_model_limit"
+    assert service.models.inference.counts["expansion_failures"] == 0
+
+
 def test_stops_repetition_and_no_progress(admin, settings):
     actor = issue(admin)
     headers = actor | {"X-RAG-Task-ID": "empty"}

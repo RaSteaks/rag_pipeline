@@ -56,6 +56,103 @@ def test_fact_scope_and_conflict(admin, books, documents, status):
         assert len(packet["checks"][0]["citations"]) == 2
 
 
+def test_carried_facts_cannot_supply_another_models_value(admin, books):
+    docs = ingest(
+        admin,
+        books,
+        {"guide.txt": "AX3000 安装说明。", "other.txt": "AX6000 音频采样率 96 kHz。"},
+    )
+    for doc in docs.values():
+        approve(admin, doc)
+    previous = admin.post(CTX, json={"query": "AX6000"}).json()["evidence"][0]["chunk_ids"]
+    body = {"query": "AX3000 音频采样率", "purpose": "configure", "previous_chunk_ids": previous}
+    packet = admin.post(CTX, json=body).json()
+    assert "AX6000" in packet["context"] and "AX3000" in packet["context"]
+    assert not packet["answerable"] and not packet["decision"]["can_prefill"]
+    assert packet["checks"][0]["value"] is None
+    assert not packet["checks"][0]["citations"]
+
+    docs = ingest(admin, books, {"spec.md": "# AX3000\n\n音频采样率 48 kHz。"})
+    approve(admin, docs["spec"])
+    packet = admin.post(CTX, json=body).json()
+    assert packet["decision"]["can_prefill"] and packet["checks"][0]["value"] == 48000
+    cited = [packet["evidence"][n - 1]["doc_title"] for n in packet["checks"][0]["citations"]]
+    assert cited == ["spec"]
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("guide", "AX3000 使用说明。AX6000 音频采样率 96 kHz。"),
+        ("guide", "AX3000 适用于旅行，AX6000 音频采样率 96 kHz。"),
+        ("AX3000", "AX6000 音频采样率 96 kHz。"),
+    ],
+)
+def test_fact_on_wrong_model_in_same_chunk_is_not_a_witness(admin, books, name, text):
+    docs = ingest(admin, books, {name + ".txt": text})
+    approve(admin, docs[name])
+    packet = admin.post(CTX, json={"query": "AX3000 音频采样率", "purpose": "configure"}).json()
+    assert packet["checks"][0]["value"] is None
+    assert not packet["decision"]["can_prefill"]
+
+
+def test_model_in_table_row_binds_only_its_own_value(admin, books):
+    text = "| 型号 | 音频采样率 |\n| --- | --- |\n| AX3000 | 48 kHz |\n| AX6000 | 96 kHz |"
+    docs = ingest(admin, books, {"guide.md": text})
+    approve(admin, docs["guide"])
+    for model, expected in [("AX3000", 48000), ("AX6000", 96000)]:
+        packet = admin.post(CTX, json={"query": f"{model} 音频采样率", "purpose": "configure"}).json()
+        assert packet["decision"]["can_prefill"] and packet["checks"][0]["value"] == expected
+
+
+def test_codec_substrings_are_not_a_delivery_specification(admin, books):
+    docs = ingest(admin, books, {"guide.txt": "AX3000 视频编码使用 libavcodec，调用 AVCodecParser。"})
+    approve(admin, docs["guide"])
+    data = admin.post(CTX, json={"query": "AX3000 视频编码", "purpose": "configure"}).json()
+    assert not data["decision"]["can_prefill"] and data["checks"][0]["value"] is None
+
+
+def test_current_source_survives_top_one_and_as_of_does_not_leak_across_queries(admin, books):
+    docs = ingest(
+        admin,
+        books,
+        {
+            "old.txt": "AX3000 reset",
+            "current.txt": "AX3000 reset by holding the button for five seconds.",
+        },
+    )
+    approve(admin, docs["old"], effective_until="2025-05-01")
+    approve(admin, docs["current"], effective_from="2025-05-02")
+    query = {"query": "AX3000 reset", "top_k": 1}
+    for day, name in [("2025-05-02", "current"), ("2025-05-01", "old"), ("2025-05-03", "current")]:
+        packet = admin.post(CTX, json=query | {"as_of": day}).json()
+        assert packet["answerable"] and packet["evidence"][0]["doc_title"] == name
+    audit = admin.post(CTX, json=query | {"as_of": "2025-05-03", "context_mode": "audit"}).json()
+    assert audit["evidence"][0]["source"]["effective"] == "outdated"
+    assert not audit["answerable"]
+    assert admin.post("/api/v1/search", json=query).json()["items"][0]["doc_title"] == "old"
+
+
+def test_decimal_measurement_is_not_a_release_number(admin, books):
+    docs = ingest(admin, books, {"master.txt": "帧率应为 25 fps。"})
+    approve(admin, docs["master"])
+    packet = admin.post(CTX, json={"query": "帧率是 23.976 fps 吗", "purpose": "configure"}).json()
+    assert "25 fps" in packet["context"] and not packet["decision"]["can_prefill"]
+    assert packet["checks"][0]["status"] == "contradicted"
+
+
+def test_units_and_codec_values_do_not_override_a_devices_identity(admin, books):
+    docs = ingest(admin, books, {"spec.txt": "AX3000 使用 10-bit 视频编码 HEVC，帧率 23.976fps。"})
+    approve(admin, docs["spec"])
+    body = {"query": "AX3000 视频编码和帧率", "purpose": "configure"}
+    packet = admin.post(CTX, json=body).json()
+    assert packet["decision"]["can_prefill"]
+    assert {check["property"]: check["value"] for check in packet["checks"]} == {
+        "video_codec": "h.265",
+        "frame_rate": 23.976,
+    }
+
+
 def test_source_revision_and_as_of(admin, books):
     docs = ingest(admin, books, {"old.txt": "采样率 48000 Hz", "new.txt": "采样率 96 kHz"})
     approve(admin, docs["old"])
@@ -292,6 +389,32 @@ def test_context_windows_and_counterevidence(admin, books):
     assert data["status"] == "partial" and not data["answerable"]
 
 
+def test_research_matches_aliases_and_excludes_other_products_exceptions(admin, books):
+    ingest(
+        admin,
+        books,
+        {"video.txt": "AX3000 支持 HEVC。", "other.txt": "AX6000 禁止使用 HEVC。"},
+    )
+    packet = admin.post(CTX, json={"query": "AX3000 H.265", "context_mode": "research"}).json()
+    topic, counter = packet["research"]
+    assert topic["status"] == "covered" and topic["citations"] == [1]
+    assert counter["status"] == "none_found" and "AX6000" not in packet["context"]
+    assert packet["answerable"] and packet["decision"]["next"] == "answer"
+
+
+def test_omitted_counterexample_cannot_be_reported_as_absent(admin, books):
+    ingest(
+        admin,
+        books,
+        {"guide.txt": "AX3000 reset normally.", "except.txt": "AX3000 reset 禁止。" + "details " * 32},
+    )
+    body = {"query": "AX3000 reset", "check_counterexamples": True, "max_tokens": 64}
+    packet = admin.post(CTX, json=body).json()
+    assert "normally" in packet["context"] and packet["budget"]["truncated"]
+    assert packet["research"][-1]["status"] == "missing"
+    assert packet["decision"]["next"] == "review"
+
+
 def test_profile_changes_cascade_without_silently_restoring_old_trust(admin, books):
     docs = ingest(
         admin, books, {"a.txt": "A 项目交付母版要求", "b.txt": "交付经验", "c.txt": "操作手册"}
@@ -422,6 +545,22 @@ def test_snapshot_drift_maintenance_and_scope(admin, books):
     assert admin.post(BASE + "/gaps/resolve", json=gap).json()["resolved"] == 1
 
 
+def test_expired_memory_does_not_displace_active_entry_in_listing(admin, books):
+    docs = ingest(admin, books, {"past.txt": "早期流程。", "live.txt": "当前流程。"})
+    for name, doc in docs.items():
+        approve(
+            admin,
+            doc,
+            source_type="memory",
+            memory_kind="procedure",
+            effective_until="2025-01-01" if name == "past" else None,
+        )
+    admin.app.state.service.db.write("UPDATE documents SET updated_at=0 WHERE title='live'")
+    query = {"query": "列出历史经验", "memory_kind": "procedure", "top_k": 1, "as_of": "2026-01-01"}
+    packet = admin.post(CTX, json=query).json()
+    assert [e["doc_title"] for e in packet["evidence"]] == ["live"]
+
+
 def test_memory_tracking_and_expiration(admin, books):
     from test_uploads import wait_job
 
@@ -495,6 +634,23 @@ def test_precedence_units_and_actual_token_window(admin, books, monkeypatch, tmp
     response = admin.post(CTX, json=body | {"window_tokens": 40, "reserved_tokens": 14}).json()
     assert response["budget"]["tokens_used"] == len(encoder.encode(response["context"]).ids) <= 26
     assert response["budget"]["truncated"] and not response["decision"]["can_prefill"]
+
+
+def test_token_window_drops_surroundings_before_the_hit(admin, books, monkeypatch, tmp_path):
+    ingest(
+        admin,
+        books,
+        {
+            "manual.md": "# A very long chapter title\n\nseveral extra words before the actual hit\n\n- needle test\n\nmore words after the actual hit"
+        },
+    )
+    encoder = word_tokenizer(tmp_path, monkeypatch)
+    body = {"query": "needle", "top_k": 1, "window_tokens": 9}
+    packet = admin.post(CTX, json=body).json()
+    assert packet["answerable"] and "needle test" in packet["context"]
+    assert [s["kind"] for s in packet["evidence"][0]["sources"]] == ["hit"]
+    assert packet["budget"]["truncated"]
+    assert packet["budget"]["tokens_used"] == len(encoder.encode(packet["context"]).ids) <= 9
 
 
 def test_token_window_preserves_new_hits_before_carried_citations(admin, books, monkeypatch, tmp_path):

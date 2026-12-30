@@ -40,6 +40,53 @@ def test_full_terms_and_their_fallbacks(books, service, job):
     assert search(service, "X-T50", 1)["items"][0]["title"] == "版本7.2.50"
 
 
+def test_joint_terms_find_a_long_exact_hit_beyond_both_rank_cutoffs(books, service, job):
+    for i in range(5):
+        (books / f"models{i}.txt").write_text("X-T5")
+        (books / f"procedure{i}.txt").write_text("reset")
+    (books / "target.txt").write_text("X-T5 reset instructions. " + "details " * 80)
+    service.watch.scan(job)
+    service.settings.save(retrieval={"bm25_top_k": 3, "rrf_top_k": 2})
+    found = search(service, "X-T5 reset", 1, debug=True)
+    assert found["items"][0]["doc_title"] == "target"
+    assert "joint" in found["diagnostics"]["ranking"][0]["ranks"]
+    restricted = ContextRequest(query="X-T5 reset", exclude_doc_ids=[found["items"][0]["doc_id"]])
+    assert not build_context(service, restricted)["answerable"]
+
+
+def test_atomic_identifier_beats_punctuation_lookalikes(books, service, job):
+    for i in range(5):
+        (books / f"list{i}.txt").write_text("X T5")
+    (books / "manual.txt").write_text("X-T5 details " + "setup " * 80)
+    service.watch.scan(job)
+    service.settings.save(retrieval={"bm25_top_k": 2})
+    assert search(service, "X-T5", 1)["items"][0]["doc_title"] == "manual"
+
+
+def test_joint_recall_uses_only_enabled_alias_variants(books, service, job):
+    for i in range(5):
+        (books / f"device{i}.txt").write_text("AX3000")
+        (books / f"codec{i}.txt").write_text("HEVC")
+    (books / "target.txt").write_text("AX3000 records HEVC. " + "details " * 50)
+    service.watch.scan(job)
+    request = ContextRequest(query="AX3000 H.265", top_k=1)
+    service.settings.save(retrieval={"bm25_top_k": 3, "rrf_top_k": 2, "max_expansions": 1})
+    assert not build_context(service, request)["answerable"]
+    service.settings.save(retrieval={"bm25_top_k": 3, "rrf_top_k": 2, "max_expansions": 2})
+    result = build_context(service, request)
+    assert result["answerable"] and result["evidence"][0]["doc_title"] == "target"
+
+
+def test_snippets_and_tiny_clips_focus_on_the_actual_alias(books, service, job):
+    (books / "manual.txt").write_text("background " * 36 + "HEVC encoding mode")
+    service.watch.scan(job)
+    item = search(service, "H.265", 1)["items"][0]
+    assert [item["snippet"][slice(*span)] for span in item["highlights"]] == ["HEVC"]
+    packet = build_context(service, ContextRequest(query="H.265", max_tokens=64))
+    assert "HEVC" in packet["context"] and packet["budget"]["used"] <= 64
+    assert packet["status"] == "partial"
+
+
 def test_labels_follow_moves_book_renames_and_restarts(books, settings):
     file = books / "AX3000.txt"
     file.write_text("Hold reset for five seconds.")
@@ -73,6 +120,19 @@ def test_labels_follow_moves_book_renames_and_restarts(books, settings):
         service.close()
 
 
+def test_unpublished_title_does_not_consume_a_candidate_slot(books, service, job):
+    (books / "AX3000.txt").write_text("unavailable")
+    (books / "AX3000 instruction sheet.txt").write_text("reset procedure")
+    service.watch.scan(job)
+    # A discovered title may have no published chunk yet.
+    service.db.write(
+        "DELETE FROM chunks WHERE doc_id=(SELECT doc_id FROM documents WHERE title='AX3000')"
+    )
+    service.settings.save(retrieval={"bm25_top_k": 1})
+    result = search(service, "AX3000", 1)
+    assert [item["snippet"] for item in result["items"]] == ["reset procedure"]
+
+
 def test_refill_beyond_a_saturated_document(books, service, job):
     (books / "dense.md").write_text("\n\n".join(f"# Part {i}\n\nshared " * 2 for i in range(45)))
     for i in range(9):
@@ -83,6 +143,15 @@ def test_refill_beyond_a_saturated_document(books, service, job):
     assert len({h["doc_id"] for h in data["items"]}) >= 9
     assert sum(item["doc_title"] == "dense" for item in data["items"]) <= 2
     assert data["diagnostics"]["candidates"]["bm25"] > 30
+    assert service.models.inference.counts["refill_passes"] == 1
+
+
+def test_no_refill_when_the_only_document_is_already_at_the_cap(books, service, job):
+    (books / "manual.md").write_text("\n\n".join(f"# Part {i}\n\nshared" for i in range(90)))
+    service.watch.scan(job)
+    result = search(service, "shared", 10, debug=True)
+    assert len(result["items"]) == 2
+    assert result["diagnostics"]["candidates"]["bm25"] == 30
 
 
 def test_query_expansion_is_bounded_and_optional(books, service, job):
@@ -113,6 +182,35 @@ def test_reranking_splits_whole_pairs_and_caches_successes(service, job, books):
     other = Model()
     service.models.replace("reranker", other)
     assert search(service, "shared", 3)["reranked"] and len(other.ranked) == 3
+
+
+def test_late_rerank_failure_keeps_only_completed_documents(service, job, books):
+    (books / "short.txt").write_text("shared short")
+    (books / "long.txt").write_text("shared long " + "word " * 52 + "end")
+    service.watch.scan(job)
+    service.settings.save(reranker={"max_candidates": 2})
+    requests = []
+
+    class Flaky(Model):
+        def rank(self, query, texts):
+            requests.append(texts)
+            if len(requests) == 2:
+                raise Problem("incomplete request", 503)
+            return super().rank(query, texts)
+
+    model = Flaky()
+    model.profile["max_input_tokens"] = 64
+    service.models.clients["reranker"] = model
+    data = search(service, "shared", 2, legacy=True)
+    assert data["reranked"] and "部分" in data["notice"]
+    assert [row["doc_title"] for row in data["items"] if "rerank_score" in row] == ["short"]
+    assert service.models.circuit["failures"] == 1
+    assert service.models.inference.counts["rerank_failures"] == 1
+    retry = search(service, "shared", 2, legacy=True)
+    assert all("rerank_score" in row for row in retry["items"])
+    retried = "".join(part for batch in requests[2:] for part in batch)
+    assert "short" not in retried and "shared long" in retried and "end" in retried
+    assert service.models.circuit["failures"] == 0
 
 
 def test_batch_tokenizer_checks_shape_and_falls_back(settings, monkeypatch):
@@ -252,6 +350,57 @@ def test_incremental_reuse_rebases_ids_and_restores_missing_vectors(books, servi
     assert service.models.inference.counts["sections_reused"] == 2
 
 
+def test_repeated_chunks_share_inference_but_keep_independent_publications(books, service, job):
+    (books / "manual.md").write_text("\n\n".join(["# Same\n\nrepeated paragraph"] * 12))
+    service.watch.scan(job)
+    calls = []
+    model = Model()
+    embed = model.embed
+
+    def record(texts, query=False):
+        calls.append((query, texts))
+        return embed(texts, query)
+
+    model.embed = record
+    service.settings.save(embedding={"batch_size": 3})
+    service.models.clients["candidate"] = model
+    version = service.index.build(job, 100)["version"]
+    assert len(calls) == 1 and len(calls[0][1]) == 1
+    assert service.models.inference.counts["vectors_reused"] == 11
+    collection = service.index.collection(version)
+    assert collection.count() == 12
+    assert len({row["section_id"] for row in collection.get()["metadatas"]}) == 12
+    service.settings.save(embedding={"batch_size": 1})
+    assert search(service, "H.265", 1)["mode"] == "hybrid"
+    assert [texts for query, texts in calls if query] == [["H.265"], ["h265"], ["hevc"]]
+
+
+def test_partial_expansion_preserves_successful_channels_and_retries_only_missing(books, service, job):
+    (books / "manual.txt").write_text("HEVC mode")
+    service.watch.scan(job)
+    service.settings.save(embedding={"batch_size": 1})
+    sent = []
+
+    class Flaky(Model):
+        def embed(self, texts, query=False):
+            if query:
+                sent.append(texts)
+                if len(sent) == 3:
+                    raise Problem("variant unavailable", 503)
+            return super().embed(texts, query)
+
+    service.models.clients["candidate"] = Flaky()
+    service.index.build(job, 100)
+    first = search(service, "H.265", 1, debug=True)
+    channels = first["diagnostics"]["candidates"]
+    assert first["mode"] == "hybrid" and "扩展" in first["notice"]
+    assert service.models.inference.counts["expansion_failures"] == 1
+    assert channels["vector"] == channels["semantic_0"] == 1 and "semantic_1" not in channels
+    retry = search(service, "H.265", 1, debug=True)
+    assert sent == [["H.265"], ["h265"], ["hevc"], ["hevc"]]
+    assert retry["notice"] is None and retry["diagnostics"]["candidates"]["semantic_1"] == 1
+
+
 def test_document_format_belongs_to_the_index_version(books, service, job):
     path = books / "a.txt"
     path.write_text("a short text")
@@ -389,6 +538,19 @@ def test_context_markdown_link_obeys_target_scope(books, service, job, tmp_path)
     )
 
 
+def test_relation_requires_a_real_bridge_and_can_supply_an_alias(books, service, job):
+    (books / "camera.txt").write_text("AX3000 采用 ZX900。", encoding="utf8")
+    (books / "other.txt").write_text("AX6000 采用 ZX900。", encoding="utf8")
+    service.watch.scan(job)
+    assert "AX6000" not in build_context(service, ContextRequest(query="AX3000"))["context"]
+    (books / "chip.txt").write_text("ZX900 支持 HEVC 视频编码。", encoding="utf8")
+    service.watch.scan(job)
+    request = ContextRequest(query="AX3000 支持 H.265 吗")
+    data = build_context(service, request)
+    assert data["answerable"] and "HEVC" in data["context"] and "AX6000" not in data["context"]
+    assert not build_context(service, request.model_copy(update={"follow_links": False}))["answerable"]
+
+
 def test_candidate_caches_coalesce_misses_and_refresh_after_replacement(books, service, job):
     file = books / "revised.txt"
     file.write_text("before")
@@ -429,6 +591,37 @@ def test_candidate_caches_coalesce_misses_and_refresh_after_replacement(books, s
     assert len(calls) == 2
 
 
+def test_followup_reuses_model_inputs_but_reselects_unread_candidates(books, service, job):
+    for i in range(4):
+        (books / f"notes{i}.txt").write_text(f"needle example {i}")
+    service.watch.scan(job)
+    embedded = []
+
+    class Counting(Model):
+        def embed(self, texts, query=False):
+            if query:
+                embedded.extend(texts)
+            return super().embed(texts, query)
+
+    model = Counting()
+    service.models.clients.update(candidate=model, reranker=model)
+    service.index.build(job, 100)
+    request = ContextRequest(query="needle", top_k=2, debug=True)
+    first = build_context(service, request)
+    previous = [item["chunk_ids"][0] for item in first["evidence"]]
+    assert len(previous) == 2 and len(model.ranked) == 4
+    model.ranked.clear()
+    second = build_context(service, request.model_copy(update={"previous_chunk_ids": previous}))
+    assert len(second["evidence"]) == 4
+    assert all(row["chunk_id"] not in previous for row in second["diagnostics"]["ranking"])
+    assert "vector_cache" not in second["diagnostics"]["stages_ms"]
+    assert embedded == ["needle"] and not model.ranked
+    one = first["evidence"][0]["doc_id"]
+    restricted = build_context(service, request.model_copy(update={"doc_ids": [one]}))
+    assert [row["doc_id"] for row in restricted["evidence"]] == [one]
+    assert embedded == ["needle", "needle"] and len(model.ranked) == 1
+
+
 def test_alias_settings_diagnostics_and_privacy(admin, books):
     (books / "demo.txt").write_text("aperture")
     admin.post("/sync").raise_for_status()
@@ -454,6 +647,25 @@ def test_alias_settings_diagnostics_and_privacy(admin, books):
     assert stats["stages_ms"]["total"]["p95"] >= stats["stages_ms"]["total"]["p50"]
     assert "通光孔径" not in json.dumps(stats, ensure_ascii=False)
     assert "aperture" not in json.dumps(stats)
+
+
+def test_context_diagnostics_count_packets_without_storing_content(admin, books):
+    (books / "private.txt").write_text("needle " + "sensitive details " * 20)
+    admin.post("/sync").raise_for_status()
+    for body in (
+        {"query": "needle", "questions": ["needle"]},
+        {"query": "needle", "max_tokens": 64},
+        {"query": "absent700"},
+    ):
+        admin.post("/api/v1/context", json=body).raise_for_status()
+    stats = admin.get("/api/v1/manager/retrieval").json()
+    counts = stats["counts"]
+    assert (
+        counts["context_sufficient"] == counts["context_partial"] == counts["context_insufficient"] == 1
+    )
+    assert counts["context_truncated"] == 1 and counts["searches"] == 3
+    assert {"packing", "research", "verification"} <= stats["stages_ms"].keys()
+    assert all(word not in json.dumps(stats) for word in ("needle", "sensitive", "absent700"))
 
 
 def test_exact_identifiers_and_aliases_survive_opposing_reranker(books, service, job):
@@ -496,6 +708,24 @@ def test_comparison_keeps_both_operands_when_only_aliases_are_indexed(books, ser
     result = build_context(service, ContextRequest(query="H.264 vs H.265", top_k=2))
     assert result["answerable"]
     assert "AVC" in result["context"] and "HEVC" in result["context"]
+
+
+def test_comparison_keeps_identical_steps_from_different_sections(books, service, job):
+    (books / "guide.md").write_text(
+        "# AX3000\n\nOverview\n\n- Hold reset\n\n# AX6000\n\nOverview\n\n- Hold reset"
+    )
+    service.watch.scan(job)
+    introductions = service.db.rows("SELECT chunk_id FROM chunks WHERE body LIKE '%Overview%'")
+    request = ContextRequest(
+        query="AX3000 vs AX6000",
+        top_k=2,
+        neighbors=0,
+        exclude_chunk_ids=[r["chunk_id"] for r in introductions],
+    )
+    packet = build_context(service, request)
+    assert packet["answerable"] and len(packet["evidence"]) == 2
+    assert {item["path"][0] for item in packet["evidence"]} == {"AX3000", "AX6000"}
+    assert all(item["content"] == "- Hold reset" for item in packet["evidence"])
 
 
 def test_capped_witness_does_not_consume_a_comparison_slot():
